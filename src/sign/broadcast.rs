@@ -488,7 +488,7 @@ fn assert_from_equals_signer(
 }
 
 /// Format wei as a short ETH string (6 dp) for user-facing error messages.
-fn fmt_eth(wei: U256) -> String {
+pub(crate) fn fmt_eth(wei: U256) -> String {
     let s = alloy::primitives::utils::format_ether(wei);
     match s.parse::<f64>() {
         Ok(v) => format!("{v:.6}"),

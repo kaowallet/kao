@@ -33,6 +33,7 @@ use alloy::sol_types::{Eip712Domain, SolCall, SolStruct};
 
 use crate::chain::Chain;
 use crate::net::BalanceFetcher;
+use crate::sign::broadcast::fmt_eth;
 use crate::wallet::KaoSigner;
 
 use super::{
@@ -506,6 +507,39 @@ pub fn encode_exec_transaction(tx: &SafeTx, signatures: Bytes) -> Bytes {
     )
 }
 
+/// Whether a node's error text is a gas-funding refusal. Matching the
+/// "for gas"/"for transfer" forms keeps a contract revert whose reason merely
+/// says "insufficient funds" from being misreported as the payer's balance.
+fn is_insufficient_funds(msg: &str) -> bool {
+    let msg = msg.to_lowercase();
+    msg.contains("insufficient funds for gas")
+        || msg.contains("insufficient funds for transfer")
+        || msg.contains("insufficient funds for intrinsic transaction cost")
+}
+
+/// User-facing gas error that names the EOA paying, the chain, and the
+/// shortfall. `required` is the node's worst case (`gasLimit × maxFee`), not
+/// the effective fee, because that is what the txpool checks.
+fn gas_funding_error(payer: Address, chain: Chain, balance: U256, required: U256) -> String {
+    format!(
+        "not enough ETH for network gas: gas payer {payer} on {chain} needs ~{} ETH, has {} ETH \
+         (short ~{} ETH). The Safe's own balance can't pay this.",
+        fmt_eth(required),
+        fmt_eth(balance),
+        fmt_eth(required.saturating_sub(balance)),
+    )
+}
+
+/// The same error when the node refused before we could obtain a gas estimate,
+/// so only the payer's current balance is known.
+fn gas_balance_error(payer: Address, chain: Chain, balance: U256) -> String {
+    format!(
+        "not enough ETH for network gas: gas payer {payer} on {chain} has {} ETH. Top it up \
+         and retry; the Safe's own balance can't pay this.",
+        fmt_eth(balance),
+    )
+}
+
 /// Build an EIP-1559 envelope from `executor` to the Safe address
 /// carrying `execTransaction(...)` calldata, sign, and broadcast.
 ///
@@ -614,18 +648,50 @@ pub async fn execute_safe_tx_guarded(
     // strings flow to warn! logs and the sign-review overlay, so scrub URLs down
     // to the host before they leave here — matching the redaction discipline in
     // `net.rs` and `safe/service.rs`.
-    let gas_limit = provider.estimate_gas(req).await.map_err(|e| {
-        NotSent(format!(
-            "estimate_gas: {}",
-            crate::net::redact_urls(&e.to_string())
-        ))
-    })?;
+    let gas_limit = match provider.estimate_gas(req).await {
+        Ok(gas_limit) => gas_limit,
+        Err(e) => {
+            let msg = crate::net::redact_urls(&e.to_string());
+            if is_insufficient_funds(&msg) {
+                let balance = provider.get_balance(from).await.ok();
+                return Err(NotSent(match balance {
+                    Some(balance) => gas_balance_error(from, chain, balance),
+                    None => format!(
+                        "not enough ETH for network gas: gas payer {from} on {chain}. \
+                         Top it up and retry; the Safe's own balance can't pay this."
+                    ),
+                }));
+            }
+            return Err(NotSent(format!("estimate_gas: {msg}")));
+        }
+    };
     let fees = provider.estimate_eip1559_fees().await.map_err(|e| {
         NotSent(format!(
             "estimate_eip1559_fees: {}",
             crate::net::redact_urls(&e.to_string())
         ))
     })?;
+
+    // The txpool checks `gasLimit × maxFee` up front, so a balance that would
+    // cover the *actual* fee can still be refused. Check the same worst case
+    // before signing and name the payer: execute-from-queue uses the first
+    // Local account, which is easy to mistake for the Safe or the active one.
+    let balance = provider.get_balance(from).await.map_err(|e| {
+        NotSent(format!(
+            "get_balance: {}",
+            crate::net::redact_urls(&e.to_string())
+        ))
+    })?;
+    let max_gas_cost = U256::from(gas_limit).saturating_mul(U256::from(fees.max_fee_per_gas));
+    if balance < max_gas_cost {
+        return Err(NotSent(gas_funding_error(
+            from,
+            chain,
+            balance,
+            max_gas_cost,
+        )));
+    }
+
     let nonce = provider
         .get_transaction_count(from)
         .pending()
@@ -667,13 +733,20 @@ pub async fn execute_safe_tx_guarded(
             hash = %format!("{hash:#x}"),
             "safe-tx: executor broadcast failed; the node may still have the transaction",
         );
+        // A gas-price spike or a pending tx from the same payer can defeat the
+        // preflight above. Keep the payer name and balance in that case too.
+        let msg = if is_insufficient_funds(&msg) {
+            gas_balance_error(from, chain, balance)
+        } else {
+            format!("{}: {msg}", crate::sign::broadcast::BROADCAST_FAILED)
+        };
         // Whatever the error says, the request was on the wire: from here the
         // transaction's fate is unknown, never "not sent".
         ExecSendError::Unconfirmed {
             hash,
             raw: Bytes::from(raw.clone()),
             nonce,
-            msg: format!("{}: {msg}", crate::sign::broadcast::BROADCAST_FAILED),
+            msg,
         }
     })?;
     Ok(ExecSent {
@@ -942,6 +1015,38 @@ mod tests {
         assert!(tx.data.is_empty());
         assert_eq!(tx.operation, 0);
         assert_eq!(tx.nonce, U256::from(7u64));
+    }
+
+    #[test]
+    fn gas_funding_error_names_payer_chain_and_shortfall() {
+        let payer = address!("0x1111111111111111111111111111111111111111");
+        let msg = gas_funding_error(
+            payer,
+            Chain::Base,
+            U256::from(400_000_000_000_000u64),
+            U256::from(1_000_000_000_000_000u64),
+        );
+        assert!(msg.contains(&payer.to_string()), "{msg}");
+        assert!(msg.contains("Base"), "{msg}");
+        assert!(msg.contains("needs ~0.001000 ETH"), "{msg}");
+        assert!(msg.contains("has 0.000400 ETH"), "{msg}");
+        assert!(msg.contains("short ~0.000600 ETH"), "{msg}");
+        assert!(msg.contains("Safe's own balance"), "{msg}");
+    }
+
+    #[test]
+    fn insufficient_funds_matcher_is_case_insensitive_and_gas_specific() {
+        assert!(is_insufficient_funds(
+            "insufficient funds for gas * price + value"
+        ));
+        assert!(is_insufficient_funds("INSUFFICIENT FUNDS FOR GAS"));
+        assert!(is_insufficient_funds(
+            "insufficient funds for intrinsic transaction cost"
+        ));
+        assert!(!is_insufficient_funds(
+            "execution reverted: insufficient funds"
+        ));
+        assert!(!is_insufficient_funds("nonce too low"));
     }
 
     #[test]

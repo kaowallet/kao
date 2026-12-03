@@ -21928,14 +21928,24 @@ mod tests {
         use iced_test::simulator;
         use std::time::Duration;
 
-        /// The fresh recipient used by both tests below.
+        /// The fresh recipient used by these tests.
         const NEW_RECIPIENT: u8 = 0x77;
 
-        /// Drive the flow up to and including saving the contact, exactly as
-        /// the user does: click the Send CTA, fill the focused contact form,
-        /// click Save. Returns the dashboard after the App-side effects
-        /// (writing the new book) have been applied.
-        fn save_contact_from_send() -> WalletScreen {
+        /// Apply messages produced by the simulator, mirroring the App's
+        /// contact-book write when a save bubbles up.
+        fn apply(screen: &mut WalletScreen, messages: Vec<Message>) {
+            for message in messages {
+                let (_, outcome) = screen.update(message);
+                if let Some(Outcome::SaveContacts(contacts)) = outcome {
+                    *screen.contacts.write().expect("contacts lock") =
+                        ContactsBook::from_vec(contacts);
+                }
+            }
+        }
+
+        /// Open the contacts form from the Send CTA, with the closing Send
+        /// animation settled so clicks reach the form underneath it.
+        fn open_contact_form_from_send() -> WalletScreen {
             let mut screen = screen_with_key();
             let recipient = addr(NEW_RECIPIENT);
 
@@ -21974,6 +21984,13 @@ mod tests {
                 "Send modal should be closed while the contact form is open"
             );
 
+            screen
+        }
+
+        /// Fill and save the contact form opened by the Send CTA.
+        fn save_contact_from_send() -> WalletScreen {
+            let mut screen = open_contact_form_from_send();
+
             // Click the name input by its stable ID (it is auto-focused in
             // the real app, but the Simulator builds a fresh widget tree),
             // type, then click the Save button.
@@ -21985,18 +22002,29 @@ mod tests {
                 ui.click("Save").expect("contact Save button is rendered");
                 ui.into_messages().collect::<Vec<_>>()
             };
-
-            for message in messages {
-                let (_, outcome) = screen.update(message);
-                // The App owns the book write; mirror it here so later
-                // assertions see the saved contact.
-                if let Some(Outcome::SaveContacts(contacts)) = outcome {
-                    *screen.contacts.write().expect("contacts lock") =
-                        ContactsBook::from_vec(contacts);
-                }
-            }
+            apply(&mut screen, messages);
 
             screen
+        }
+
+        fn assert_send_screen(screen: &WalletScreen) {
+            assert_eq!(
+                screen.nav,
+                Nav::Home,
+                "should return to the dashboard/send screen"
+            );
+
+            match &screen.modal {
+                Modal::Send(pane) => {
+                    assert_eq!(pane.test_step(), 0, "should be back on the recipient step");
+                    assert_eq!(
+                        pane.test_recipient(),
+                        Some(addr(NEW_RECIPIENT)),
+                        "the recipient address should still be filled"
+                    );
+                }
+                other => panic!("the Send modal should be open; got {}", other.name()),
+            }
         }
 
         #[test]
@@ -22012,24 +22040,93 @@ mod tests {
         #[test]
         fn saving_contact_from_send_returns_to_send_screen() {
             let screen = save_contact_from_send();
+            assert_send_screen(&screen);
 
-            assert_eq!(
-                screen.nav,
-                Nav::Home,
-                "saving the contact should return to the dashboard/send screen"
+            // The saved contact is recognized at the recipient step, so the
+            // "save as contact" CTA is gone.
+            let mut ui = simulator(screen.view());
+            assert!(
+                ui.find("+ Save as contact").is_err(),
+                "the recipient should now resolve to the saved contact"
             );
+        }
 
-            match &screen.modal {
-                Modal::Send(pane) => {
-                    assert_eq!(pane.test_step(), 0, "should be back on the recipient step");
-                    assert_eq!(
-                        pane.test_recipient(),
-                        Some(addr(NEW_RECIPIENT)),
-                        "the recipient address should still be filled"
-                    );
-                }
-                other => panic!("the Send modal should be open again; got {}", other.name()),
-            }
+        /// Backing out of the contact form without saving also restores the
+        /// Send screen (and leaves the book untouched).
+        #[test]
+        fn backing_out_of_contact_form_returns_to_send_screen() {
+            let mut screen = open_contact_form_from_send();
+
+            // Back from the edit form returns to the contacts list...
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("← Back").expect("contact Back button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            // ...and Back from the list closes the pane.
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("← Back").expect("contacts list Back button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            assert_send_screen(&screen);
+            assert_eq!(
+                screen
+                    .contacts
+                    .read()
+                    .expect("contacts lock")
+                    .iter()
+                    .count(),
+                0,
+                "backing out must not save the contact"
+            );
+        }
+
+        /// Opening Contacts from Settings keeps the ordinary Settings
+        /// behaviour: save stays on the contacts list and never reopens Send.
+        #[test]
+        fn saving_contact_from_settings_does_not_reopen_send() {
+            let mut screen = screen_with_key();
+            // Reach the pane the way the real UI does: through Settings.
+            let _ = screen.update(Message::SelectNav(Nav::Settings));
+            let _ = screen.update(Message::OpenContactsSettings);
+            assert_eq!(screen.nav, Nav::Settings);
+
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("+ Add").expect("contacts Add button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            let _ = screen.update(Message::Contacts(
+                contacts_settings::Message::AddressChanged(format!("{:#x}", addr(0x66))),
+            ));
+
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click(Id::from("contacts:name"))
+                    .expect("contact name input is rendered");
+                ui.typewrite("Bob");
+                ui.click("Save").expect("contact Save button is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            assert_eq!(screen.nav, Nav::Settings);
+            assert!(
+                matches!(screen.modal, Modal::None),
+                "Settings → Contacts must not open Send"
+            );
+            assert_eq!(screen.settings_pane.name(), "Contacts");
+
+            let book = screen.contacts.read().expect("contacts lock");
+            assert_eq!(book.iter().count(), 1);
+            assert_eq!(book.iter().next().expect("saved contact").name, "Bob");
         }
     }
 }

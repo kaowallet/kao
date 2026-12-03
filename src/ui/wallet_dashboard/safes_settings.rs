@@ -547,9 +547,30 @@ fn chain_label(chain_id: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::kao_theme::ThemeKind;
     use crate::wallet::SafeTrust;
+    use iced::keyboard::Key;
+    use iced::keyboard::key::Named;
+    use iced_test::simulator;
 
     const KEY: SafeKey = ([0x11; 20], 1);
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    /// Dispatch the messages a widget interaction produced. At most one
+    /// outcome is emitted per batch; return it.
+    fn apply(p: &mut SafesPane, messages: Vec<Message>) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = p.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
 
     fn safe_on(address: [u8; 20], chain_id: u64, url: Option<&str>) -> SafeDescriptor {
         SafeDescriptor {
@@ -801,5 +822,94 @@ mod tests {
         assert!(p.pending_remove.is_none());
         let _ = p.update(Message::RemoveRequested(KEY));
         assert!(p.rows[0].remove_error.is_none());
+    }
+
+    /// With no Safes the pane explains where to add one and renders no cards.
+    #[test]
+    fn empty_state_renders_without_cards() {
+        let p = SafesPane::new(Vec::new());
+        let t = theme();
+
+        let mut ui = simulator(p.view(t, &[]));
+        assert!(ui.find("Safes").is_ok());
+        assert!(
+            ui.find("No Safes yet — add one from the account menu (´｡• ᵕ •｡`)")
+                .is_ok(),
+            "the empty state should be visible"
+        );
+        assert!(
+            ui.find("Remove").is_err(),
+            "there should be no card actions in the empty state"
+        );
+    }
+
+    /// Remove is a two-step action wired through the card: the first click
+    /// stages Cancel / Remove, and only the confirm emits the removal.
+    #[test]
+    fn removal_takes_two_clicks_through_the_card() {
+        let mut p = SafesPane::new(vec![safe(None)]);
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t, &[]));
+            ui.click("Remove").expect("Remove button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(messages.as_slice(), [Message::RemoveRequested(k)] if *k == KEY));
+        let _ = apply(&mut p, messages);
+        assert_eq!(p.pending_remove, Some(KEY));
+
+        let messages = {
+            let mut ui = simulator(p.view(t, &[]));
+            assert!(
+                ui.find(
+                    "Remove Treasury on Ethereum Mainnet from Kao? Nothing changes on-chain — \
+                     you can add it again any time."
+                )
+                .is_ok(),
+                "the card should show the staged confirm"
+            );
+            ui.click("Remove").expect("confirm button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(messages.as_slice(), [Message::RemoveConfirmed(k)] if *k == KEY));
+        match apply(&mut p, messages) {
+            Some(Outcome::Remove { address, chain_id }) => {
+                assert_eq!((address, chain_id), KEY);
+            }
+            other => panic!("expected Remove, got {other:?}"),
+        }
+    }
+
+    /// Typing a mirror URL and submitting the input saves the normalized
+    /// value the pane will hand to the App.
+    #[test]
+    fn typing_a_url_and_pressing_enter_emits_the_normalized_service() {
+        let mut p = SafesPane::new(vec![safe(None)]);
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t, &[]));
+            // An empty text input reports its placeholder as the selected
+            // text, so the default service URL is the input's selector.
+            ui.click(DEFAULT_TX_SERVICE_BASE)
+                .expect("transaction-service input is rendered");
+            ui.typewrite("https://txs.example-dao.org/");
+            ui.tap_key(Key::Named(Named::Enter));
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut p, messages) {
+            Some(Outcome::SetServiceUrl {
+                address,
+                chain_id,
+                url,
+            }) => {
+                assert_eq!((address, chain_id), KEY);
+                assert_eq!(url.as_deref(), Some("https://txs.example-dao.org"));
+            }
+            other => panic!("expected SetServiceUrl, got {other:?}"),
+        }
+        assert_eq!(p.rows[0].url_draft, "https://txs.example-dao.org");
     }
 }

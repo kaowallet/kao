@@ -338,6 +338,7 @@ fn blank_cell<'a>(t: KaoTheme, num: usize, input: Element<'a, Message>) -> Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_test::simulator;
 
     const PHRASE: &str = "test test test test test test test test test test test junk";
 
@@ -447,5 +448,105 @@ mod tests {
         let last = BLANK_COUNT - 1;
         let (_, outcome) = s.update(Message::WordSubmitted(last));
         assert!(matches!(outcome, Some(Outcome::Verified)));
+    }
+
+    /// Clicking the real Verify button with wrong words surfaces the inline
+    /// error instead of leaving the screen.
+    #[test]
+    fn clicking_verify_with_wrong_words_shows_the_error() {
+        let mut s = dummy_screen();
+        for input in s.inputs.iter_mut() {
+            *input = Zeroizing::new("wrong".into());
+        }
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Verify ✓").expect("the Verify button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Verify]),
+            "{messages:?}"
+        );
+
+        let (_, outcome) = s.update(messages.into_iter().next().expect("one message"));
+        assert!(outcome.is_none());
+        assert!(!s.verified);
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("One or more words are incorrect. Please try again.")
+                .is_ok(),
+            "the failure should be shown under the form"
+        );
+    }
+
+    /// Typing the missing words into the blank inputs by their stable IDs and
+    /// clicking Verify completes the challenge.
+    #[test]
+    fn typing_the_missing_words_into_the_blank_inputs_verifies() {
+        let mut s = dummy_screen();
+        let blanks = s.blank_indices.clone();
+        let words: Vec<String> = s
+            .full_phrase
+            .expose_secret()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+
+        for (i, &word_idx) in blanks.iter().enumerate() {
+            let typed = {
+                let mut ui = simulator(s.view());
+                ui.click(input_id(i))
+                    .unwrap_or_else(|_| panic!("the blank input {i} is rendered"));
+                ui.typewrite(&words[word_idx]);
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            assert!(
+                !typed.is_empty(),
+                "typing into blank {i} should emit input messages"
+            );
+            for message in typed {
+                let _ = s.update(message);
+            }
+            assert_eq!(
+                s.inputs[i].as_str(),
+                words[word_idx],
+                "blank {i} should hold the word typed into it"
+            );
+        }
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Verify ✓").expect("the Verify button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        let (_, outcome) = s.update(messages.into_iter().next().expect("one message"));
+        assert!(matches!(outcome, Some(Outcome::Verified)));
+    }
+
+    /// After a successful verify the button says so and no longer emits; the
+    /// screen is waiting on the parent to move on.
+    #[test]
+    fn the_verified_button_is_shown_and_ignores_clicks() {
+        let mut s = dummy_screen();
+        fill_blanks_correctly(&mut s);
+        let _ = s.update(Message::Verify);
+        assert!(s.verified);
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("Verify ✓").is_err(),
+                "the actionable label should be replaced"
+            );
+            ui.click("✓ Verified")
+                .expect("the Verified button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            messages.is_empty(),
+            "a verified button must not emit a message: {messages:?}"
+        );
     }
 }

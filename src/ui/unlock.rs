@@ -355,6 +355,8 @@ mod tests {
 
     use super::*;
     use crate::walletconnect::testkit;
+    use iced::widget::Id;
+    use iced_test::simulator;
 
     const ADDR: alloy::primitives::Address =
         alloy::primitives::address!("ab16a96D359eC26a11e2C2b3d8f8B8942d5Bfcdb");
@@ -492,5 +494,92 @@ mod tests {
             io.load,
             wallet::load_wallet as LoadWallet
         ));
+    }
+
+    /// Typing into the secure field and clicking the visible button is what
+    /// starts an unlock: the screen goes busy and the button becomes the
+    /// non-interactive spinner label.
+    #[test]
+    fn typing_a_password_and_clicking_unlock_enters_the_busy_state() {
+        let mut screen = UnlockScreen::new(WcSlot::default());
+
+        let typed = {
+            let mut ui = simulator(screen.view());
+            ui.click(Id::from(PASSWORD_INPUT_ID))
+                .expect("the password input is rendered");
+            ui.typewrite("hunter2");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        for message in typed {
+            let _ = screen.update(message);
+        }
+        assert_eq!(screen.password.as_str(), "hunter2");
+
+        let clicked = {
+            let mut ui = simulator(screen.view());
+            ui.click("Unlock ✓").expect("the Unlock button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::UnlockPressed]),
+            "{clicked:?}"
+        );
+        for message in clicked {
+            let _ = screen.update(message);
+        }
+        assert!(
+            screen.unlocking,
+            "a click with a password should start the unlock"
+        );
+
+        let mut ui = simulator(screen.view());
+        assert!(
+            ui.find("(・・;)ゞ unlocking…").is_ok(),
+            "the busy label should replace the button text"
+        );
+        assert!(
+            ui.find("Unlock ✓").is_err(),
+            "the idle button must be gone while unlocking"
+        );
+    }
+
+    /// A wrong password refreshes the inline label and makes the form usable
+    /// again, so the user can retype.
+    #[test]
+    fn a_wrong_password_is_shown_under_the_form() {
+        let mut screen = UnlockScreen::new(WcSlot::default());
+        screen.unlocking = true;
+        let (_, outcome) = screen.update(Message::UnlockResult(Err(UnlockError::WrongPassword)));
+        assert!(outcome.is_none());
+
+        let mut ui = simulator(screen.view());
+        assert!(
+            ui.find("Incorrect password").is_ok(),
+            "the wrong-password error should be rendered"
+        );
+        assert!(
+            ui.find("Unlock ✓").is_ok(),
+            "a failed unlock should restore the button"
+        );
+    }
+
+    /// While an unlock is in flight the button carries no `on_press`, so a
+    /// second click must not queue another password read.
+    #[test]
+    fn the_busy_unlock_button_does_not_emit_a_message() {
+        let mut screen = UnlockScreen::new(WcSlot::default());
+        screen.unlocking = true;
+
+        let messages = {
+            let mut ui = simulator(screen.view());
+            ui.click("(・・;)ゞ unlocking…")
+                .expect("the busy button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            messages.is_empty(),
+            "a busy unlock must not emit a message: {messages:?}"
+        );
     }
 }

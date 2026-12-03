@@ -716,10 +716,39 @@ fn chain_label(chain_id: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::kao_theme::ThemeKind;
     use crate::wallet::{LedgerHdPath, SafeTrust, SecretKeyBytes, view_only_account};
+    use iced_test::selector::{Candidate, Target};
+    use iced_test::simulator;
 
     fn addr(byte: u8) -> Address {
         Address::repeat_byte(byte)
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    /// The only text input on a single-account pane is its name field.
+    fn first_text_input(candidate: Candidate<'_>) -> Option<Target> {
+        if matches!(&candidate, Candidate::TextInput { .. }) {
+            Some(Target::from(candidate))
+        } else {
+            None
+        }
+    }
+
+    /// Dispatch the messages a widget interaction produced. At most one
+    /// outcome is emitted per batch; return it.
+    fn apply(p: &mut AccountsPane, messages: Vec<Message>) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = p.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
     }
 
     fn watch(byte: u8) -> AccountDescriptor {
@@ -1025,5 +1054,94 @@ mod tests {
         assert_eq!(p.successor_of(1), Some(2));
         assert_eq!(p.successor_of(2), Some(1), "last → the one before it");
         assert_eq!(pane(&[watch(0x11)]).successor_of(0), None);
+    }
+
+    /// The wallet's only account renders a faded, inert Remove button — a
+    /// click on it must not even stage a confirmation.
+    #[test]
+    fn the_only_account_shows_the_hint_and_ignores_the_disabled_remove() {
+        let p = pane(&[watch(0x11)]);
+        let t = theme();
+
+        let mut ui = simulator(p.view(t));
+        assert!(ui.find(LAST_ACCOUNT_HINT).is_ok());
+        ui.click("Remove account")
+            .expect("the disabled Remove button still renders");
+        assert!(
+            ui.into_messages().next().is_none(),
+            "the disabled Remove button must not emit"
+        );
+    }
+
+    /// Remove account is wired through the card: the first click stages the
+    /// inline confirm, and only the confirm button emits `Remove`.
+    #[test]
+    fn removal_takes_two_clicks_through_the_widgets() {
+        let mut p = pane(&[watch(0x11), named(watch(0x22), "Cold")]);
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(ui.find("Account 1").is_ok());
+            assert!(ui.find("Cold").is_ok());
+            assert!(ui.find("Active").is_ok());
+            ui.click("Remove account")
+                .expect("Remove account button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(messages.as_slice(), [Message::RemoveRequested(a)] if *a == addr(0x11)));
+        let _ = apply(&mut p, messages);
+        assert_eq!(p.pending_remove, Some(addr(0x11)));
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(
+                ui.find("Remove Account 1 from Kao?").is_ok(),
+                "the card should show the staged confirm"
+            );
+            ui.click("Remove").expect("confirm button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(messages.as_slice(), [Message::RemoveConfirmed(a)] if *a == addr(0x11)));
+        match apply(&mut p, messages) {
+            Some(Outcome::Remove { index, address }) => {
+                assert_eq!((index, address), (0, addr(0x11)));
+            }
+            other => panic!("expected Remove, got {other:?}"),
+        }
+    }
+
+    /// Typing a name enables Save, and clicking it bubbles the trimmed
+    /// rename for the right account.
+    #[test]
+    fn typing_a_name_and_saving_emits_a_rename() {
+        let mut p = pane(&[watch(0x11)]);
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            ui.click(first_text_input).expect("name input is rendered");
+            ui.typewrite("  Cold ");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        let _ = apply(&mut p, messages);
+        assert_eq!(p.rows[0].name_draft, "  Cold ");
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            ui.click("Save").expect("Save button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        match apply(&mut p, messages) {
+            Some(Outcome::Rename {
+                index,
+                address,
+                name,
+            }) => {
+                assert_eq!((index, address), (0, addr(0x11)));
+                assert_eq!(name.as_deref(), Some("Cold"));
+            }
+            other => panic!("expected Rename, got {other:?}"),
+        }
     }
 }

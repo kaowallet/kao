@@ -229,9 +229,27 @@ impl ImportSeedPhraseScreen {
 #[allow(unused_must_use)]
 mod tests {
     use super::*;
+    use iced::widget::Id;
+    use iced_test::simulator;
 
     /// Same Hardhat default mnemonic used in `wallet/mod.rs` derivation tests.
     const VALID: &str = "test test test test test test test test test test test junk";
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut ImportSeedPhraseScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
 
     #[test]
     fn empty_phrase_errors_without_outcome() {
@@ -291,6 +309,48 @@ mod tests {
             "foo bar".to_string().into_boxed_str(),
         ));
         assert_eq!(s.phrase_input.as_str(), "foo bar");
+        assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn simulator_continue_with_empty_input_shows_error() {
+        let mut s = ImportSeedPhraseScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →")
+                .expect("Continue button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            apply(&mut s, messages).is_none(),
+            "an empty phrase must not emit an outcome"
+        );
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("Please enter your seed phrase.").is_ok(),
+            "the empty-phrase error should be visible in the widget tree"
+        );
+    }
+
+    #[test]
+    fn simulator_typing_valid_phrase_then_continue_emits_confirmed() {
+        let mut s = ImportSeedPhraseScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(PHRASE_INPUT_ID))
+                .expect("phrase input should be rendered");
+            ui.typewrite(VALID);
+            ui.click("Continue →")
+                .expect("Continue button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut s, messages) {
+            Some(Outcome::Confirmed { phrase }) => assert_eq!(phrase.expose_secret(), VALID),
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
         assert!(s.error.is_none());
     }
 }

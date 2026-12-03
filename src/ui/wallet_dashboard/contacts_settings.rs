@@ -1183,9 +1183,29 @@ fn pick_random_kaomoji(current: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::kao_theme::ThemeKind;
+    use iced::widget::Id;
+    use iced_test::simulator;
 
     fn pane() -> ContactsPane {
         ContactsPane::new(Arc::new(RwLock::new(ContactsBook::new())))
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    /// Dispatch the messages a widget interaction produced. At most one
+    /// outcome is emitted per batch; return it.
+    fn apply(p: &mut ContactsPane, messages: Vec<Message>) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = p.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
     }
 
     /// XNS namespaces are permissionless, so the gate is the contract's
@@ -1236,5 +1256,106 @@ mod tests {
         let mut p = pane();
         p.set_address("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045".into());
         assert!(matches!(p.resolution, AddressResolution::Hex(_)));
+    }
+
+    /// The empty list explains itself, and its only action opens the form.
+    #[test]
+    fn empty_state_renders_and_add_opens_the_form() {
+        let mut p = pane();
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(
+                ui.find("No contacts yet (・・;)").is_ok(),
+                "the empty state should be visible"
+            );
+            ui.click("+ Add").expect("Add button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        let _ = apply(&mut p, messages);
+
+        let mut ui = simulator(p.view(t));
+        assert!(ui.find("Add contact").is_ok(), "the Add form should open");
+        assert!(ui.find("NAME").is_ok());
+        assert!(ui.find("ADDRESS OR NAME").is_ok());
+    }
+
+    /// Typing into the NAME input and pressing Save (a real button click)
+    /// bubbles the contact up with the text the user typed.
+    #[test]
+    fn add_form_emits_the_typed_contact_on_save() {
+        const ADDR: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+        let mut p = pane();
+        let _ = p.update(Message::OpenAdd);
+        let _ = p.update(Message::AddressChanged(ADDR.into()));
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(ui.find("✓ valid address").is_ok());
+            ui.click(Id::from(NAME_INPUT_ID))
+                .expect("name input is rendered");
+            ui.typewrite("Alice");
+            ui.click("Save").expect("Save button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut p, messages) {
+            Some(Outcome::SaveRequested(contacts)) => {
+                assert_eq!(contacts.len(), 1);
+                assert_eq!(contacts[0].name, "Alice");
+                assert_eq!(
+                    contacts[0].address,
+                    Address::from_str(ADDR).expect("valid hex").into_array()
+                );
+            }
+            other => panic!("expected SaveRequested, got {other:?}"),
+        }
+    }
+
+    /// Delete is a two-step action wired through the card: the first click
+    /// stages Cancel / Confirm delete, and only the confirm emits the save.
+    #[test]
+    fn delete_takes_two_clicks_through_the_card() {
+        let contact = Contact {
+            name: "Alice".into(),
+            address: Address::repeat_byte(0x11).into_array(),
+            kaomoji: DEFAULT_KAOMOJI.into(),
+            notes: String::new(),
+            ens: None,
+        };
+        let mut p = ContactsPane::new(Arc::new(RwLock::new(ContactsBook::from_vec(vec![contact]))));
+        let t = theme();
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(ui.find("Alice").is_ok());
+            ui.click("Delete").expect("Delete button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Delete(0)]),
+            "one click should only stage the row: {messages:?}"
+        );
+        let _ = apply(&mut p, messages);
+        assert_eq!(p.pending_delete, Some(0));
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(
+                ui.find("Confirm delete").is_ok(),
+                "the staged card should ask for confirmation"
+            );
+            ui.click("Confirm delete")
+                .expect("Confirm delete button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        match apply(&mut p, messages) {
+            Some(Outcome::SaveRequested(contacts)) => {
+                assert!(contacts.is_empty(), "the confirmed contact is gone");
+            }
+            other => panic!("expected SaveRequested, got {other:?}"),
+        }
     }
 }

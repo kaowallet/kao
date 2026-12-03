@@ -3590,4 +3590,141 @@ mod tests {
                 .unwrap()
         );
     }
+
+    // ── Recipient-step widget tests (iced_test) ─────────────────────────
+
+    fn test_theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Petal)
+    }
+
+    fn recipient_contacts(book: &ContactsBook) -> ContactsView {
+        ContactsView::merged(book, &[], &[], None, None)
+    }
+
+    #[test]
+    fn invalid_recipient_shows_parse_error_and_hides_save_cta() {
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo("definitely not an address".into()));
+
+        let portfolio = test_portfolio();
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+
+        assert!(
+            ui.find("Not a valid 0x… address or name").is_ok(),
+            "malformed recipient input must explain itself",
+        );
+        assert!(
+            ui.find("✓ valid address").is_err(),
+            "malformed recipient input must not be reported as valid",
+        );
+        assert!(
+            ui.find("+ Save as contact").is_err(),
+            "malformed recipient input must not offer the save-as-contact CTA",
+        );
+
+        // Continue is disabled, so clicking it must not advance the wizard.
+        ui.click("Continue →").expect("Continue button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::Step(_) | Message::PickRecipient { .. })),
+            "invalid recipient must not advance or pick: {messages:?}",
+        );
+    }
+
+    #[test]
+    fn valid_new_address_shows_save_cta_and_click_emits_save_as_contact() {
+        let recipient = Address::repeat_byte(0x77);
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo(format!("{recipient:#x}")));
+
+        let portfolio = test_portfolio();
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+
+        assert!(
+            ui.find("✓ valid address").is_ok(),
+            "a parsed address must be confirmed as valid",
+        );
+        ui.click("+ Save as contact")
+            .expect("new address offers the save-as-contact CTA");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "CTA should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::SaveAsContactClicked));
+    }
+
+    #[test]
+    fn recipient_in_contacts_shows_contact_name_and_hides_save_cta() {
+        let recipient = Address::repeat_byte(0xAA);
+        let mut book = ContactsBook::new();
+        book.upsert(contact(0xAA, "alice", None));
+
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo(format!("{recipient:#x}")));
+
+        let portfolio = test_portfolio();
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            recipient_contacts(&book),
+            1.0,
+        ));
+
+        assert!(
+            ui.find("✓ alice  ·  ").is_ok(),
+            "a saved recipient should be labelled with the contact name",
+        );
+        assert!(
+            ui.find("+ Save as contact").is_err(),
+            "an already-saved contact must not offer the save CTA",
+        );
+    }
+
+    #[test]
+    fn clicking_recipient_picker_row_emits_pick_recipient_and_fills_address() {
+        let recipient = Address::repeat_byte(0xAA);
+        let mut book = ContactsBook::new();
+        book.upsert(contact(0xAA, "alice", Some("alice.eth")));
+
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let portfolio = test_portfolio();
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            recipient_contacts(&book),
+            1.0,
+        ));
+
+        ui.click("alice").expect("recipient picker row is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "picker row should emit exactly one message: {messages:?}",
+        );
+        match &messages[0] {
+            Message::PickRecipient { address, ens } => {
+                assert_eq!(*address, recipient);
+                assert_eq!(ens.as_deref(), Some("alice.eth"));
+            }
+            other => panic!("expected PickRecipient, got {other:?}"),
+        }
+
+        // Applying what the row published fills the input and pins the ENS name.
+        for message in messages {
+            let _ = pane.update(message);
+        }
+        assert_eq!(pane.to, recipient.to_checksum(None));
+        assert!(
+            matches!(pane.resolution, Resolution::AddressVerifying { pinned, .. } if pinned == recipient),
+            "picked ENS contact should pin + verify the address: {:?}",
+            pane.resolution,
+        );
+    }
 }

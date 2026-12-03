@@ -245,6 +245,8 @@ impl CreatePasswordScreen {
 #[allow(unused_must_use)]
 mod tests {
     use super::*;
+    use iced::widget::Id;
+    use iced_test::simulator;
     use secrecy::ExposeSecret;
 
     fn fill(screen: &mut CreatePasswordScreen, password: &str, confirm: &str) {
@@ -300,5 +302,85 @@ mod tests {
         let (_, outcome) = s.update(Message::PasswordSubmitted);
         assert!(outcome.is_none());
         assert_eq!(s.focused, Focus::Confirm);
+    }
+
+    /// Clicking the real button with an empty form goes through the widget,
+    /// lands in `CreatePressed`, and the refusal renders under the form.
+    #[test]
+    fn clicking_create_on_an_empty_form_shows_the_length_error() {
+        let mut s = CreatePasswordScreen::default();
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Create Password ✓")
+                .expect("the Create button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::CreatePressed]),
+            "{messages:?}"
+        );
+
+        for message in messages {
+            let _ = s.update(message);
+        }
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("Password must be at least 8 characters").is_ok(),
+            "the length error should be shown under the form"
+        );
+    }
+
+    /// Typing into both secure fields by their stable IDs and pressing the
+    /// visible Create button hands the parent the secret.
+    #[test]
+    fn typing_matching_passwords_into_both_fields_creates_the_secret() {
+        let mut s = CreatePasswordScreen::default();
+
+        let typed = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(PASSWORD_INPUT_ID))
+                .expect("the password input is rendered");
+            ui.typewrite("longenough1");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        for message in typed {
+            let _ = s.update(message);
+        }
+        assert_eq!(s.password.as_str(), "longenough1");
+
+        let typed = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(CONFIRM_INPUT_ID))
+                .expect("the confirm input is rendered");
+            ui.typewrite("longenough1");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        for message in typed {
+            let _ = s.update(message);
+        }
+        assert_eq!(s.confirm.as_str(), "longenough1");
+
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Create Password ✓")
+                .expect("the Create button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::CreatePressed]),
+            "{clicked:?}"
+        );
+
+        let (_, outcome) = s.update(clicked.into_iter().next().expect("one message"));
+        match outcome {
+            Some(Outcome::Created(secret)) => {
+                assert_eq!(secret.expose_secret(), "longenough1");
+            }
+            None => panic!("expected a Created outcome"),
+        }
     }
 }

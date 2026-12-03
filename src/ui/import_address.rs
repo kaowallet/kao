@@ -265,3 +265,110 @@ impl ImportAddressScreen {
         auth_background(t, layout.into())
     }
 }
+
+#[cfg(test)]
+#[allow(unused_must_use)]
+mod tests {
+    use super::*;
+    use crate::net::MockFetcher;
+    use iced::widget::Id;
+    use iced_test::simulator;
+
+    /// Hardhat default account #0; a plain `0x…` address imports without a
+    /// network round-trip.
+    const HARDHAT_ADDR_0: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+
+    fn screen() -> ImportAddressScreen {
+        ImportAddressScreen::new(Arc::new(MockFetcher::new()))
+    }
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut ImportAddressScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn simulator_watch_with_empty_input_shows_error() {
+        let mut s = screen();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Watch Address →")
+                .expect("Watch Address button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            apply(&mut s, messages).is_none(),
+            "an empty address must not emit an outcome"
+        );
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("Please enter an Ethereum address or name.").is_ok(),
+            "the empty-input error should be visible in the widget tree"
+        );
+    }
+
+    #[test]
+    fn simulator_typing_hex_address_then_watch_emits_imported() {
+        let mut s = screen();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(ADDRESS_INPUT_ID))
+                .expect("address input should be rendered");
+            ui.typewrite(HARDHAT_ADDR_0);
+            ui.click("Watch Address →")
+                .expect("Watch Address button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut s, messages) {
+            Some(Outcome::Imported { address, ens_name }) => {
+                assert_eq!(address, HARDHAT_ADDR_0.parse::<Address>().unwrap());
+                assert_eq!(ens_name, None, "a raw address has no ENS name");
+            }
+            other => panic!("expected Imported, got {other:?}"),
+        }
+        assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn simulator_typing_name_then_watch_shows_resolving_state() {
+        let mut s = screen();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(ADDRESS_INPUT_ID))
+                .expect("address input should be rendered");
+            ui.typewrite("vitalik.eth");
+            ui.click("Watch Address →")
+                .expect("Watch Address button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            apply(&mut s, messages).is_none(),
+            "a name lookup should wait for the resolved message"
+        );
+        assert!(
+            s.resolving.is_some(),
+            "the screen should be busy while the lookup runs"
+        );
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("Resolving name…").is_ok(),
+            "the button should show the resolving label"
+        );
+    }
+}

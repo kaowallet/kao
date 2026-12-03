@@ -21864,4 +21864,109 @@ mod tests {
                 .any(|s| s == "No connections yet.")
         );
     }
+
+    /// End-to-end coverage for the Send → Save as contact → Contacts flow,
+    /// driven through the real widget tree with `iced_test::Simulator`.
+    mod iced_send_contact {
+        use super::*;
+        use iced::widget::Id;
+        use iced_test::simulator;
+        use std::time::Duration;
+
+        /// Drive the flow up to and including saving the contact, exactly as
+        /// the user does: click the Send CTA, fill the focused contact form,
+        /// click Save. Returns the dashboard after the App-side effects
+        /// (writing the new book) have been applied.
+        fn save_contact_from_send() -> WalletScreen {
+            let mut screen = screen_with_key();
+            let recipient = addr(0x77);
+
+            let _ = screen.update(Message::OpenSend);
+            let _ = screen.update(Message::Send(send::Message::SetTo(format!(
+                "{recipient:#x}"
+            ))));
+
+            // The CTA is wired through the widget, not called directly.
+            let clicked = {
+                let mut ui = simulator(screen.view());
+                ui.click("+ Save as contact")
+                    .expect("Save as contact CTA is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            assert_eq!(clicked.len(), 1, "CTA should emit one message: {clicked:?}");
+            assert!(matches!(
+                &clicked[0],
+                Message::Send(send::Message::SaveAsContactClicked)
+            ));
+
+            // The dashboard turns that message into
+            // `Task::done(OpenContactsPaneWith { .. })`. `Simulator` does not
+            // run tasks, so dispatch what the task would have.
+            let _ = screen.update(Message::OpenContactsPaneWith {
+                address: recipient,
+                ens: None,
+            });
+
+            // Let the closing Send modal finish before clicking the form
+            // underneath it, otherwise its overlay can swallow the click.
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = screen.update(Message::Tick);
+            assert!(
+                matches!(screen.modal, Modal::None),
+                "Send modal should be closed while the contact form is open"
+            );
+
+            // Click the name input by its stable ID (it is auto-focused in
+            // the real app, but the Simulator builds a fresh widget tree),
+            // type, then click the Save button.
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click(Id::from("contacts:name"))
+                    .expect("contact name input is rendered");
+                ui.typewrite("Alice");
+                ui.click("Save").expect("contact Save button is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+
+            for message in messages {
+                let (_, outcome) = screen.update(message);
+                // The App owns the book write; mirror it here so later
+                // assertions see the saved contact.
+                if let Some(Outcome::SaveContacts(contacts)) = outcome {
+                    *screen.contacts.write().expect("contacts lock") =
+                        ContactsBook::from_vec(contacts);
+                }
+            }
+
+            screen
+        }
+
+        #[test]
+        fn saving_contact_from_send_adds_the_contact() {
+            let screen = save_contact_from_send();
+            let book = screen.contacts.read().expect("contacts lock");
+            assert_eq!(book.iter().count(), 1);
+            assert_eq!(book.iter().next().expect("saved contact").name, "Alice");
+        }
+
+        /// The behaviour we want, recorded while broken: after saving the
+        /// contact Kao should put the user back on the Send screen with the
+        /// recipient still filled, not leave them in Settings → Contacts.
+        #[test]
+        #[ignore = "known bug: saving a contact from the Send CTA stays in Settings instead of returning to Send"]
+        fn saving_contact_from_send_returns_to_send_screen() {
+            let screen = save_contact_from_send();
+
+            assert_eq!(
+                screen.nav,
+                Nav::Home,
+                "saving the contact should return to the dashboard/send screen"
+            );
+            assert!(
+                matches!(screen.modal, Modal::Send(_)),
+                "the Send modal should be open again; got {}",
+                screen.modal.name()
+            );
+        }
+    }
 }

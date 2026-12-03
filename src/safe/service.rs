@@ -5,11 +5,12 @@
 //! Reads: the Safe's pending queue (with a derived lifecycle
 //! [`SafeTxState`] per entry) and per-tx detail. Writes: [`propose`] and
 //! [`confirm`], which only ever carry a signature the caller produced
-//! after on-chain hash verification. Without a key the public gateway
-//! allows 2 RPS and 5,000 requests a month, and can refuse a wallet for
-//! days once that runs out, so an optional key from Settings is sent as a
-//! bearer token ([`Access`]). Execution never goes through the service;
-//! Kao broadcasts `execTransaction` directly via
+//! after on-chain hash verification. The public gateway allows at most 3
+//! requests a second, so every request to it is paced process-wide by
+//! `pace`; without a key it also allows 5,000 requests a month and can
+//! refuse a wallet for days once that runs out, so an optional key from
+//! Settings is sent as a bearer token ([`Access`]). Execution never goes
+//! through the service; Kao broadcasts `execTransaction` directly via
 //! [`super::tx::execute_safe_tx`].
 //!
 //! ### Trust posture
@@ -29,8 +30,12 @@
 //! path, so a raw `reqwest::Error` would leak it into logs. See
 //! `feedback_reqwest_url_leak.md`.
 
+use std::time::Duration;
+
 use alloy::primitives::{Address, B256, Bytes, U256};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::chain::Chain;
@@ -440,6 +445,63 @@ impl Access {
     }
 }
 
+// ── Request pacing ──────────────────────────────────────────────────────────
+
+/// Safe's public gateway allows at most 3 requests per second. Starts are
+/// kept at least this far apart, so three fit in a second and a fourth
+/// cannot — even when a queue read, a detail read, and a write overlap.
+///
+/// 340 ms rather than an exact third of a second leaves slack for timer
+/// jitter; the wallet stays just under the cap.
+const SAFE_REQUEST_SPACING: Duration = Duration::from_millis(340);
+
+/// Reserves start times for the process-wide public-gateway request stream.
+#[derive(Default)]
+struct RequestPace {
+    next: Option<Instant>,
+}
+
+impl RequestPace {
+    /// Reserve this request's start, returning the instant to wait for when
+    /// an earlier request owns the next slot. Slots are reserved in call
+    /// order before sleeping, so concurrent callers can't bunch up.
+    fn reserve(&mut self) -> Option<Instant> {
+        self.reserve_at(Instant::now())
+    }
+
+    /// [`reserve`](Self::reserve) against an explicit clock, so the spacing
+    /// truth table is testable without a paused runtime.
+    fn reserve_at(&mut self, now: Instant) -> Option<Instant> {
+        let start = self.next.filter(|next| *next > now).unwrap_or(now);
+        self.next = Some(start + SAFE_REQUEST_SPACING);
+        (start > now).then_some(start)
+    }
+}
+
+/// One lock for every request to the public gateway. Mirrors are not paced:
+/// their quota is the operator's, not Safe's.
+static SAFE_REQUEST_PACE: Mutex<RequestPace> = Mutex::const_new(RequestPace { next: None });
+
+async fn pace(access: &Access) {
+    if matches!(access, Access::Mirror) {
+        return;
+    }
+    let wait_until = SAFE_REQUEST_PACE.lock().await.reserve();
+    if let Some(until) = wait_until {
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+/// Send one Safe-service request after its paced slot. Every read and write
+/// funnels through here, so no call path can bypass the cap.
+async fn send(
+    access: &Access,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    pace(access).await;
+    access.apply(request).send().await
+}
+
 const ADD_SAFE_KEY: &str = "Add a Safe API key under Settings > Networks > Safe TX Service.";
 
 /// A user-facing sentence for a quota or auth refusal from Safe's gateway, or
@@ -594,10 +656,9 @@ pub async fn fetch_pending(
     let mut offset = 0usize;
     for _ in 0..QUEUE_MAX_PAGES {
         let url = queue_url(base, safe, chain, current_nonce, offset);
-        let resp =
-            access.apply(client.get(&url)).send().await.map_err(|e| {
-                format!("safe-service GET: {}", crate::indexer::redact_url_in_err(e))
-            })?;
+        let resp = send(&access, client.get(&url))
+            .await
+            .map_err(|e| format!("safe-service GET: {}", crate::indexer::redact_url_in_err(e)))?;
         let page: MultisigPage = check_status("safe-service queue", &access, resp)
             .await?
             .json()
@@ -747,9 +808,7 @@ pub async fn fetch_detail(
     let current_nonce = current_safe_nonce(net, safe, chain).await?;
     let url = detail_url(base, safe_tx_hash, chain);
     let access = Access::current(base);
-    let resp = access
-        .apply(crate::indexer::http_client_or_err()?.get(&url))
-        .send()
+    let resp = send(&access, crate::indexer::http_client_or_err()?.get(&url))
         .await
         .map_err(|e| {
             format!(
@@ -831,17 +890,19 @@ pub async fn propose(
         origin: origin.map(str::to_string),
     };
     let access = Access::current(base);
-    let resp = access
-        .apply(crate::indexer::http_client_or_err()?.post(propose_url(base, safe, chain)))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            format!(
-                "safe-service propose: {}",
-                crate::indexer::redact_url_in_err(e)
-            )
-        })?;
+    let resp = send(
+        &access,
+        crate::indexer::http_client_or_err()?
+            .post(propose_url(base, safe, chain))
+            .json(&body),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "safe-service propose: {}",
+            crate::indexer::redact_url_in_err(e)
+        )
+    })?;
     check_status("safe-service propose", &access, resp).await?;
     Ok(())
 }
@@ -858,23 +919,19 @@ pub async fn confirm(
         signature: signature.to_string(),
     };
     let access = Access::current(base);
-    let resp = access
-        .apply(
-            crate::indexer::http_client_or_err()?.post(confirmations_url(
-                base,
-                safe_tx_hash,
-                chain,
-            )),
+    let resp = send(
+        &access,
+        crate::indexer::http_client_or_err()?
+            .post(confirmations_url(base, safe_tx_hash, chain))
+            .json(&body),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "safe-service confirm: {}",
+            crate::indexer::redact_url_in_err(e)
         )
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            format!(
-                "safe-service confirm: {}",
-                crate::indexer::redact_url_in_err(e)
-            )
-        })?;
+    })?;
     check_status("safe-service confirm", &access, resp).await?;
     Ok(())
 }
@@ -1285,6 +1342,32 @@ mod tests {
         assert_eq!(reset_phrase(7_300).as_deref(), Some("about 2 hours"));
         assert_eq!(reset_phrase(209_151).as_deref(), Some("about 2 days"));
         assert_eq!(reset_phrase(u64::MAX), None);
+    }
+
+    // ── Request pacing ───────────────────────────────────────────────
+
+    #[test]
+    fn request_pace_never_allows_a_fourth_start_in_one_second() {
+        let mut pace = RequestPace::default();
+        let t0 = Instant::now();
+        assert_eq!(pace.reserve_at(t0), None, "the first request starts now");
+        assert_eq!(pace.reserve_at(t0), Some(t0 + SAFE_REQUEST_SPACING));
+        assert_eq!(pace.reserve_at(t0), Some(t0 + 2 * SAFE_REQUEST_SPACING));
+        // Three starts fit inside one second; the fourth must not.
+        assert!(3 * SAFE_REQUEST_SPACING > Duration::from_secs(1));
+        assert_eq!(pace.reserve_at(t0), Some(t0 + 3 * SAFE_REQUEST_SPACING));
+    }
+
+    #[test]
+    fn request_pace_does_not_bank_idle_slots() {
+        let mut pace = RequestPace::default();
+        let t0 = Instant::now();
+        assert_eq!(pace.reserve_at(t0), None);
+        assert_eq!(
+            pace.reserve_at(t0 + Duration::from_secs(1)),
+            None,
+            "after an idle second the next request starts immediately"
+        );
     }
 
     // ── parsable_confirmations ───────────────────────────────────────

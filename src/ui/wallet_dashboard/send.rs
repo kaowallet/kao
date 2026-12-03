@@ -1686,6 +1686,18 @@ impl SendPane {
         .width(Length::Fill)
         .into()
     }
+
+    /// Recipient currently entered, for the dashboard's contact-return test.
+    #[cfg(test)]
+    pub(crate) fn test_recipient(&self) -> Option<Address> {
+        self.resolution.recipient()
+    }
+
+    /// Current wizard step, for the dashboard's contact-return test.
+    #[cfg(test)]
+    pub(crate) fn test_step(&self) -> u8 {
+        self.step
+    }
 } // end impl SendPane
 
 // ── Free helpers ────────────────────────────────────────────────────────────

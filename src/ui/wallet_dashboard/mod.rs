@@ -964,6 +964,16 @@ struct RenameDraft {
     text: String,
 }
 
+/// The Send draft parked while Settings → Contacts is open from the Send
+/// pane's "Save as contact" CTA. Saving or backing out of the contact form
+/// restores this draft (and the nav it was opened from) instead of leaving
+/// the user stranded in Settings.
+#[derive(Debug)]
+struct SendContactReturn {
+    pane: Box<SendPane>,
+    nav: Nav,
+}
+
 #[derive(Debug)]
 pub struct WalletScreen {
     /// Live signer kept alive for the dashboard's session. Hardware variants
@@ -1000,6 +1010,9 @@ pub struct WalletScreen {
     checkpoint_refreshing: bool,
     /// Which Settings sub-screen is currently rendered.
     settings_pane: SettingsPane,
+    /// The Send draft replaced by Settings → Contacts when the user came
+    /// from the Send pane's "Save as contact" CTA. Restored on save/back.
+    send_contact_return: Option<SendContactReturn>,
     /// The vault revision an open history pane (Signed messages, Connection history) was last
     /// seeded at; it reseeds when the vault moves past it (`refresh_history_views`).
     settings_history_rev: Option<u64>,
@@ -1228,6 +1241,7 @@ impl WalletScreen {
             verification: VerificationStatus::Connecting,
             checkpoint_refreshing: false,
             settings_pane: SettingsPane::Root,
+            send_contact_return: None,
             settings_history_rev: None,
             portfolio,
             portfolio_loading,
@@ -1554,6 +1568,21 @@ impl WalletScreen {
             &self.safes,
             self.active_index,
         ));
+    }
+
+    /// Restore the Send draft parked by `OpenContactsPaneWith`, if any.
+    /// Returns whether this Contacts visit actually came from Send.
+    fn restore_send_after_contacts(&mut self) -> bool {
+        let Some(SendContactReturn { pane, nav }) = self.send_contact_return.take() else {
+            return false;
+        };
+
+        self.nav = nav;
+        self.settings_pane = SettingsPane::Root;
+        self.modal = Modal::Send(pane);
+        self.chrome.open();
+
+        true
     }
 
     /// Show Settings → Signed messages, from the vault (empty without a WalletConnect slot).
@@ -5516,6 +5545,9 @@ impl WalletScreen {
             Message::SelectNav(nav) => {
                 if self.nav != nav {
                     self.settings_pane = SettingsPane::Root;
+                    // Leaving the contacts form abandons the parked Send
+                    // draft rather than letting it reappear much later.
+                    self.send_contact_return = None;
                 }
                 self.nav = nav;
                 // Lazy-load the activity feed on the first switch into
@@ -5548,6 +5580,8 @@ impl WalletScreen {
                 }
             }
             Message::OpenSend => {
+                // A fresh Send supersedes any contact-save round-trip.
+                self.send_contact_return = None;
                 // Safe mode: route Send to the unified SendPane in
                 // Safe mode. The EOA signer stays alive in
                 // `self.signer` and gets moved into the broadcast
@@ -7663,6 +7697,8 @@ impl WalletScreen {
                 self.settings_pane = SettingsPane::Root;
             }
             Message::OpenContactsSettings => {
+                // Reached from Settings, not from a Send draft.
+                self.send_contact_return = None;
                 self.settings_pane =
                     SettingsPane::Contacts(ContactsPane::new(self.contacts.clone()));
             }
@@ -7723,10 +7759,23 @@ impl WalletScreen {
                 return (task, None);
             }
             Message::OpenContactsPaneWith { address, ens } => {
-                // From the Send pane's "Save as contact" CTA. Switch
-                // the nav to Settings, close the Send modal (the chrome
-                // animation drives the swap), and open the contacts
-                // pane in Add mode pre-filled.
+                // From the Send pane's "Save as contact" CTA. Park the
+                // Send draft (so saving or backing out can return to it),
+                // switch the nav to Settings, and open the contacts pane
+                // in Add mode pre-filled.
+                let return_nav = self.nav;
+                let send_pane = match std::mem::replace(&mut self.modal, Modal::None) {
+                    Modal::Send(pane) => Some(pane),
+                    other => {
+                        self.modal = other;
+                        None
+                    }
+                };
+                self.send_contact_return = send_pane.map(|pane| SendContactReturn {
+                    pane,
+                    nav: return_nav,
+                });
+
                 self.nav = Nav::Settings;
                 self.settings_pane = SettingsPane::Contacts(ContactsPane::new_with_prefill(
                     self.contacts.clone(),
@@ -7759,10 +7808,16 @@ impl WalletScreen {
                 let task = task.map(Message::Contacts);
                 match outcome {
                     Some(contacts_settings::Outcome::Closed) => {
-                        self.settings_pane = SettingsPane::Root;
+                        if !self.restore_send_after_contacts() {
+                            self.settings_pane = SettingsPane::Root;
+                        }
                         return (Task::batch([task, ens_task]), None);
                     }
                     Some(contacts_settings::Outcome::SaveRequested(vec)) => {
+                        // On the CTA path, saving returns to the Send draft
+                        // (the App still persists the new book via the
+                        // `SaveContacts` outcome).
+                        self.restore_send_after_contacts();
                         return (
                             Task::batch([task, ens_task]),
                             Some(Outcome::SaveContacts(vec)),
@@ -21873,13 +21928,16 @@ mod tests {
         use iced_test::simulator;
         use std::time::Duration;
 
+        /// The fresh recipient used by both tests below.
+        const NEW_RECIPIENT: u8 = 0x77;
+
         /// Drive the flow up to and including saving the contact, exactly as
         /// the user does: click the Send CTA, fill the focused contact form,
         /// click Save. Returns the dashboard after the App-side effects
         /// (writing the new book) have been applied.
         fn save_contact_from_send() -> WalletScreen {
             let mut screen = screen_with_key();
-            let recipient = addr(0x77);
+            let recipient = addr(NEW_RECIPIENT);
 
             let _ = screen.update(Message::OpenSend);
             let _ = screen.update(Message::Send(send::Message::SetTo(format!(
@@ -21949,11 +22007,9 @@ mod tests {
             assert_eq!(book.iter().next().expect("saved contact").name, "Alice");
         }
 
-        /// The behaviour we want, recorded while broken: after saving the
-        /// contact Kao should put the user back on the Send screen with the
-        /// recipient still filled, not leave them in Settings → Contacts.
+        /// After saving the contact Kao returns to the Send screen with the
+        /// recipient still filled, not Settings → Contacts.
         #[test]
-        #[ignore = "known bug: saving a contact from the Send CTA stays in Settings instead of returning to Send"]
         fn saving_contact_from_send_returns_to_send_screen() {
             let screen = save_contact_from_send();
 
@@ -21962,11 +22018,18 @@ mod tests {
                 Nav::Home,
                 "saving the contact should return to the dashboard/send screen"
             );
-            assert!(
-                matches!(screen.modal, Modal::Send(_)),
-                "the Send modal should be open again; got {}",
-                screen.modal.name()
-            );
+
+            match &screen.modal {
+                Modal::Send(pane) => {
+                    assert_eq!(pane.test_step(), 0, "should be back on the recipient step");
+                    assert_eq!(
+                        pane.test_recipient(),
+                        Some(addr(NEW_RECIPIENT)),
+                        "the recipient address should still be filled"
+                    );
+                }
+                other => panic!("the Send modal should be open again; got {}", other.name()),
+            }
         }
     }
 }

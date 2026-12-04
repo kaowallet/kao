@@ -125,7 +125,9 @@ revm = { version = "43.0.3", default-features = false, features = [
     "optional_eip3607",
     "optional_no_base_fee",
 ] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+# `http2`: was already on through helios' default features; declared because Kao's own TLS config
+# (`src/tls.rs`) offers `h2` in ALPN, and a negotiated `h2` must be one reqwest can speak.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "http2"] }
 # `http::Uri` is the exact parser reqwest/hyper-util use for the `ALL_PROXY`
 # value, so we reuse it to validate a user's proxy address before storing it —
 # rejecting anything that would make reqwest silently ignore the proxy and
@@ -146,14 +148,19 @@ tokio = { version = "1", features = ["rt", "sync", "net", "io-util", "time", "ma
 # dials directly and would bypass the proxy. Same 0.29 build and features
 # alloy's `provider-ws` already pulls in, so nothing new enters the tree.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "stream", "rustls-tls-webpki-roots"] }
-# The relay's TLS config is built explicitly on the ring provider (the one
-# Kao's reqwest 0.12 uses). `default-features = false` matters: rustls'
-# defaults add `logging` + `prefer-post-quantum`, which no crate enables
-# today and which would change every rustls user in the process (reqwest
-# included). Never `ClientConfig::builder()` / `install_default()` — with
-# both ring and aws-lc-rs compiled in, the former panics and the latter
-# would silently re-point reqwest's provider.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# Every TLS config Kao builds (`src/tls.rs`: its reqwest 0.12 clients, alloy's
+# reqwest 0.13 RPC clients, the WalletConnect relay) sits on an explicit
+# aws-lc-rs provider with the hybrid post-quantum group X25519MLKEM768 first.
+# aws-lc-rs was already compiled in (reqwest 0.13 / alloy). The group order is
+# set in code rather than via rustls' `prefer-post-quantum` default feature,
+# hence `default-features = false`. Never `ClientConfig::builder()` /
+# `install_default()` — with both ring and aws-lc-rs compiled in, the former
+# panics and the latter would silently re-point every reqwest client.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+# The platform certificate verifier reqwest 0.13 uses by default, so alloy's RPC
+# clients keep trusting OS roots once `src/tls.rs` hands them a preconfigured
+# TLS config. Same 0.7 build reqwest 0.13 already pulls in.
+rustls-platform-verifier = "0.7"
 # Mozilla roots for the relay's TLS (the same set reqwest/hyper-rustls bundle).
 webpki-roots = "1"
 toml = "1"

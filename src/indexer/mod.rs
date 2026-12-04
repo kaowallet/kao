@@ -186,7 +186,7 @@ pub(crate) fn http_client() -> Option<&'static reqwest::Client> {
             // surface a network error rather than panicking a UI task (which
             // would take down the whole window). The failure is deterministic,
             // so caching it is correct: a retry would fail identically.
-            reqwest::Client::builder()
+            crate::tls::http_client_builder()
                 .timeout(Duration::from_secs(20))
                 .user_agent(concat!("kao/", env!("CARGO_PKG_VERSION")))
                 .build()

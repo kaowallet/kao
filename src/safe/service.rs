@@ -1236,7 +1236,12 @@ mod tests {
 
     fn auth_header(access: &Access) -> Option<String> {
         access
-            .apply(reqwest::Client::new().get("https://example.org/"))
+            .apply(
+                crate::tls::http_client_builder()
+                    .build()
+                    .unwrap()
+                    .get("https://example.org/"),
+            )
             .build()
             .unwrap()
             .headers()

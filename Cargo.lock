@@ -6692,6 +6692,7 @@ dependencies = [
  "revm 43.0.3",
  "rusb",
  "rustls 0.23.46",
+ "rustls-platform-verifier",
  "secrecy",
  "serde",
  "serde_json",

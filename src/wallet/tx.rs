@@ -639,7 +639,7 @@ mod tests {
         let signer = KaoSigner::Local(PrivateKeySigner::random());
         // The guard returns before signing/broadcast, so the provider is
         // never contacted — a non-routable URL is fine.
-        let provider = RootProvider::<Ethereum>::new_http("http://127.0.0.1:1".parse().unwrap());
+        let provider = crate::net::provider_for_url("http://127.0.0.1:1".parse().unwrap());
         let plan = SendPlan {
             from: signer.address(),
             recipient: Address::ZERO,
@@ -659,7 +659,7 @@ mod tests {
     async fn sign_and_send_refuses_zero_recipient_erc20() {
         use alloy::signers::local::PrivateKeySigner;
         let signer = KaoSigner::Local(PrivateKeySigner::random());
-        let provider = RootProvider::<Ethereum>::new_http("http://127.0.0.1:1".parse().unwrap());
+        let provider = crate::net::provider_for_url("http://127.0.0.1:1".parse().unwrap());
         // ERC-20: the tx `to` is the (non-zero) contract, but the recipient
         // buried in the transfer calldata is zero — exactly the case a
         // `to`-only check would wave through. The guard inspects
@@ -685,7 +685,7 @@ mod tests {
         use alloy::signers::local::PrivateKeySigner;
 
         let signer = KaoSigner::Local(PrivateKeySigner::random());
-        let provider = RootProvider::<Ethereum>::new_http("http://127.0.0.1:1".parse().unwrap());
+        let provider = crate::net::provider_for_url("http://127.0.0.1:1".parse().unwrap());
         let reviewed = SendPlan {
             from: signer.address(),
             recipient: address!("000000000000000000000000000000000000dEaD"),

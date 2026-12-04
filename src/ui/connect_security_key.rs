@@ -966,7 +966,10 @@ fn done_body<'a>(
         vspace(14),
         screen_subtitle(t, "Nothing is on-chain until its first transaction."),
         vspace(4),
-        screen_subtitle(t, "It can receive now. Sending from it is not built yet."),
+        screen_subtitle(
+            t,
+            "It can receive now. Its first send also deploys it, so fund it first."
+        ),
         vspace(20),
         primary_button(t, "Continue", true).on_press(Message::Continue),
     ]

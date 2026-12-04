@@ -22,7 +22,7 @@ use super::zerodev::WebAuthnKey;
 use super::{AaError, EntryPoint};
 
 /// One account, under one implementation.
-pub trait Account: std::fmt::Debug {
+pub trait Account: std::fmt::Debug + Send + Sync {
     fn implementation(&self) -> Implementation;
     /// The only `EntryPoint` the account accepts operations from.
     fn entry_point(&self) -> EntryPoint;

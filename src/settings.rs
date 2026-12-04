@@ -3408,4 +3408,88 @@ enabled = true
             "{dump}"
         );
     }
+
+    // ── Bundler persistence ──────────────────────────────────────────
+    // Pure parse/serialize only: nothing here calls a setter or writes disk.
+
+    #[test]
+    fn bundler_defaults_are_absent_from_a_stock_config() {
+        let text = serialize(&default_state());
+        for word in ["bundler", "pimlico", "alchemy", "candide"] {
+            assert!(
+                !text.contains(word),
+                "stock config mentions {word}:\n{text}"
+            );
+        }
+        assert_eq!(parse("").bundler, BundlerSettings::default());
+    }
+
+    #[test]
+    fn bundler_settings_round_trip_per_provider_and_custom_url() {
+        let original = State {
+            bundler: BundlerSettings {
+                provider: BundlerProvider::Candide,
+                pimlico_key: Some("pim_KEY-1".into()),
+                alchemy_key: Some("alch_KEY-2".into()),
+                candide_key: Some("cand_KEY-3".into()),
+                custom_url: Some("https://bundler.example/{chain_id}/rpc".into()),
+            },
+            ..default_state()
+        };
+        let text = serialize(&original);
+        let parsed = parse(&text);
+
+        assert_eq!(parsed.bundler, original.bundler);
+        // The provider is persisted by its stable key string, not its label.
+        assert!(
+            text.contains("bundler_provider = \"candide\""),
+            "missing provider key:\n{text}"
+        );
+        // This file stores keys on purpose: each one must survive, unredacted,
+        // under the field that belongs to its provider.
+        for field in [
+            "bundler_pimlico_key = \"pim_KEY-1\"",
+            "bundler_alchemy_key = \"alch_KEY-2\"",
+            "bundler_candide_key = \"cand_KEY-3\"",
+            "bundler_custom_url = \"https://bundler.example/{chain_id}/rpc\"",
+        ] {
+            assert!(text.contains(field), "missing {field:?} in:\n{text}");
+        }
+        assert_eq!(
+            parsed.bundler.key_of(BundlerProvider::Pimlico),
+            Some("pim_KEY-1")
+        );
+        assert_eq!(
+            parsed.bundler.key_of(BundlerProvider::Alchemy),
+            Some("alch_KEY-2")
+        );
+        assert_eq!(
+            parsed.bundler.key_of(BundlerProvider::Candide),
+            Some("cand_KEY-3")
+        );
+    }
+
+    #[test]
+    fn unknown_provider_and_malformed_values_fall_back_safely() {
+        let parsed = parse(
+            "bundler_provider = \"stackup\"\n\
+             bundler_pimlico_key = \"  pim_ok  \"\n\
+             bundler_alchemy_key = \"bad key\"\n\
+             bundler_custom_url = \"http://bundler.example/rpc\"\n",
+        );
+        // An unknown name falls back to the default provider, not an error.
+        assert_eq!(parsed.bundler.provider, BundlerProvider::Pimlico);
+        // The usable key is trimmed; the malformed key and remote plain-HTTP
+        // URL are dropped rather than kept in an unsafe form.
+        assert_eq!(parsed.bundler.pimlico_key.as_deref(), Some("pim_ok"));
+        assert_eq!(parsed.bundler.alchemy_key, None);
+        assert_eq!(parsed.bundler.custom_url, None);
+        // Pimlico works without a key, so the fallback still reports no problem.
+        assert_eq!(parsed.bundler.problem(), None);
+
+        // Bundler keys with no provider line parse fine and use the default.
+        let keys_only = parse("bundler_candide_key = \"cand_only\"\n");
+        assert_eq!(keys_only.bundler.provider, BundlerProvider::Pimlico);
+        assert_eq!(keys_only.bundler.candide_key.as_deref(), Some("cand_only"));
+    }
 }

@@ -337,4 +337,114 @@ mod tests {
 
         assert_eq!(apply(&mut s, messages), Some(Outcome::Back));
     }
+
+    #[test]
+    fn new_account_picker_shows_the_third_choice_and_hint() {
+        let mut s = SelectHardwareWalletScreen::for_new_account();
+        let messages = {
+            let mut ui = simulator(s.view());
+
+            assert!(
+                ui.find("Connect Ledger").is_ok(),
+                "the Ledger card should still be offered"
+            );
+            assert!(
+                ui.find("Sign with a Ledger hardware wallet").is_ok(),
+                "the Ledger card's sub-line should render"
+            );
+            assert!(
+                ui.find("Connect Trezor").is_ok(),
+                "the Trezor card should still be offered"
+            );
+            assert!(
+                ui.find("Sign with a Trezor hardware wallet").is_ok(),
+                "the Trezor card's sub-line should render"
+            );
+
+            assert!(
+                ui.find("Use a Security Key").is_ok(),
+                "the security key card should be the third choice"
+            );
+            assert!(
+                ui.find("A smart account owned by a YubiKey or Nitrokey")
+                    .is_ok(),
+                "the security key card should explain what it connects"
+            );
+            assert!(
+                ui.find("3").is_ok(),
+                "the security key card and hint should show its number"
+            );
+            assert!(
+                ui.find("pick a device").is_ok(),
+                "the keyboard hint should be rendered"
+            );
+
+            ui.click("Use a Security Key")
+                .expect("the security key card should be clickable");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(apply(&mut s, messages), Some(Outcome::SecurityKey));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_follow_whether_the_key_choice_is_offered() {
+        let press = |key: keyboard::Key, code: keyboard::key::Code| {
+            Message::KeyboardEvent(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let digit =
+            |c: &str, code: keyboard::key::Code| press(keyboard::Key::Character(c.into()), code);
+        let escape = || {
+            press(
+                keyboard::Key::Named(keyboard::key::Named::Escape),
+                keyboard::key::Code::Escape,
+            )
+        };
+
+        let mut s = SelectHardwareWalletScreen::for_new_account();
+        assert_eq!(
+            apply(&mut s, [digit("1", keyboard::key::Code::Digit1)]),
+            Some(Outcome::Ledger)
+        );
+        assert_eq!(
+            apply(&mut s, [digit("2", keyboard::key::Code::Digit2)]),
+            Some(Outcome::Trezor)
+        );
+        assert_eq!(
+            apply(&mut s, [digit("3", keyboard::key::Code::Digit3)]),
+            Some(Outcome::SecurityKey)
+        );
+        assert_eq!(apply(&mut s, [escape()]), Some(Outcome::Back));
+        assert_eq!(
+            s.update(Message::ConnectSecurityKey).1,
+            Some(Outcome::SecurityKey)
+        );
+
+        // Where an EOA signer is being picked, the key choice is absent and
+        // its digit must stay inert; the other shortcuts keep working.
+        let mut s = SelectHardwareWalletScreen::default();
+        assert_eq!(
+            apply(&mut s, [digit("3", keyboard::key::Code::Digit3)]),
+            None,
+            "3 must not select a choice that is not offered"
+        );
+        assert_eq!(
+            apply(&mut s, [digit("1", keyboard::key::Code::Digit1)]),
+            Some(Outcome::Ledger)
+        );
+        assert_eq!(
+            apply(&mut s, [digit("2", keyboard::key::Code::Digit2)]),
+            Some(Outcome::Trezor)
+        );
+        assert_eq!(apply(&mut s, [escape()]), Some(Outcome::Back));
+        assert_eq!(s.update(Message::ConnectSecurityKey).1, None);
+    }
 }

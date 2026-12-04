@@ -402,4 +402,116 @@ mod tests {
             assert!(!debug.contains(secret), "{debug}");
         }
     }
+
+    #[test]
+    fn custom_url_replaces_every_chain_placeholder() {
+        let repeated = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            custom_url: Some("https://bundler.example/{chain_id}/rpc/{chain_id}".into()),
+            ..BundlerSettings::default()
+        };
+        assert_eq!(url(&repeated, 10), "https://bundler.example/10/rpc/10");
+
+        let fixed = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            custom_url: Some("https://bundler.example/rpc".into()),
+            ..BundlerSettings::default()
+        };
+        assert_eq!(url(&fixed, 1), "https://bundler.example/rpc");
+        assert_eq!(url(&fixed, 8453), "https://bundler.example/rpc");
+
+        let in_path = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            custom_url: Some("https://bundler.example/rpc/{chain_id}".into()),
+            ..BundlerSettings::default()
+        };
+        assert!(valid_custom_url("https://bundler.example/rpc/{chain_id}"));
+        assert_eq!(url(&in_path, 10), "https://bundler.example/rpc/10");
+    }
+
+    #[test]
+    fn endpoint_survives_large_and_zero_chain_ids() {
+        let cases = [
+            ("pimlico keyless", BundlerSettings::default()),
+            ("candide with key", with(BundlerProvider::Candide)),
+            ("custom with placeholder", with(BundlerProvider::Custom)),
+        ];
+        for (name, settings) in cases {
+            for chain in [0u64, u64::MAX] {
+                let endpoint = settings
+                    .endpoint(chain)
+                    .unwrap_or_else(|_| panic!("{name} has no endpoint for chain {chain}"));
+                let text = endpoint.to_string();
+                assert!(
+                    url::Url::parse(&text).is_ok(),
+                    "{name} made an unparseable URL for chain {chain}: {text}"
+                );
+                assert!(
+                    text.contains(&chain.to_string()),
+                    "{name} chain {chain} missing from {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_metadata_is_consistent() {
+        use std::collections::HashSet;
+
+        assert_eq!(
+            BundlerProvider::ALL,
+            [
+                BundlerProvider::Pimlico,
+                BundlerProvider::Alchemy,
+                BundlerProvider::Candide,
+                BundlerProvider::Custom,
+            ]
+        );
+        let unique_variants: HashSet<_> = BundlerProvider::ALL.into_iter().collect();
+        assert_eq!(unique_variants.len(), BundlerProvider::ALL.len());
+
+        let mut labels = HashSet::new();
+        for provider in BundlerProvider::ALL {
+            assert_eq!(BundlerProvider::from_key(provider.key()), Some(provider));
+            assert!(!provider.label().is_empty(), "{provider:?} has no label");
+            assert!(
+                labels.insert(provider.label()),
+                "duplicate label {:?}",
+                provider.label()
+            );
+        }
+        assert_eq!(labels.len(), BundlerProvider::ALL.len());
+
+        assert_eq!(BundlerProvider::Pimlico.key_need(), KeyNeed::Optional);
+        assert_eq!(BundlerProvider::Alchemy.key_need(), KeyNeed::Required);
+        assert_eq!(BundlerProvider::Candide.key_need(), KeyNeed::Required);
+        assert_eq!(BundlerProvider::Custom.key_need(), KeyNeed::None);
+
+        let dirty = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            pimlico_key: Some("  pim_SECRET-1  ".into()),
+            alchemy_key: Some("alch_SECRET-2".into()),
+            candide_key: Some("cand_SECRET-3".into()),
+            custom_url: Some(
+                "  https://bundler.example/{chain_id}/rpc?apikey=custom_SECRET-4  ".into(),
+            ),
+        };
+        let once = dirty.clone().sanitized();
+        let twice = once.clone().sanitized();
+        assert_eq!(once, twice);
+        assert_eq!(once.pimlico_key.as_deref(), Some("pim_SECRET-1"));
+        assert_eq!(once.alchemy_key.as_deref(), Some("alch_SECRET-2"));
+        assert_eq!(once.candide_key.as_deref(), Some("cand_SECRET-3"));
+        assert!(once.custom_url.is_some());
+
+        let debug = format!("{once:?}");
+        for secret in [
+            "pim_SECRET-1",
+            "alch_SECRET-2",
+            "cand_SECRET-3",
+            "custom_SECRET-4",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
 }

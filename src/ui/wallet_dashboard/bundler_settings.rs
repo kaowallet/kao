@@ -476,6 +476,94 @@ mod tests {
     }
 
     #[test]
+    fn new_seeds_every_providers_saved_keys_and_save_keeps_them() {
+        let saved = BundlerSettings {
+            provider: BundlerProvider::Pimlico,
+            pimlico_key: Some("pim_KEY-1".into()),
+            alchemy_key: Some("alch_KEY-2".into()),
+            candide_key: Some("cand_KEY-3".into()),
+            custom_url: Some("https://old.example/{chain_id}".into()),
+        };
+        let mut pane = BundlerPane::new(saved);
+
+        // Every provider's key is seeded into its own buffer, picked or not.
+        assert_eq!(pane.pimlico_key.as_str(), "pim_KEY-1");
+        assert_eq!(pane.alchemy_key.as_str(), "alch_KEY-2");
+        assert_eq!(pane.candide_key.as_str(), "cand_KEY-3");
+        assert_eq!(pane.custom_url.as_str(), "https://old.example/{chain_id}");
+
+        // A small edit under Custom must not lose the other providers' keys.
+        pane.update(Message::Pick(BundlerProvider::Custom));
+        pane.update(Message::UrlInput("https://new.example/rpc".into()));
+        let written = save(&mut pane).expect("the custom URL is valid");
+
+        assert_eq!(written.provider, BundlerProvider::Custom);
+        assert_eq!(
+            written.custom_url.as_deref(),
+            Some("https://new.example/rpc")
+        );
+        assert_eq!(written.pimlico_key.as_deref(), Some("pim_KEY-1"));
+        assert_eq!(written.alchemy_key.as_deref(), Some("alch_KEY-2"));
+        assert_eq!(written.candide_key.as_deref(), Some("cand_KEY-3"));
+    }
+
+    #[test]
+    fn saving_drops_malformed_unpicked_fields() {
+        // Saved settings are not sanitized on the way in: the pane keeps these buffers as-is.
+        let saved = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            pimlico_key: Some("bad key".into()),
+            alchemy_key: Some("bad key".into()),
+            candide_key: Some("bad key".into()),
+            custom_url: Some("https://old.example/{chain_id}".into()),
+        };
+        let mut pane = BundlerPane::new(saved);
+        assert_eq!(pane.pimlico_key.as_str(), "bad key");
+
+        pane.update(Message::UrlInput("https://new.example/rpc".into()));
+        let written = save(&mut pane).expect("the custom URL is valid");
+
+        assert_eq!(written.provider, BundlerProvider::Custom);
+        assert_eq!(
+            written.custom_url.as_deref(),
+            Some("https://new.example/rpc")
+        );
+        assert!(
+            written.pimlico_key.is_none(),
+            "malformed Pimlico key dropped"
+        );
+        assert!(
+            written.alchemy_key.is_none(),
+            "malformed Alchemy key dropped"
+        );
+        assert!(
+            written.candide_key.is_none(),
+            "malformed Candide key dropped"
+        );
+    }
+
+    #[test]
+    fn a_no_op_save_on_a_clean_pane_returns_no_outcome() {
+        let saved = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            pimlico_key: Some("pim_KEY-1".into()),
+            alchemy_key: Some("alch_KEY-2".into()),
+            candide_key: Some("cand_KEY-3".into()),
+            custom_url: Some("https://bundler.example/{chain_id}".into()),
+        };
+        let mut pane = BundlerPane::new(saved);
+
+        assert!(!pane.dirty(), "a fresh pane matches what is saved");
+        assert!(pane.update(Message::Save).is_none(), "nothing changed");
+
+        // Pimlico works without a key, but picking it is still a change to the draft.
+        pane.update(Message::Pick(BundlerProvider::Pimlico));
+        assert!(pane.dirty(), "the provider is part of the draft");
+        assert_eq!(pane.problem(), None, "Pimlico needs no key");
+        assert!(pane.can_save(), "valid, but no longer a no-op");
+    }
+
+    #[test]
     fn the_view_picks_a_provider_and_goes_back() {
         let mut pane = BundlerPane::new(BundlerSettings::default());
         let messages = {

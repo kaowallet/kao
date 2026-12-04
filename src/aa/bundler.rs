@@ -248,7 +248,7 @@ fn map_rpc_error(e: RpcError<TransportErrorKind>) -> AaError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex};
 
     use alloy::primitives::{b256, bytes};
@@ -258,11 +258,11 @@ mod tests {
     use super::super::userop::tests::{full, minimal};
     use super::*;
 
-    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+    pub(in crate::aa) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
     /// A loopback JSON-RPC server answering each request with `answer(method, params)`:
     /// `Ok` becomes a result, `Err` a JSON-RPC error object. Returns its URL and the calls seen.
-    async fn serve(
+    pub(in crate::aa) async fn serve(
         answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> (url::Url, Calls) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

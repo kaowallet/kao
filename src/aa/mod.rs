@@ -24,7 +24,8 @@
 //!   security key through that validator,
 //! - [`account`]: the choice between them,
 //! - [`ctap`]: the USB conversation with the key itself,
-//! - [`provider`]: which bundler the user chose, and its URL.
+//! - [`provider`]: which bundler the user chose, and its URL,
+//! - [`send`]: one operation from a list of calls to its receipt.
 //!
 //! Not here yet: a post-quantum validator, the review of a `UserOp` before signing, and any UI.
 //! Nothing in the app calls this module until those exist, hence the `dead_code` allowance.
@@ -42,6 +43,7 @@ pub mod erc7579;
 pub mod kernel;
 pub mod nexus;
 pub mod provider;
+pub mod send;
 pub mod userop;
 pub mod webauthn;
 pub mod zerodev;

@@ -1540,10 +1540,6 @@ pub fn security_key_account(
 /// That can only mean the derivation changed since, and an operation built
 /// from it would be for a different account than the one the user sees and
 /// funded, so nothing may be signed.
-#[allow(
-    dead_code,
-    reason = "called by the user-operation send flow, which is not built yet"
-)]
 pub fn security_key_account_of(
     desc: &AccountDescriptor,
 ) -> Option<Result<Box<dyn crate::aa::account::Account>, crate::aa::AaError>> {

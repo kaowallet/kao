@@ -310,3 +310,158 @@ pub(super) fn format_relative(now: u64, then: u64) -> String {
     }
     format!("{days} days ago")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::TxStatus;
+    use crate::ui::kao_theme::ThemeKind;
+    use crate::wallet::Contact;
+    use alloy::primitives::{B256, U256};
+    use iced_test::simulator;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    fn tx(direction: TxDirection, from: u8, to: Option<u8>, value: u64, chain: Chain) -> IndexedTx {
+        IndexedTx {
+            hash: B256::ZERO,
+            block_number: 1,
+            timestamp: 0,
+            from: Address::repeat_byte(from),
+            to: to.map(Address::repeat_byte),
+            value: U256::from(value),
+            gas_used: None,
+            gas_price: None,
+            status: TxStatus::Success,
+            direction,
+            method: None,
+            token: None,
+            chain,
+        }
+    }
+
+    fn contact(byte: u8, name: &str) -> Contact {
+        Contact {
+            name: name.into(),
+            address: [byte; 20],
+            kaomoji: String::new(),
+            notes: String::new(),
+            ens: None,
+        }
+    }
+
+    #[test]
+    fn an_empty_history_renders_the_empty_state_not_an_error() {
+        let txs = Vec::new();
+        let contacts = ContactsBook::new();
+
+        let mut ui = simulator(view(
+            theme(),
+            Address::repeat_byte(0x01),
+            &txs,
+            false,
+            None,
+            &contacts,
+        ));
+
+        assert!(
+            ui.find("No transactions yet.").is_ok(),
+            "an empty history should say so",
+        );
+        assert!(
+            ui.find("Couldn't load activity.").is_err(),
+            "a successfully loaded empty history is not an error",
+        );
+        assert!(
+            ui.find("Retry").is_err(),
+            "the retry affordance is only for failures",
+        );
+    }
+
+    #[test]
+    fn a_failed_history_explains_itself_and_retry_emits_the_message() {
+        let txs = Vec::new();
+        let contacts = ContactsBook::new();
+
+        let mut ui = simulator(view(
+            theme(),
+            Address::repeat_byte(0x01),
+            &txs,
+            false,
+            Some("indexer down"),
+            &contacts,
+        ));
+
+        assert!(
+            ui.find("Couldn't load activity.").is_ok(),
+            "the failure state should explain itself",
+        );
+        assert!(
+            ui.find("No transactions yet.").is_err(),
+            "a failure must not masquerade as an empty history",
+        );
+
+        ui.click("Retry").expect("Retry button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::RetryHistory]),
+            "Retry should ask for a history refetch: {messages:?}",
+        );
+    }
+
+    /// Received rows label the sender (preferring a saved contact name) and
+    /// sent rows label the recipient; clicking a row opens its details by
+    /// index into the history slice.
+    #[test]
+    fn rows_render_direction_counterparty_and_amount_and_open_details() {
+        let owner = Address::repeat_byte(0x01);
+        let txs = vec![
+            tx(
+                TxDirection::In,
+                0xAA,
+                Some(0x01),
+                1_500_000_000_000_000_000,
+                Chain::Base,
+            ),
+            tx(
+                TxDirection::Out,
+                0x01,
+                Some(0x22),
+                250_000_000_000_000_000,
+                Chain::Optimism,
+            ),
+        ];
+        let contacts = ContactsBook::from_vec(vec![contact(0xAA, "Alice")]);
+
+        let mut ui = simulator(view(theme(), owner, &txs, false, None, &contacts));
+
+        assert!(
+            ui.find("From Alice").is_ok(),
+            "a known sender should be labelled with the contact name",
+        );
+        assert!(
+            ui.find("To 0x2222…2222").is_ok(),
+            "an unknown recipient should fall back to the short address",
+        );
+
+        // Native ETH amounts carry a direction sign and the token column
+        // shows the chain badge for merged feeds.
+        assert!(ui.find("+1.5000 ETH").is_ok(), "received ETH amount");
+        assert!(ui.find("−0.25 ETH").is_ok(), "sent ETH amount");
+        assert!(ui.find("Base").is_ok(), "received chain badge");
+        assert!(ui.find("Optimism").is_ok(), "sent chain badge");
+
+        ui.click("From Alice").expect("received row is clickable");
+        ui.click("To 0x2222…2222").expect("sent row is clickable");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::OpenTxDetails(0), Message::OpenTxDetails(1)]
+            ),
+            "each row should open details for its own index: {messages:?}",
+        );
+    }
+}

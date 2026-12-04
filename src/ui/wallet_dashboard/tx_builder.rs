@@ -2501,6 +2501,10 @@ impl TxBuilderApp {
             .unwrap_or(0);
         self.args = vec![String::new(); n];
         self.value_input = "0".into();
+        // A resolved name belongs to the old method's argument slot. Keep it
+        // and a blank field in the new method can encode the old address.
+        self.names
+            .retain(|slot, _| !matches!(slot, NameSlot::Arg(_)));
     }
 
     fn reset_read_args(&mut self) {
@@ -2509,6 +2513,10 @@ impl TxBuilderApp {
             .map(|m| m.inputs.len())
             .unwrap_or(0);
         self.read_args = vec![String::new(); n];
+        // Same reason as `reset_args`: a resolved read argument must not leak
+        // into a different method's blank slot.
+        self.names
+            .retain(|slot, _| !matches!(slot, NameSlot::ReadArg(_)));
     }
 
     /// Drop everything the composers hold, on both tabs.
@@ -4617,6 +4625,67 @@ mod tests {
         assert!(app.compose_call().is_err());
     }
 
+    /// A resolved name is stored by argument *slot*, not by method. Picking a
+    /// different function resets the arg box but leaves that resolution in the
+    /// map, so a now-blank address field can still encode as the previous
+    /// method's resolved address — and the CTA lights up over a field the user
+    /// can see is empty.
+    #[test]
+    fn switching_methods_does_not_reuse_a_resolved_argument_name() {
+        let mut app = safe_app();
+        let addr = address!("0x00000000000000000000000000000000C0FFEE00");
+        app.update(Message::AddrChanged(addr.to_string()));
+        app.update(Message::ShowAbiPaste);
+        app.update(Message::AbiPasteChanged(
+            r#"[{"type":"function","name":"approve","stateMutability":"nonpayable",
+                 "inputs":[{"name":"spender","type":"address"},{"name":"amount","type":"uint256"}]},
+                {"type":"function","name":"transfer","stateMutability":"nonpayable",
+                 "inputs":[{"name":"to","type":"address"}]}]"#
+                .into(),
+        ));
+        app.update(Message::LoadPastedAbi);
+        assert!(app.loaded.is_some(), "the pasted ABI loads");
+
+        let approve = app
+            .loaded
+            .as_ref()
+            .unwrap()
+            .methods
+            .iter()
+            .position(|m| m.name == "approve")
+            .unwrap();
+        let transfer = app
+            .loaded
+            .as_ref()
+            .unwrap()
+            .methods
+            .iter()
+            .position(|m| m.name == "transfer")
+            .unwrap();
+
+        app.update(Message::PickMethod(approve));
+        app.update(Message::ArgChanged(0, "vitalik.eth".into()));
+        resolve(&mut app, NameSlot::Arg(0), "vitalik.eth", NAMED);
+        app.update(Message::ArgChanged(1, "5".into()));
+        assert!(app.compose_valid(), "approve is fully filled in");
+
+        app.update(Message::PickMethod(transfer));
+        assert_eq!(
+            app.args,
+            vec![String::new()],
+            "the new method's address field starts blank",
+        );
+        assert!(
+            !app.compose_valid(),
+            "a blank address field must not inherit the previous method's resolved name",
+        );
+        app.update(Message::AddToBatch);
+        assert!(
+            app.batch.is_empty(),
+            "no call may be queued from a field the user sees as empty",
+        );
+    }
+
     #[test]
     fn the_raw_tab_takes_a_name_and_probes_what_it_resolves_to() {
         let mut app = eoa_app();
@@ -4843,6 +4912,67 @@ mod tests {
         // args reset for rapid batching, contract still loaded
         assert!(app.args.iter().all(|a| a.is_empty()));
         assert!(app.loaded.is_some());
+    }
+
+    /// The CTA is derived from `compose_valid`, but `AddToBatch` is reachable
+    /// from a stale frame or a keyboard shortcut. It must re-check the call
+    /// rather than queue a half-filled one.
+    #[test]
+    fn an_incomplete_argument_is_never_queued() {
+        let mut app = safe_app();
+        app.update(Message::AddrChanged(usdc().to_string()));
+        let to = address!("0x000000000000000000000000000000000000dEaD");
+        app.update(Message::ArgChanged(0, to.to_string()));
+        // `amount` is still blank.
+        assert!(
+            !app.compose_valid(),
+            "the CTA stays dark until every argument parses",
+        );
+
+        app.update(Message::AddToBatch);
+        assert!(app.batch.is_empty(), "an incomplete call is never queued");
+        assert!(
+            app.error_text().is_some_and(|e| !e.is_empty()),
+            "the refusal has to say why",
+        );
+    }
+
+    /// A queued call is a snapshot: editing the composer afterwards builds the
+    /// *next* call, and must not rewrite the bytes of the one already waiting.
+    #[test]
+    fn editing_an_argument_after_queuing_leaves_queued_calldata_alone() {
+        let mut app = safe_app();
+        app.update(Message::AddrChanged(usdc().to_string()));
+        let first_to = address!("0x000000000000000000000000000000000000dEaD");
+        app.update(Message::ArgChanged(0, first_to.to_string()));
+        app.update(Message::ArgChanged(1, "1000000".into()));
+        app.update(Message::AddToBatch);
+        assert_eq!(app.batch.len(), 1);
+        let queued = app.batch[0].data.clone();
+        assert_eq!(
+            U256::from_be_slice(&queued[36..68]),
+            U256::from(1_000_000u64),
+            "the first call carries the amount it was queued with",
+        );
+
+        let second_to = address!("0x000000000000000000000000000000000000bEEF");
+        app.update(Message::ArgChanged(0, second_to.to_string()));
+        app.update(Message::ArgChanged(1, "2000000".into()));
+        assert_eq!(
+            app.batch[0].data, queued,
+            "editing the composer must not mutate the queued call",
+        );
+
+        app.update(Message::AddToBatch);
+        assert_eq!(app.batch.len(), 2);
+        assert_ne!(
+            app.batch[1].data, queued,
+            "the second call encodes the edited arguments",
+        );
+        assert_eq!(
+            U256::from_be_slice(&app.batch[1].data[36..68]),
+            U256::from(2_000_000u64),
+        );
     }
 
     #[test]
@@ -5276,6 +5406,28 @@ mod tests {
         };
         assert_eq!(preflight, Preflight::Missing);
         assert!(preflight.softens_confirm());
+    }
+
+    /// A batch that was never simulated still opens the review, but the button
+    /// must not read as a routine confirmation and the note has to name the
+    /// missing preflight rather than leaving a green-looking gap.
+    #[test]
+    fn an_unsimulated_review_warns_and_softens_the_confirm() {
+        let mut app = safe_app();
+        app.batch = sample_batch(&mut app.next_id, app.owner);
+        let Some(Outcome::Review { preflight, sim, .. }) = app.update(Message::Review) else {
+            panic!("expected Review");
+        };
+        assert_eq!(preflight, Preflight::Missing);
+        assert!(
+            sim.is_none(),
+            "no simulation stands behind this review's economics",
+        );
+        assert!(preflight.softens_confirm());
+
+        let w = preflight.warning().expect("the user has to be told");
+        assert!(w.contains("has not been simulated"), "{w}");
+        assert!(w.contains("run the preflight"), "and what to do: {w}");
     }
 
     /// A resolve answer for a plain (non-proxy) address: the code is the
@@ -7016,6 +7168,60 @@ mod tests {
             "stale answer must not be decoded against the new method"
         );
         assert!(!app.read_busy, "a superseded query stops the spinner");
+    }
+
+    /// The Read composer stores a resolution by argument *slot* too. Picking a
+    /// different read method blanks the fields but used to keep the old
+    /// method's `ReadArg` resolution, so a blank `account` box on `balanceOf`
+    /// could encode the address resolved for `allowance`'s `owner` — and
+    /// `Query` would issue an `eth_call` the user never typed.
+    #[test]
+    fn switching_read_methods_does_not_reuse_a_resolved_read_argument_name() {
+        let mut app = eoa_app();
+        app.update(Message::AddrChanged(usdc().to_string()));
+        app.update(Message::SetMode(Mode::Read));
+
+        // read_methods[1] is allowance(address owner, address spender).
+        app.update(Message::PickReadMethod(1));
+        app.update(Message::ReadArgChanged(0, "vitalik.eth".into()));
+        resolve(&mut app, NameSlot::ReadArg(0), "vitalik.eth", NAMED);
+        app.update(Message::ReadArgChanged(
+            1,
+            Address::repeat_byte(0x22).to_string(),
+        ));
+        assert!(app.read_valid(), "allowance is fully filled in");
+
+        // read_methods[0] is balanceOf(address): one blank address box.
+        app.update(Message::PickReadMethod(0));
+        assert_eq!(
+            app.read_args,
+            vec![String::new()],
+            "the new method's account field starts blank",
+        );
+        assert!(
+            app.name_state(NameSlot::ReadArg(0)).is_none(),
+            "the old method's resolution is retired with its field",
+        );
+        assert!(
+            !app.read_valid(),
+            "a blank account field must not inherit the previous method's resolved name",
+        );
+        assert!(
+            app.update(Message::Query).is_none(),
+            "no eth_call may encode the stale address from a field the user sees as empty",
+        );
+
+        // A freshly typed address, not the retired name, is what gets encoded.
+        let fresh = Address::repeat_byte(0x33);
+        app.update(Message::ReadArgChanged(0, fresh.to_string()));
+        let Some(Outcome::Read { data, .. }) = app.update(Message::Query) else {
+            panic!("expected a Read outcome");
+        };
+        assert_eq!(
+            &data[16..36],
+            fresh.as_slice(),
+            "the query encodes the address in the box, not the previous method's resolution",
+        );
     }
 
     #[test]

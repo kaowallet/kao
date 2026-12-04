@@ -601,3 +601,121 @@ fn checkpoint_button<'a>(t: KaoTheme, refreshing: bool) -> Element<'a, Message> 
     }
     btn.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kao_theme::ThemeKind;
+    use iced_test::simulator;
+
+    /// `(sidebar label, nav slot)` in display order.
+    const NAV_ROWS: [(&str, Nav); 4] = [
+        ("Portfolio", Nav::Home),
+        ("Apps", Nav::Apps),
+        ("Activity", Nav::Activity),
+        ("Settings", Nav::Settings),
+    ];
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    fn sidebar<'a>(
+        nav: Nav,
+        is_safe: bool,
+        hardware: Option<HardwareStatus>,
+    ) -> Element<'a, Message> {
+        view(
+            theme(),
+            nav,
+            0,
+            "Alice".to_string(),
+            Address::repeat_byte(0x11),
+            is_safe,
+            hardware,
+            "Ethereum",
+            VerificationStatus::Verified,
+            false,
+            0,
+        )
+    }
+
+    /// Every nav row is a button in the real tree, and each publishes its own `Nav` slot —
+    /// including Settings, the entry point to the settings panes.
+    #[test]
+    fn each_nav_row_emits_its_nav_slot() {
+        for (label, expected) in NAV_ROWS {
+            let mut ui = simulator(sidebar(Nav::Home, false, None));
+            ui.click(label)
+                .unwrap_or_else(|error| panic!("{label} row is not clickable: {error}"));
+            let messages = ui.into_messages().collect::<Vec<_>>();
+            assert_eq!(
+                messages.len(),
+                1,
+                "{label} should publish exactly one message: {messages:?}"
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::SelectNav(nav)] if *nav == expected),
+                "{label} selected the wrong tab: {messages:?}"
+            );
+        }
+    }
+
+    /// The account card carries the active identity: name, truncated address, and the
+    /// WALLET/SAFE badge for its kind. The whole card opens the account dropdown.
+    #[test]
+    fn account_card_shows_the_identity_badge_and_opens_the_dropdown() {
+        let address = Address::repeat_byte(0x11);
+        let short = short_address(address);
+
+        let mut ui = simulator(sidebar(Nav::Home, true, None));
+        assert!(ui.find("Alice").is_ok(), "the account name should be shown");
+        assert!(
+            ui.find(short.as_str()).is_ok(),
+            "the truncated address {short:?} should be shown"
+        );
+        assert!(ui.find("SAFE").is_ok(), "a Safe identity says SAFE");
+        assert!(
+            ui.find("WALLET").is_err(),
+            "a Safe identity must not say WALLET"
+        );
+        ui.click("Alice")
+            .expect("the account card should be clickable");
+        let messages = ui.into_messages().collect::<Vec<_>>();
+        assert!(
+            matches!(messages.as_slice(), [Message::OpenAccountDropdown]),
+            "the account card should open the dropdown: {messages:?}"
+        );
+
+        let mut ui = simulator(sidebar(Nav::Home, false, None));
+        assert!(ui.find("WALLET").is_ok(), "an EOA identity says WALLET");
+        assert!(
+            ui.find("SAFE").is_err(),
+            "an EOA identity must not say SAFE"
+        );
+    }
+
+    /// The active tab's row is still laid out and interactive for every tab; the highlight is
+    /// style-only, so the regression this guards is a view that hides or disables the current
+    /// row. All four rows must be present whichever one is active.
+    #[test]
+    fn the_active_tab_is_rendered_and_clickable_for_every_tab() {
+        for (active_label, active) in NAV_ROWS {
+            let mut ui = simulator(sidebar(active, false, None));
+            for (label, _) in NAV_ROWS {
+                assert!(
+                    ui.find(label).is_ok(),
+                    "{label} should render while {active_label} is active"
+                );
+            }
+            ui.click(active_label).unwrap_or_else(|error| {
+                panic!("active {active_label} row is not clickable: {error}")
+            });
+            let messages = ui.into_messages().collect::<Vec<_>>();
+            assert!(
+                matches!(messages.as_slice(), [Message::SelectNav(nav)] if *nav == active),
+                "the active {active_label} row should still select its tab: {messages:?}"
+            );
+        }
+    }
+}

@@ -85,8 +85,15 @@ pub struct SwapDraft {
     pub buy_symbol: String,
     pub sell_decimals: u8,
     pub buy_decimals: u8,
+    /// Identity of the quote request this draft was built for. The coordinator
+    /// echoes it back so a response can be matched to the request, not just the
+    /// current (possibly edited) draft.
+    pub quote_seq: u64,
 }
 
+// The embedded quote result is one-shot; boxing it would allocate on every
+// quote response for no real benefit at this layer.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Message {
     SetChain(Chain),
@@ -101,8 +108,12 @@ pub enum Message {
     GetQuote,
     EditQuote,
     Place,
-    /// Coordinator hands the quote (or its error) back here.
-    QuoteResult(Result<QuoteResponse, String>),
+    /// Coordinator hands the quote (or its error) back here. `seq` identifies
+    /// the request so a result for an earlier draft is dropped.
+    QuoteResult {
+        seq: u64,
+        result: Result<QuoteResponse, String>,
+    },
 }
 
 /// Network-bearing requests the coordinator must service.
@@ -144,6 +155,8 @@ pub struct SwapComposer {
     slippage_bps: u16,
     quote: Option<QuoteResponse>,
     quoting: bool,
+    /// Last quote request's identity; bumped on every `GetQuote`.
+    quote_seq: u64,
     error: Option<String>,
 }
 
@@ -166,6 +179,7 @@ impl SwapComposer {
             slippage_bps: DEFAULT_SLIPPAGE_BPS,
             quote: None,
             quoting: false,
+            quote_seq: 0,
             error: None,
         }
     }
@@ -324,8 +338,11 @@ impl SwapComposer {
             }
             Message::GetQuote => match self.draft() {
                 Some(draft) => {
+                    self.quote_seq = self.quote_seq.wrapping_add(1);
                     self.quoting = true;
                     self.error = None;
+                    let mut draft = draft;
+                    draft.quote_seq = self.quote_seq;
                     Some(Outcome::RequestQuote(draft))
                 }
                 None => {
@@ -341,16 +358,26 @@ impl SwapComposer {
                 (Some(draft), Some(quote)) => Some(Outcome::RequestPlace { draft, quote }),
                 _ => None,
             },
-            Message::QuoteResult(Ok(q)) => {
+            Message::QuoteResult { seq, result } => {
+                // Editing the draft invalidates the in-flight quote (and
+                // clears `quoting`). A response that lands afterwards describes
+                // the old draft and must not become the quote for the new one.
+                // The sequence check also covers a new request overtaking an
+                // older response, which `quoting` alone cannot distinguish.
+                if !self.quoting || seq != self.quote_seq {
+                    return None;
+                }
                 self.quoting = false;
-                self.quote = Some(q);
-                self.error = None;
-                None
-            }
-            Message::QuoteResult(Err(e)) => {
-                self.quoting = false;
-                self.quote = None;
-                self.error = Some(e);
+                match result {
+                    Ok(q) => {
+                        self.quote = Some(q);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.quote = None;
+                        self.error = Some(e);
+                    }
+                }
                 None
             }
         }
@@ -368,6 +395,9 @@ impl SwapComposer {
 
     fn invalidate_quote(&mut self) {
         self.quote = None;
+        // Retire any quote still in flight: it was requested for the draft
+        // that just changed, so its response must be ignored.
+        self.quoting = false;
         self.error = None;
     }
 
@@ -409,6 +439,7 @@ impl SwapComposer {
             buy_symbol: buy.symbol.clone(),
             sell_decimals: sell.decimals,
             buy_decimals: buy.decimals,
+            quote_seq: self.quote_seq,
         })
     }
 

@@ -699,3 +699,202 @@ fn ledger_err_message(e: LedgerError) -> String {
 
     e.to_string()
 }
+
+#[cfg(test)]
+#[allow(unused_must_use)]
+mod tests {
+    use super::*;
+    use crate::net::MockFetcher;
+    use alloy::primitives::B256;
+    use iced_test::simulator;
+
+    /// Setup-mode screen with the probe task dropped: constructing the view
+    /// must never touch a USB device, and no task is polled in these tests.
+    fn setup_screen() -> ConnectLedgerScreen {
+        let (screen, _probe) = ConnectLedgerScreen::new_setup(Arc::new(MockFetcher::new()));
+        screen
+    }
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut ConnectLedgerScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn simulator_connecting_shows_instructions_and_back_emits_back() {
+        let mut s = setup_screen();
+        let messages = {
+            let mut ui = simulator(s.view());
+            for copy in [
+                "Connect your Ledger",
+                "Plug your Ledger in via USB",
+                "Unlock the device with your PIN",
+                "Open the Ethereum app on the device",
+                "(the Ledger dashboard alone isn't enough — open the app)",
+                "…probing device",
+                "Esc",
+            ] {
+                assert!(
+                    ui.find(copy).is_ok(),
+                    "{copy:?} should be visible while probing"
+                );
+            }
+            ui.click("← Back")
+                .expect("the Back link should be rendered while probing");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(matches!(apply(&mut s, messages), Some(Outcome::Back)));
+    }
+
+    #[test]
+    fn simulator_error_retry_returns_to_connecting_probe() {
+        let mut s = setup_screen();
+        let (_, outcome) = s.update(Message::SetupProbed(Err(
+            "No Ledger detected over USB.".to_string()
+        )));
+        assert!(
+            outcome.is_none(),
+            "a probe failure must not emit an outcome"
+        );
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("Couldn't connect").is_ok(), "error title");
+            assert!(
+                ui.find("No Ledger detected over USB.").is_ok(),
+                "the device error should be shown verbatim"
+            );
+            assert!(
+                ui.find("Open the Ethereum app on the device").is_ok(),
+                "the recovery steps should accompany the error"
+            );
+            ui.click("Retry")
+                .expect("the Retry button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            matches!(messages.as_slice(), [Message::Retry]),
+            "{messages:?}"
+        );
+        assert!(apply(&mut s, messages).is_none());
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("…probing device").is_ok(),
+            "Retry should return to the probing state"
+        );
+        assert!(
+            ui.find("Couldn't connect").is_err(),
+            "the error card should be gone after Retry"
+        );
+    }
+
+    #[test]
+    fn simulator_picking_select_opens_building_with_hd_path() {
+        let mut s = setup_screen();
+        let (_, outcome) = s.update(Message::SetupProbed(Ok(vec![
+            (0, Address::repeat_byte(0x11)),
+            (2, Address::repeat_byte(0x22)),
+        ])));
+        assert!(
+            outcome.is_none(),
+            "discovery alone must not emit an outcome"
+        );
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("Choose a Ledger Account").is_ok());
+            assert!(
+                ui.find("Pick which Ledger Live account to register (m/44'/60'/N'/0/0).")
+                    .is_ok(),
+                "the picking subtitle should explain the derivation scheme"
+            );
+            assert!(ui.find("0x111111…1111").is_ok(), "first row address");
+            assert!(ui.find("0x222222…2222").is_ok(), "second row address");
+            assert!(
+                ui.find("Loading…").is_ok(),
+                "rows should show the balance-loading state"
+            );
+            ui.click("Select")
+                .expect("the first row's Select pill should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            matches!(messages.as_slice(), [Message::Pick(0)]),
+            "clicking the first row's Select should pick HD index 0: {messages:?}"
+        );
+        assert!(apply(&mut s, messages).is_none());
+
+        let mut ui = simulator(s.view());
+        assert!(ui.find("Confirm on your Ledger").is_ok(), "building title");
+        assert!(
+            ui.find("Approve the address request on the device to finish setup.")
+                .is_ok(),
+            "the building card should instruct the user to approve on-device"
+        );
+        assert!(
+            ui.find("HD account #0 (m/44'/60'/0'/0/0)").is_ok(),
+            "the picked HD path should be shown while waiting"
+        );
+    }
+
+    #[test]
+    fn simulator_reconnect_mismatch_shows_error_copy() {
+        // A local signer stands in for whatever the device would hand back;
+        // no USB transport is opened.
+        let signer = KaoSigner::Local(
+            crate::wallet::signer_from_bytes(&B256::repeat_byte(0x11)).expect("test key"),
+        );
+        let actual = signer.address();
+        let expected = Address::repeat_byte(0x22);
+        let (mut s, _task) = ConnectLedgerScreen::new_reconnect(
+            LedgerHdPath::LedgerLive(0),
+            expected,
+            Arc::new(MockFetcher::new()),
+        );
+
+        {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("Reconnecting to Ledger…").is_ok(),
+                "reconnect mode should show its own title"
+            );
+            assert!(ui.find("…probing device").is_ok());
+        }
+
+        let (_, outcome) = s.update(Message::ReconnectProbed(Ok(handoff_with(signer))));
+        assert!(
+            outcome.is_none(),
+            "a different device address must not unlock the wallet"
+        );
+
+        let error = format!(
+            "Device returned {actual} but this account was set up with {expected}. \
+             Make sure the same device and seed are connected."
+        );
+        let mut ui = simulator(s.view());
+        assert!(ui.find("Couldn't connect").is_ok());
+        assert!(
+            ui.find(error.as_str()).is_ok(),
+            "the mismatch should be explained with both addresses"
+        );
+        assert!(
+            ui.find("Retry").is_ok(),
+            "the mismatch card should still offer a retry"
+        );
+    }
+}

@@ -116,8 +116,9 @@ impl SwapPane {
     }
 
     /// Coordinator feeds a quote (or its error) back into the composer.
-    pub fn on_quote(&mut self, result: Result<QuoteResponse, String>) {
-        self.composer.update(composer::Message::QuoteResult(result));
+    pub fn on_quote(&mut self, seq: u64, result: Result<QuoteResponse, String>) {
+        self.composer
+            .update(composer::Message::QuoteResult { seq, result });
     }
 
     /// Placement succeeded — switch to blocking status tracking.
@@ -483,6 +484,386 @@ fn status_badge<'a>(t: KaoTheme, status: OrderStatus) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cow::api::QuoteParams;
+    use crate::cow::order::OrderKind;
+    use crate::ui::wallet_dashboard::test_support::{click_text, texts};
+    use alloy::primitives::{Address, U256, address};
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint)
+    }
+
+    fn sell_pick() -> composer::SellPick {
+        composer::SellPick {
+            symbol: "WETH".into(),
+            contract: Some(address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+            decimals: 18,
+            balance_raw: U256::from(2_000_000_000_000_000_000u64), // 2 WETH
+        }
+    }
+
+    fn buy_pick() -> composer::BuyPick {
+        composer::BuyPick {
+            symbol: "USDC".into(),
+            address: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            decimals: 6,
+        }
+    }
+
+    /// A pane holding a valid 1 WETH → USDC draft.
+    fn valid_pane() -> SwapPane {
+        let mut pane = SwapPane::new();
+        for msg in [
+            composer::Message::SelectSell(sell_pick()),
+            composer::Message::SelectBuy(buy_pick()),
+            composer::Message::SetAmount("1".into()),
+        ] {
+            let (_, out) = pane.update(Message::Composer(msg));
+            assert!(
+                out.is_none(),
+                "local composer setup never bubbles an outcome"
+            );
+        }
+        pane
+    }
+
+    fn quote() -> QuoteResponse {
+        QuoteResponse {
+            quote: QuoteParams {
+                sell_token: sell_pick().contract.unwrap(),
+                buy_token: buy_pick().address,
+                receiver: None,
+                sell_amount: U256::from(1_000_000_000_000_000_000u64), // 1 WETH
+                buy_amount: U256::from(2_000_000_000u64),              // 2000 USDC
+                valid_to: 1_800_000_000,
+                app_data: "0x".into(),
+                fee_amount: U256::from(1_000_000_000_000_000u64),
+                kind: "sell".into(),
+                partially_fillable: true,
+            },
+            from: None,
+            expiration: None,
+            id: Some(7),
+            verified: Some(true),
+        }
+    }
+
+    fn tracked(status: OrderStatus, is_ethflow: bool) -> TrackedOrder {
+        TrackedOrder {
+            uid: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            chain: crate::chain::Chain::Base,
+            owner: Address::ZERO,
+            kind: OrderKind::Sell,
+            sell_token: address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            buy_token: address!("0x4200000000000000000000000000000000000006"),
+            sell_symbol: "USDC".into(),
+            buy_symbol: "WETH".into(),
+            sell_amount: U256::from(1_000_000_000u64), // 1000 USDC
+            buy_amount: U256::from(500_000_000_000_000_000u64),
+            sell_decimals: 6,
+            buy_decimals: 18,
+            valid_to: 1_800_000_000,
+            status,
+            executed: None,
+            is_ethflow,
+        }
+    }
+
+    fn click_get_quote(pane: &SwapPane) -> Vec<Message> {
+        click_text(pane.compose_view(theme(), &[]), "Get quote")
+    }
+
+    #[test]
+    fn get_quote_stays_disabled_until_tokens_and_amount_are_valid() {
+        let mut pane = SwapPane::new();
+        assert!(
+            click_get_quote(&pane).is_empty(),
+            "Get quote must be inert with no tokens selected"
+        );
+
+        let _ = pane.update(Message::Composer(
+            composer::Message::SelectSell(sell_pick()),
+        ));
+        let _ = pane.update(Message::Composer(composer::Message::SelectBuy(buy_pick())));
+        let _ = pane.update(Message::Composer(composer::Message::SetAmount("5".into())));
+        assert!(
+            click_get_quote(&pane).is_empty(),
+            "Get quote must stay disabled for an over-balance amount"
+        );
+
+        let _ = pane.update(Message::Composer(composer::Message::SetAmount("1".into())));
+        let clicks = click_get_quote(&pane);
+        assert!(
+            matches!(
+                clicks.as_slice(),
+                [Message::Composer(composer::Message::GetQuote)]
+            ),
+            "a valid amount must publish GetQuote: {clicks:?}"
+        );
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(
+            matches!(
+                out,
+                Some(Outcome::RequestQuote(ref d))
+                    if d.sell_amount == U256::from(1_000_000_000_000_000_000u64)
+            ),
+            "the clicked action must request a quote for the entered amount"
+        );
+    }
+
+    #[test]
+    fn quote_loading_error_and_place_flow_through_the_action_row() {
+        let mut pane = valid_pane();
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(matches!(out, Some(Outcome::RequestQuote(_))));
+
+        let loading = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            loading.iter().any(|s| s == "Getting quote…"),
+            "loading label should replace Get quote: {loading:?}"
+        );
+        assert!(
+            click_text(pane.compose_view(theme(), &[]), "Getting quote…").is_empty(),
+            "the loading action must be inert"
+        );
+
+        pane.on_quote(1, Err("quote failed: no route".into()));
+        let failed = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            failed.iter().any(|s| s == "quote failed: no route"),
+            "the quote error must render inline: {failed:?}"
+        );
+        assert!(
+            failed.iter().any(|s| s == "Get quote"),
+            "a failed quote must restore the retry action: {failed:?}"
+        );
+        assert!(
+            !failed.iter().any(|s| s == "Getting quote…"),
+            "the loading state must be cleared on error"
+        );
+
+        // Retry, then land a quote and place from the pinned action row.
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(matches!(out, Some(Outcome::RequestQuote(_))));
+        pane.on_quote(2, Ok(quote()));
+        let ready = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            ready.iter().any(|s| s == "Place order") && ready.iter().any(|s| s == "Edit"),
+            "a quote must swap in Edit / Place order: {ready:?}"
+        );
+        assert!(
+            ready.iter().any(|s| s == "Receive (est.)"),
+            "the quote summary must render: {ready:?}"
+        );
+
+        let clicks = click_text(pane.compose_view(theme(), &[]), "Place order");
+        assert!(
+            matches!(
+                clicks.as_slice(),
+                [Message::Composer(composer::Message::Place)]
+            ),
+            "Place order must publish the composer Place message: {clicks:?}"
+        );
+        let (_, out) = pane.update(Message::Composer(composer::Message::Place));
+        match out {
+            Some(Outcome::RequestPlace {
+                draft,
+                quote: placed,
+            }) => {
+                assert_eq!(draft.sell_amount, U256::from(1_000_000_000_000_000_000u64));
+                assert_eq!(placed.quote.buy_amount, U256::from(2_000_000_000u64));
+            }
+            other => panic!("expected RequestPlace, got {other:?}"),
+        }
+
+        // Edit returns to quote entry and drops the held quote.
+        let clicks = click_text(pane.compose_view(theme(), &[]), "Edit");
+        assert!(
+            matches!(
+                clicks.as_slice(),
+                [Message::Composer(composer::Message::EditQuote)]
+            ),
+            "Edit must publish EditQuote: {clicks:?}"
+        );
+        let (_, out) = pane.update(Message::Composer(composer::Message::EditQuote));
+        assert!(out.is_none());
+        let edited = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            edited.iter().any(|s| s == "Get quote") && !edited.iter().any(|s| s == "Place order"),
+            "editing must return to Get quote: {edited:?}"
+        );
+    }
+
+    #[test]
+    fn tracking_freezes_composer_and_blocks_backdrop_until_terminal() {
+        let mut pane = valid_pane();
+        let uid = "0xabc123";
+        pane.begin_tracking(uid.into());
+        assert_eq!(pane.tracking_uid(), Some(uid));
+        assert!(matches!(pane.phase, Phase::Tracking(_)));
+
+        // Both edits are swallowed: the original 1 WETH draft is still the only
+        // valid one once the pane returns to Compose below.
+        let (_, out) = pane.update(Message::Composer(composer::Message::SetAmount("5".into())));
+        assert!(out.is_none());
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(out.is_none(), "no quote may be requested while tracking");
+
+        // Waiting: backdrop dismissal is blocked, but explicit cancel/copy/hide
+        // are wired.
+        let mut order = tracked(OrderStatus::Open, false);
+        let (view, dismissable) = tracking_view(theme(), Some(&order));
+        assert!(!dismissable, "an open order must block backdrop dismissal");
+        let shown = texts(view);
+        for needle in [
+            "Waiting for solvers…",
+            "Cancel order",
+            "Copy CoW Explorer link",
+            "Hide & track in Apps",
+        ] {
+            assert!(
+                shown.iter().any(|s| s == needle),
+                "waiting view is missing {needle:?}: {shown:?}"
+            );
+        }
+
+        let (view, _) = tracking_view(theme(), Some(&order));
+        let clicks = click_text(view, "Cancel order");
+        match clicks.as_slice() {
+            [Message::CancelOrder(clicked)] => assert_eq!(clicked, &order.uid),
+            other => panic!("Cancel order must emit CancelOrder(uid): {other:?}"),
+        }
+
+        let expected_url = crate::cow::explorer_order_url(order.chain, &order.uid).unwrap();
+        let (view, _) = tracking_view(theme(), Some(&order));
+        let clicks = click_text(view, "Copy CoW Explorer link");
+        match clicks.as_slice() {
+            [Message::CopyExplorerLink(url)] => assert_eq!(url, &expected_url),
+            other => panic!("explorer link must emit CopyExplorerLink: {other:?}"),
+        }
+
+        let (view, _) = tracking_view(theme(), Some(&order));
+        let clicks = click_text(view, "Hide & track in Apps");
+        assert!(
+            matches!(clicks.as_slice(), [Message::Close]),
+            "Hide & track must close the modal: {clicks:?}"
+        );
+
+        // EthFlow orders cancel on-chain, so the off-chain cancel is hidden.
+        order.is_ethflow = true;
+        let (view, _) = tracking_view(theme(), Some(&order));
+        let shown = texts(view);
+        assert!(
+            !shown.iter().any(|s| s == "Cancel order"),
+            "EthFlow must not offer off-chain cancel: {shown:?}"
+        );
+        order.is_ethflow = false;
+
+        // Terminal: dismissal is allowed, Done closes, and cancel is gone.
+        order.status = OrderStatus::Fulfilled;
+        order.executed = Some((order.sell_amount, U256::from(1_999_000_000u64)));
+        let (view, dismissable) = tracking_view(theme(), Some(&order));
+        assert!(dismissable, "a settled order must be dismissable");
+        let shown = texts(view);
+        assert!(
+            shown.iter().any(|s| s == "Swapped!"),
+            "fulfilled view should celebrate: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|s| s == "Done"),
+            "fulfilled view must offer Done: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|s| s == "Cancel order"),
+            "a terminal order must not offer cancel: {shown:?}"
+        );
+        let (view, _) = tracking_view(theme(), Some(&order));
+        let clicks = click_text(view, "Done");
+        assert!(
+            matches!(clicks.as_slice(), [Message::Close]),
+            "Done must close the modal: {clicks:?}"
+        );
+
+        // A failed placement drops the pane back to Compose with the error.
+        pane.placement_failed("signing rejected".into());
+        assert!(matches!(pane.phase, Phase::Compose));
+        assert_eq!(pane.tracking_uid(), None);
+        let shown = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            shown.iter().any(|s| s == "signing rejected"),
+            "placement error must render in the composer: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|s| s == "Getting quote…"),
+            "the swallowed GetQuote must not leave a phantom loading state: {shown:?}"
+        );
+        // The swallowed 5 WETH edit would be over balance; quoting now proves the
+        // original 1 WETH draft survived the tracking phase.
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(
+            matches!(
+                out,
+                Some(Outcome::RequestQuote(ref d))
+                    if d.sell_amount == U256::from(1_000_000_000_000_000_000u64)
+            ),
+            "composer edits during tracking must not reach the draft"
+        );
+    }
+
+    #[test]
+    fn stale_quote_after_editing_the_amount_is_rejected() {
+        let mut pane = valid_pane();
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(matches!(out, Some(Outcome::RequestQuote(_))));
+
+        // Amount entry stays live while "Getting quote…" is showing.
+        let (_, out) = pane.update(Message::Composer(composer::Message::SetAmount(
+            "0.5".into(),
+        )));
+        assert!(out.is_none());
+
+        // The response for the old 1.0 draft lands after that edit. It must not
+        // become the quote for the 0.5 draft.
+        pane.on_quote(1, Ok(quote()));
+        let shown = texts(pane.compose_view(theme(), &[]));
+        assert!(
+            shown.iter().any(|s| s == "Get quote") && !shown.iter().any(|s| s == "Place order"),
+            "a stale quote must leave the action at Get quote: {shown:?}"
+        );
+        let (_, out) = pane.update(Message::Composer(composer::Message::Place));
+        assert!(
+            out.is_none(),
+            "Place must not pair the stale 1.0 quote with the edited 0.5 draft"
+        );
+    }
+
+    #[test]
+    fn an_older_quote_cannot_overtake_a_newer_request() {
+        let mut pane = valid_pane();
+        let _ = pane.update(Message::Composer(composer::Message::GetQuote));
+        let _ = pane.update(Message::Composer(composer::Message::SetAmount(
+            "0.5".into(),
+        )));
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(matches!(out, Some(Outcome::RequestQuote(_))));
+
+        // The first request's answer cannot stand in for the second request.
+        pane.on_quote(1, Ok(quote()));
+        assert!(
+            !texts(pane.compose_view(theme(), &[]))
+                .iter()
+                .any(|s| s == "Place order"),
+            "an older quote must not unlock Place for the newer draft"
+        );
+
+        pane.on_quote(2, Ok(quote()));
+        assert!(
+            texts(pane.compose_view(theme(), &[]))
+                .iter()
+                .any(|s| s == "Place order"),
+            "the matching quote should unlock Place"
+        );
+    }
 
     #[test]
     fn short_explorer_url_drops_scheme_and_elides_long_uid() {

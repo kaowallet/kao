@@ -280,8 +280,9 @@ impl AppsPane {
         &mut self.names
     }
 
-    pub fn on_quote(&mut self, result: Result<QuoteResponse, String>) {
-        self.composer.update(composer::Message::QuoteResult(result));
+    pub fn on_quote(&mut self, seq: u64, result: Result<QuoteResponse, String>) {
+        self.composer
+            .update(composer::Message::QuoteResult { seq, result });
     }
 
     /// Placement succeeded — clear the composer but stay on the Swap app, where
@@ -352,7 +353,16 @@ impl AppsPane {
                 }
                 other => other.map(Outcome::Approvals),
             },
-            Message::Names(child) => self.names.update(child).map(Outcome::Name),
+            Message::Names(child) => {
+                // On the Names home, "← Apps" leaves the whole app. The
+                // register/manage panels keep using Back to return home first.
+                if matches!(&child, names_app::Message::Back) && self.names.is_home() {
+                    self.view = AppsView::Launcher;
+                    None
+                } else {
+                    self.names.update(child).map(Outcome::Name)
+                }
+            }
             Message::TxBuilder(child) => match self.tx_builder.update(child) {
                 // The "← Apps" link steps back to the launcher rather than
                 // bubbling to the dashboard.
@@ -933,6 +943,8 @@ fn status_badge<'a>(t: KaoTheme, status: OrderStatus) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cow::api::QuoteParams;
+    use alloy::primitives::{U256, address};
 
     fn esc_event() -> keyboard::Event {
         keyboard::Event::KeyPressed {
@@ -944,6 +956,296 @@ mod tests {
             text: None,
             repeat: false,
         }
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint)
+    }
+
+    fn has(texts: &[String], needle: &str) -> bool {
+        texts.iter().any(|s| s == needle)
+    }
+
+    /// The launcher only offers apps the active identity can reach: Swap and
+    /// Names disappear independently, everything else stays. If an unreachable
+    /// app's view was already open, the pane falls back to the launcher.
+    #[test]
+    fn launcher_offers_only_reachable_apps_and_falls_back_when_blocked() {
+        let pane = AppsPane::new(Address::ZERO);
+        let all_cards = [
+            "Swap",
+            "Names",
+            "Privacy Pools",
+            "Transaction Builder",
+            "Approvals",
+            "WalletConnect",
+        ];
+
+        let texts = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        for card in all_cards {
+            assert!(has(&texts, card), "missing {card:?}: {texts:?}");
+        }
+        assert!(
+            has(
+                &texts,
+                "On-chain apps — swaps, names, privacy, approvals, transactions and dapps"
+            ),
+            "{texts:?}"
+        );
+
+        // A Safe that can reach neither app: only the unconditional cards stay.
+        let texts = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(!has(&texts, "Swap"), "{texts:?}");
+        assert!(!has(&texts, "Names"), "{texts:?}");
+        for card in [
+            "Privacy Pools",
+            "Transaction Builder",
+            "Approvals",
+            "WalletConnect",
+        ] {
+            assert!(has(&texts, card), "missing {card:?}: {texts:?}");
+        }
+        assert!(
+            has(
+                &texts,
+                "On-chain apps — privacy, approvals, transactions and dapps"
+            ),
+            "{texts:?}"
+        );
+
+        // Each gate is independent, and the subtitle never mentions a card
+        // that isn't below it.
+        let names_only = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&names_only, "Names"), "{names_only:?}");
+        assert!(!has(&names_only, "Swap"), "{names_only:?}");
+        assert!(
+            has(
+                &names_only,
+                "On-chain apps — names, privacy, approvals, transactions and dapps"
+            ),
+            "{names_only:?}"
+        );
+
+        let swap_only = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&swap_only, "Swap"), "{swap_only:?}");
+        assert!(!has(&swap_only, "Names"), "{swap_only:?}");
+        assert!(
+            has(
+                &swap_only,
+                "On-chain apps — swaps, privacy, approvals, transactions and dapps"
+            ),
+            "{swap_only:?}"
+        );
+
+        // Landing on Swap before the identity loses it falls back to the
+        // launcher rather than showing a half-usable composer.
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenSwapApp);
+        assert_eq!(pane.view, AppsView::Swap);
+        let blocked = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&blocked, "Apps"), "{blocked:?}");
+        assert!(!has(&blocked, "YOUR ORDERS"), "{blocked:?}");
+
+        // With no orders, the Swap app says so and still offers Fetch.
+        let empty = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&empty, "YOUR ORDERS"), "{empty:?}");
+        assert!(
+            has(
+                &empty,
+                "No orders yet — place a swap above, or tap Fetch to load your history."
+            ),
+            "{empty:?}"
+        );
+
+        // The same fallback applies to Names for a non-Mainnet Safe.
+        pane.update(Message::BackHome);
+        pane.update(Message::OpenNamesApp);
+        assert_eq!(pane.view, AppsView::Names);
+        let blocked = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&blocked, "Apps"), "{blocked:?}");
+        assert!(!has(&blocked, "YOUR NAMES"), "{blocked:?}");
+
+        let available = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&available, "YOUR NAMES"), "{available:?}");
+    }
+
+    /// Every card in the launcher publishes the message that opens *that* app
+    /// (not merely a neighbouring card), and the first-open load kicks off.
+    #[test]
+    fn launcher_cards_open_the_matching_app() {
+        let cases = [
+            ("Swap", AppsView::Swap),
+            ("Names", AppsView::Names),
+            ("Privacy Pools", AppsView::PrivacyPools),
+            ("Transaction Builder", AppsView::TxBuilder),
+            ("Approvals", AppsView::Approvals),
+            ("WalletConnect", AppsView::WalletConnect),
+        ];
+
+        for (card, expected) in cases {
+            let mut pane = AppsPane::new(Address::ZERO);
+            let published = super::super::test_support::click_text(
+                pane.launcher_view(theme(), &[], true, true),
+                card,
+            );
+            assert_eq!(
+                published.len(),
+                1,
+                "clicking {card:?} should publish exactly one message: {published:?}"
+            );
+            let out = pane.update(published.into_iter().next().unwrap());
+            assert_eq!(
+                pane.view, expected,
+                "clicking {card:?} opened the wrong app"
+            );
+            match expected {
+                AppsView::Names => assert!(
+                    matches!(out, Some(Outcome::Name(names_app::Outcome::ReverseScan))),
+                    "opening Names should start the reverse scan: {out:?}"
+                ),
+                AppsView::PrivacyPools => assert!(
+                    matches!(out, Some(Outcome::Pool(pool_app::Outcome::Sync(_)))),
+                    "opening Privacy Pools should sync its identity: {out:?}"
+                ),
+                AppsView::Approvals => assert!(
+                    matches!(
+                        out,
+                        Some(Outcome::Approvals(approvals_app::Outcome::Head { .. }))
+                    ),
+                    "opening Approvals should read the chain head: {out:?}"
+                ),
+                _ => assert!(
+                    out.is_none(),
+                    "opening {card:?} should be handled inside the pane: {out:?}"
+                ),
+            }
+        }
+    }
+
+    /// Each sub-app's own back/close path returns to the launcher in-pane, so
+    /// the dashboard never sees a Close outcome (Names has only Esc).
+    #[test]
+    fn sub_app_back_or_close_returns_to_the_launcher() {
+        let mut pane = AppsPane::new(Address::ZERO);
+
+        pane.update(Message::OpenTxBuilderApp);
+        assert_eq!(pane.view, AppsView::TxBuilder);
+        assert!(
+            pane.update(Message::TxBuilder(tx_builder::Message::Close))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenPrivacyPoolsApp);
+        assert_eq!(pane.view, AppsView::PrivacyPools);
+        assert!(
+            pane.update(Message::Pool(pool_app::Message::ExitApp))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenApprovalsApp);
+        assert_eq!(pane.view, AppsView::Approvals);
+        assert!(
+            pane.update(Message::Approvals(approvals_app::Message::Back))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenNamesApp);
+        assert_eq!(pane.view, AppsView::Names);
+        assert!(pane.update(Message::Key(esc_event())).is_none());
+        assert_eq!(pane.view, AppsView::Launcher);
+    }
+
+    /// The Names home draws the same "← Apps" link as the other sub-apps, so
+    /// a pointer-only user can leave it.
+    #[test]
+    fn names_app_has_a_visible_way_back_to_apps() {
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenNamesApp);
+
+        let messages = {
+            let mut ui = iced_test::simulator(pane.view(
+                theme(),
+                &[],
+                &[],
+                true,
+                true,
+                super::super::send::ContactsView::default(),
+            ));
+            ui.click("← Apps")
+                .expect("the Names home should draw a back link");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::Names(names_app::Message::Back)]
+            ),
+            "the link should ask Names to go back: {messages:?}"
+        );
+
+        for message in messages {
+            let _ = pane.update(message);
+        }
+        assert_eq!(pane.view, AppsView::Launcher);
     }
 
     #[test]
@@ -959,6 +1261,115 @@ mod tests {
             "stepping back is internal, no outcome bubbles up"
         );
         assert_eq!(pane.view, AppsView::Launcher);
+    }
+
+    /// A 1 WETH → USDC quote in the shape the coordinator hands back.
+    fn quote_response() -> QuoteResponse {
+        QuoteResponse {
+            quote: QuoteParams {
+                sell_token: address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                buy_token: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                receiver: None,
+                sell_amount: U256::from(1_000_000_000_000_000_000u64), // 1 WETH
+                buy_amount: U256::from(2_000_000_000u64),              // 2000 USDC
+                valid_to: 1_800_000_000,
+                app_data: "0x".into(),
+                fee_amount: U256::from(1_000_000_000_000_000u64),
+                kind: "sell".into(),
+                partially_fillable: true,
+            },
+            from: None,
+            expiration: None,
+            id: Some(7),
+            verified: Some(true),
+        }
+    }
+
+    /// The Apps pane embeds the same composer as the Swap modal, so the stale-
+    /// quote guard must hold on this path too: a response for the 1.0 draft
+    /// cannot unlock Place after the amount was edited to 0.5.
+    #[test]
+    fn stale_quote_after_editing_the_amount_is_rejected_in_the_apps_pane() {
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenSwapApp);
+        assert_eq!(pane.view, AppsView::Swap);
+
+        let sell = composer::SellPick {
+            symbol: "WETH".into(),
+            contract: Some(address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+            decimals: 18,
+            balance_raw: U256::from(2_000_000_000_000_000_000u64), // 2 WETH
+        };
+        let buy = composer::BuyPick {
+            symbol: "USDC".into(),
+            address: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            decimals: 6,
+        };
+        for msg in [
+            composer::Message::SelectSell(sell),
+            composer::Message::SelectBuy(buy),
+            composer::Message::SetAmount("1".into()),
+        ] {
+            assert!(
+                pane.update(Message::Composer(msg)).is_none(),
+                "local composer setup never bubbles an outcome"
+            );
+        }
+
+        let out = pane.update(Message::Composer(composer::Message::GetQuote));
+        let Some(Outcome::RequestQuote(draft)) = out else {
+            panic!("a valid draft must request a quote: {out:?}");
+        };
+        assert_eq!(draft.sell_amount, U256::from(1_000_000_000_000_000_000u64));
+        let stale_seq = draft.quote_seq;
+
+        // Amount entry stays live while "Getting quote…" is showing.
+        assert!(
+            pane.update(Message::Composer(composer::Message::SetAmount(
+                "0.5".into()
+            )))
+            .is_none()
+        );
+
+        // The response for the old 1.0 draft lands after that edit. It must not
+        // become the quote for the 0.5 draft.
+        pane.on_quote(stale_seq, Ok(quote_response()));
+        let shown = super::super::test_support::texts(pane.swap_view(theme(), &[], &[]));
+        assert!(
+            shown.iter().any(|s| s == "Get quote") && !shown.iter().any(|s| s == "Place order"),
+            "a stale quote must leave the Apps action row at Get quote: {shown:?}"
+        );
+        assert!(
+            pane.update(Message::Composer(composer::Message::Place))
+                .is_none(),
+            "Place must not pair the stale 1.0 quote with the edited 0.5 draft"
+        );
+
+        // Positive control: the edited draft can still be quoted, and only the
+        // response matching its own request unlocks Place.
+        let clicks =
+            super::super::test_support::click_text(pane.swap_view(theme(), &[], &[]), "Get quote");
+        assert!(
+            matches!(
+                clicks.as_slice(),
+                [Message::Composer(composer::Message::GetQuote)]
+            ),
+            "the Apps action row must publish GetQuote: {clicks:?}"
+        );
+        let out = pane.update(Message::Composer(composer::Message::GetQuote));
+        let Some(Outcome::RequestQuote(draft)) = out else {
+            panic!("the edited draft must request a fresh quote: {out:?}");
+        };
+        assert_ne!(
+            draft.quote_seq, stale_seq,
+            "the retry gets its own sequence"
+        );
+        pane.on_quote(draft.quote_seq, Ok(quote_response()));
+        let shown = super::super::test_support::texts(pane.swap_view(theme(), &[], &[]));
+        assert!(
+            shown.iter().any(|s| s == "Place order"),
+            "the matching quote must unlock Place in the Apps pane: {shown:?}"
+        );
     }
 
     fn revokes(n: u8) -> Vec<crate::txbuilder::QueuedCall> {

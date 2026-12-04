@@ -291,6 +291,7 @@ fn word_cell<'a>(t: KaoTheme, num: usize, word: Option<&'a str>) -> Element<'a, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_test::simulator;
 
     fn screen() -> ShowSeedScreen {
         ShowSeedScreen::generate().expect("mnemonic generation should succeed")
@@ -344,5 +345,68 @@ mod tests {
             s.did_copy, before,
             "the write-completed ack must not change state"
         );
+    }
+
+    /// Every generated word (and therefore the phrase the user is told to
+    /// write down) is actually in the widget tree.
+    #[test]
+    fn the_generated_seed_words_are_rendered_in_the_view() {
+        let s = screen();
+        let words: Vec<String> = s
+            .seed_phrase
+            .expose_secret()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+
+        let mut ui = simulator(s.view());
+        for (index, word) in words.iter().enumerate() {
+            assert!(
+                ui.find(word.as_str()).is_ok(),
+                "word {} ({word}) should be shown",
+                index + 1
+            );
+        }
+    }
+
+    /// The Continue button is wired to `Message::Continue`, and leaving
+    /// without copying must not arm the clipboard clear.
+    #[test]
+    fn clicking_continue_emits_continue_without_arming_the_clear() {
+        let mut s = screen();
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →")
+                .expect("the Continue button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Continue]),
+            "{messages:?}"
+        );
+
+        let (_, outcome) = s.update(messages.into_iter().next().expect("one message"));
+        assert!(matches!(outcome, Some(Outcome::Continue)));
+        assert!(!s.did_copy, "Continue without Copy must not arm the clear");
+    }
+
+    /// The Back link leaves the screen through the back outcome.
+    #[test]
+    fn clicking_back_emits_back() {
+        let mut s = screen();
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("← Back").expect("the Back link is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::BackPressed]),
+            "{messages:?}"
+        );
+
+        let (_, outcome) = s.update(messages.into_iter().next().expect("one message"));
+        assert!(matches!(outcome, Some(Outcome::Back)));
     }
 }

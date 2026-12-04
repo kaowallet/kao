@@ -30,7 +30,6 @@ mod home;
 mod modal_chrome;
 mod names_app;
 mod nav;
-mod networks;
 mod pool_app;
 mod receive;
 mod safe_tx_detail;
@@ -402,8 +401,6 @@ pub enum Message {
     TxDetails(tx_details::Message),
     Tick,
     OpenNetworksSettings,
-    #[allow(dead_code)]
-    Networks(networks::Message),
     NetworkWizard(network_setup::Message),
     OpenSafesSettings,
     SafesSettings(safes_settings::Message),
@@ -615,16 +612,20 @@ pub enum Message {
         seq: u64,
         result: Result<Vec<SearchHit>, String>,
     },
-    /// Names app: an ENS re-quote (after a duration change) finished. `years`
-    /// round-trips so the pane can drop a result the user has since superseded.
+    /// Names app: an ENS re-quote (after a duration change) finished. `label`
+    /// and `years` round-trip so the pane can drop a result the user has since
+    /// superseded, even when a different name shares the same term.
     NameQuoted {
         owner: Address,
+        label: String,
         years: u32,
         result: Result<crate::names::manage::RegisterQuote, String>,
     },
-    /// A CoW quote returned (or errored). Routed back to the host's composer.
+    /// A CoW quote returned (or errored). Routed back to the host's composer
+    /// along with the request sequence so a stale result cannot be applied.
     CowQuote {
         host: CowHost,
+        seq: u64,
         result: Result<crate::cow::api::QuoteResponse, String>,
     },
     /// A tracked order's status poll returned. Errors (incl. indexer-lag 404s)
@@ -964,6 +965,16 @@ struct RenameDraft {
     text: String,
 }
 
+/// The Send draft parked while Settings → Contacts is open from the Send
+/// pane's "Save as contact" CTA. Saving or backing out of the contact form
+/// restores this draft (and the nav it was opened from) instead of leaving
+/// the user stranded in Settings.
+#[derive(Debug)]
+struct SendContactReturn {
+    pane: Box<SendPane>,
+    nav: Nav,
+}
+
 #[derive(Debug)]
 pub struct WalletScreen {
     /// Live signer kept alive for the dashboard's session. Hardware variants
@@ -1000,6 +1011,9 @@ pub struct WalletScreen {
     checkpoint_refreshing: bool,
     /// Which Settings sub-screen is currently rendered.
     settings_pane: SettingsPane,
+    /// The Send draft replaced by Settings → Contacts when the user came
+    /// from the Send pane's "Save as contact" CTA. Restored on save/back.
+    send_contact_return: Option<SendContactReturn>,
     /// The vault revision an open history pane (Signed messages, Connection history) was last
     /// seeded at; it reseeds when the vault moves past it (`refresh_history_views`).
     settings_history_rev: Option<u64>,
@@ -1228,6 +1242,7 @@ impl WalletScreen {
             verification: VerificationStatus::Connecting,
             checkpoint_refreshing: false,
             settings_pane: SettingsPane::Root,
+            send_contact_return: None,
             settings_history_rev: None,
             portfolio,
             portfolio_loading,
@@ -1554,6 +1569,21 @@ impl WalletScreen {
             &self.safes,
             self.active_index,
         ));
+    }
+
+    /// Restore the Send draft parked by `OpenContactsPaneWith`, if any.
+    /// Returns whether this Contacts visit actually came from Send.
+    fn restore_send_after_contacts(&mut self) -> bool {
+        let Some(SendContactReturn { pane, nav }) = self.send_contact_return.take() else {
+            return false;
+        };
+
+        self.nav = nav;
+        self.settings_pane = SettingsPane::Root;
+        self.modal = Modal::Send(pane);
+        self.chrome.open();
+
+        true
     }
 
     /// Show Settings → Signed messages, from the vault (empty without a WalletConnect slot).
@@ -5516,6 +5546,9 @@ impl WalletScreen {
             Message::SelectNav(nav) => {
                 if self.nav != nav {
                     self.settings_pane = SettingsPane::Root;
+                    // Leaving the contacts form abandons the parked Send
+                    // draft rather than letting it reappear much later.
+                    self.send_contact_return = None;
                 }
                 self.nav = nav;
                 // Lazy-load the activity feed on the first switch into
@@ -5548,6 +5581,8 @@ impl WalletScreen {
                 }
             }
             Message::OpenSend => {
+                // A fresh Send supersedes any contact-save round-trip.
+                self.send_contact_return = None;
                 // Safe mode: route Send to the unified SendPane in
                 // Safe mode. The EOA signer stays alive in
                 // `self.signer` and gets moved into the broadcast
@@ -6688,20 +6723,21 @@ impl WalletScreen {
             }
             Message::NameQuoted {
                 owner,
+                label,
                 years,
                 result,
             } => {
                 if owner == self.order_owner() {
-                    self.apps.names_pane().on_quote(years, result);
+                    self.apps.names_pane().on_quote(&label, years, result);
                 }
             }
-            Message::CowQuote { host, result } => match host {
+            Message::CowQuote { host, seq, result } => match host {
                 CowHost::Modal => {
                     if let Modal::Swap(p) = &mut self.modal {
-                        p.on_quote(result);
+                        p.on_quote(seq, result);
                     }
                 }
-                CowHost::Apps => self.apps.on_quote(result),
+                CowHost::Apps => self.apps.on_quote(seq, result),
             },
             Message::PoolsDiscovered { chain, result } => {
                 let pools = match result {
@@ -7663,6 +7699,8 @@ impl WalletScreen {
                 self.settings_pane = SettingsPane::Root;
             }
             Message::OpenContactsSettings => {
+                // Reached from Settings, not from a Send draft.
+                self.send_contact_return = None;
                 self.settings_pane =
                     SettingsPane::Contacts(ContactsPane::new(self.contacts.clone()));
             }
@@ -7723,10 +7761,23 @@ impl WalletScreen {
                 return (task, None);
             }
             Message::OpenContactsPaneWith { address, ens } => {
-                // From the Send pane's "Save as contact" CTA. Switch
-                // the nav to Settings, close the Send modal (the chrome
-                // animation drives the swap), and open the contacts
-                // pane in Add mode pre-filled.
+                // From the Send pane's "Save as contact" CTA. Park the
+                // Send draft (so saving or backing out can return to it),
+                // switch the nav to Settings, and open the contacts pane
+                // in Add mode pre-filled.
+                let return_nav = self.nav;
+                let send_pane = match std::mem::replace(&mut self.modal, Modal::None) {
+                    Modal::Send(pane) => Some(pane),
+                    other => {
+                        self.modal = other;
+                        None
+                    }
+                };
+                self.send_contact_return = send_pane.map(|pane| SendContactReturn {
+                    pane,
+                    nav: return_nav,
+                });
+
                 self.nav = Nav::Settings;
                 self.settings_pane = SettingsPane::Contacts(ContactsPane::new_with_prefill(
                     self.contacts.clone(),
@@ -7759,10 +7810,16 @@ impl WalletScreen {
                 let task = task.map(Message::Contacts);
                 match outcome {
                     Some(contacts_settings::Outcome::Closed) => {
-                        self.settings_pane = SettingsPane::Root;
+                        if !self.restore_send_after_contacts() {
+                            self.settings_pane = SettingsPane::Root;
+                        }
                         return (Task::batch([task, ens_task]), None);
                     }
                     Some(contacts_settings::Outcome::SaveRequested(vec)) => {
+                        // On the CTA path, saving returns to the Send draft
+                        // (the App still persists the new book via the
+                        // `SaveContacts` outcome).
+                        self.restore_send_after_contacts();
                         return (
                             Task::batch([task, ens_task]),
                             Some(Outcome::SaveContacts(vec)),
@@ -7850,10 +7907,6 @@ impl WalletScreen {
             }
             Message::CancelRename => {
                 self.rename_draft = None;
-            }
-            Message::Networks(_child_msg) => {
-                // Legacy Networks pane — routing removed; wizard handles
-                // network configuration now.
             }
             Message::NetworkWizard(child_msg) => {
                 let SettingsPane::NetworkWizard(p) = &mut self.settings_pane else {
@@ -12219,12 +12272,14 @@ fn spawn_name_quote(
     years: u32,
 ) -> Task<Message> {
     let duration = crate::names::registrar::ens_duration_secs(years);
+    let quoted_label = label.clone();
     Task::perform(
         async move {
             crate::names::manage::register_quote(&*network, namespace, &label, duration).await
         },
         move |result| Message::NameQuoted {
             owner,
+            label: quoted_label,
             years,
             result,
         },
@@ -12429,10 +12484,11 @@ fn spawn_name_set_recipient(
 /// Fetch a quote (the first network call — only ever from an explicit click).
 fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address) -> Task<Message> {
     let chain = draft.chain;
+    let seq = draft.quote_seq;
     let req = cow_quote_request(&draft, user);
     Task::perform(
         async move { crate::cow::api::get_quote(chain, &req).await },
-        move |result| Message::CowQuote { host, result },
+        move |result| Message::CowQuote { host, seq, result },
     )
 }
 
@@ -15640,6 +15696,7 @@ mod tests {
             buy_symbol: "DAI".into(),
             sell_decimals: 6,
             buy_decimals: 18,
+            quote_seq: 0,
         }
     }
 
@@ -21862,6 +21919,348 @@ mod tests {
             history_texts(&screen)
                 .iter()
                 .any(|s| s == "No connections yet.")
+        );
+    }
+
+    /// End-to-end coverage for the Send → Save as contact → Contacts flow,
+    /// driven through the real widget tree with `iced_test::Simulator`.
+    mod iced_send_contact {
+        use super::*;
+        use iced::widget::Id;
+        use iced_test::simulator;
+        use std::time::Duration;
+
+        /// The fresh recipient used by these tests.
+        const NEW_RECIPIENT: u8 = 0x77;
+
+        /// Apply messages produced by the simulator, mirroring the App's
+        /// contact-book write when a save bubbles up.
+        fn apply(screen: &mut WalletScreen, messages: Vec<Message>) {
+            for message in messages {
+                let (_, outcome) = screen.update(message);
+                if let Some(Outcome::SaveContacts(contacts)) = outcome {
+                    *screen.contacts.write().expect("contacts lock") =
+                        ContactsBook::from_vec(contacts);
+                }
+            }
+        }
+
+        /// Open the contacts form from the Send CTA, with the closing Send
+        /// animation settled so clicks reach the form underneath it.
+        fn open_contact_form_from_send() -> WalletScreen {
+            let mut screen = screen_with_key();
+            let recipient = addr(NEW_RECIPIENT);
+
+            let _ = screen.update(Message::OpenSend);
+            let _ = screen.update(Message::Send(send::Message::SetTo(format!(
+                "{recipient:#x}"
+            ))));
+
+            // The CTA is wired through the widget, not called directly.
+            let clicked = {
+                let mut ui = simulator(screen.view());
+                ui.click("+ Save as contact")
+                    .expect("Save as contact CTA is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            assert_eq!(clicked.len(), 1, "CTA should emit one message: {clicked:?}");
+            assert!(matches!(
+                &clicked[0],
+                Message::Send(send::Message::SaveAsContactClicked)
+            ));
+
+            // The dashboard turns that message into
+            // `Task::done(OpenContactsPaneWith { .. })`. `Simulator` does not
+            // run tasks, so dispatch what the task would have.
+            let _ = screen.update(Message::OpenContactsPaneWith {
+                address: recipient,
+                ens: None,
+            });
+
+            // Let the closing Send modal finish before clicking the form
+            // underneath it, otherwise its overlay can swallow the click.
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = screen.update(Message::Tick);
+            assert!(
+                matches!(screen.modal, Modal::None),
+                "Send modal should be closed while the contact form is open"
+            );
+
+            screen
+        }
+
+        /// Fill and save the contact form opened by the Send CTA.
+        fn save_contact_from_send() -> WalletScreen {
+            let mut screen = open_contact_form_from_send();
+
+            // Click the name input by its stable ID (it is auto-focused in
+            // the real app, but the Simulator builds a fresh widget tree),
+            // type, then click the Save button.
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click(Id::from("contacts:name"))
+                    .expect("contact name input is rendered");
+                ui.typewrite("Alice");
+                ui.click("Save").expect("contact Save button is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            screen
+        }
+
+        fn assert_send_screen(screen: &WalletScreen) {
+            assert_eq!(
+                screen.nav,
+                Nav::Home,
+                "should return to the dashboard/send screen"
+            );
+
+            match &screen.modal {
+                Modal::Send(pane) => {
+                    assert_eq!(pane.test_step(), 0, "should be back on the recipient step");
+                    assert_eq!(
+                        pane.test_recipient(),
+                        Some(addr(NEW_RECIPIENT)),
+                        "the recipient address should still be filled"
+                    );
+                }
+                other => panic!("the Send modal should be open; got {}", other.name()),
+            }
+        }
+
+        #[test]
+        fn saving_contact_from_send_adds_the_contact() {
+            let screen = save_contact_from_send();
+            let book = screen.contacts.read().expect("contacts lock");
+            assert_eq!(book.iter().count(), 1);
+            assert_eq!(book.iter().next().expect("saved contact").name, "Alice");
+        }
+
+        /// After saving the contact Kao returns to the Send screen with the
+        /// recipient still filled, not Settings → Contacts.
+        #[test]
+        fn saving_contact_from_send_returns_to_send_screen() {
+            let screen = save_contact_from_send();
+            assert_send_screen(&screen);
+
+            // The saved contact is recognized at the recipient step, so the
+            // "save as contact" CTA is gone.
+            let mut ui = simulator(screen.view());
+            assert!(
+                ui.find("+ Save as contact").is_err(),
+                "the recipient should now resolve to the saved contact"
+            );
+        }
+
+        /// Backing out of the contact form without saving also restores the
+        /// Send screen (and leaves the book untouched).
+        #[test]
+        fn backing_out_of_contact_form_returns_to_send_screen() {
+            let mut screen = open_contact_form_from_send();
+
+            // Back from the edit form returns to the contacts list...
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("← Back").expect("contact Back button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            // ...and Back from the list closes the pane.
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("← Back").expect("contacts list Back button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            assert_send_screen(&screen);
+            assert_eq!(
+                screen
+                    .contacts
+                    .read()
+                    .expect("contacts lock")
+                    .iter()
+                    .count(),
+                0,
+                "backing out must not save the contact"
+            );
+        }
+
+        /// Opening Contacts from Settings keeps the ordinary Settings
+        /// behaviour: save stays on the contacts list and never reopens Send.
+        #[test]
+        fn saving_contact_from_settings_does_not_reopen_send() {
+            let mut screen = screen_with_key();
+            // Reach the pane the way the real UI does: through Settings.
+            let _ = screen.update(Message::SelectNav(Nav::Settings));
+            let _ = screen.update(Message::OpenContactsSettings);
+            assert_eq!(screen.nav, Nav::Settings);
+
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click("+ Add").expect("contacts Add button");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            let _ = screen.update(Message::Contacts(
+                contacts_settings::Message::AddressChanged(format!("{:#x}", addr(0x66))),
+            ));
+
+            let messages = {
+                let mut ui = simulator(screen.view());
+                ui.click(Id::from("contacts:name"))
+                    .expect("contact name input is rendered");
+                ui.typewrite("Bob");
+                ui.click("Save").expect("contact Save button is rendered");
+                ui.into_messages().collect::<Vec<_>>()
+            };
+            apply(&mut screen, messages);
+
+            assert_eq!(screen.nav, Nav::Settings);
+            assert!(
+                matches!(screen.modal, Modal::None),
+                "Settings → Contacts must not open Send"
+            );
+            assert_eq!(screen.settings_pane.name(), "Contacts");
+
+            let book = screen.contacts.read().expect("contacts lock");
+            assert_eq!(book.iter().count(), 1);
+            assert_eq!(book.iter().next().expect("saved contact").name, "Bob");
+        }
+    }
+
+    // ── Coordinator state across nav / modal transitions ───────────────────
+
+    fn escape_key() -> iced::keyboard::Event {
+        iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn leaving_settings_resets_the_open_category_to_root() {
+        let mut s = screen_with_key();
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        let _ = s.update(Message::OpenAppearanceSettings);
+        assert_eq!(s.settings_pane.name(), "Appearance");
+
+        let _ = s.update(Message::SelectNav(Nav::Home));
+        assert_eq!(
+            s.settings_pane.name(),
+            "Root",
+            "leaving Settings must drop the deep pane",
+        );
+
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        assert_eq!(
+            s.settings_pane.name(),
+            "Root",
+            "coming back must land on the Settings root, not the abandoned category",
+        );
+    }
+
+    #[test]
+    fn leaving_the_contacts_form_abandons_the_parked_send_draft() {
+        let mut s = screen_with_key();
+        let recipient = addr(0x77);
+        let _ = s.update(Message::OpenSend);
+        let _ = s.update(Message::Send(send::Message::SetTo(format!(
+            "{recipient:#x}"
+        ))));
+        let _ = s.update(Message::OpenContactsPaneWith {
+            address: recipient,
+            ens: None,
+        });
+        assert_eq!(s.nav, Nav::Settings);
+        assert!(s.send_contact_return.is_some(), "Send draft is parked");
+        assert!(matches!(s.modal, Modal::None));
+
+        // Another nav tab is a final answer: the parked draft is dropped, so it
+        // can't reappear long after the user left the form.
+        let _ = s.update(Message::SelectNav(Nav::Home));
+        assert!(s.send_contact_return.is_none());
+        assert!(matches!(s.modal, Modal::None));
+
+        // Reopening Contacts from Settings is now an ordinary visit; Back must
+        // close to the root instead of resurrecting the abandoned Send modal.
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        let _ = s.update(Message::OpenContactsSettings);
+        assert_eq!(s.settings_pane.name(), "Contacts");
+        let (_, outcome) = s.update(Message::Contacts(contacts_settings::Message::Back));
+        assert!(outcome.is_none());
+        assert_eq!(s.settings_pane.name(), "Root");
+        assert_eq!(s.nav, Nav::Settings);
+        assert!(
+            matches!(s.modal, Modal::None),
+            "no stale Send modal may reappear",
+        );
+    }
+
+    #[test]
+    fn escaping_a_send_review_keeps_the_send_draft_open() {
+        let mut s = screen_with_key();
+        s.portfolio = vec![token("ETH", Chain::Mainnet)];
+        s.portfolio[0].balance_raw = U256::from(10u128.pow(18));
+        let recipient = addr(0x77);
+
+        let _ = s.update(Message::OpenSend);
+        let _ = s.update(Message::Send(send::Message::SetTo(format!(
+            "{recipient:#x}"
+        ))));
+        let _ = s.update(Message::Send(send::Message::SetAmount("0.25".into())));
+        let _ = s.update(Message::Send(send::Message::Step(1)));
+        let _ = s.update(Message::Send(send::Message::Step(2)));
+        assert!(
+            s.sign_review
+                .as_ref()
+                .is_some_and(|r| matches!(r.action, sign_review::SignAction::Send { .. })),
+            "Step(2) must open the send review over the draft",
+        );
+
+        let _ = s.update(Message::SignReview(sign_review::Message::Key(escape_key())));
+        assert!(s.sign_review.is_none(), "Esc cancels the overlay");
+
+        let Modal::Send(p) = &s.modal else {
+            panic!("the Send draft underneath the review must stay open");
+        };
+        assert_eq!(p.test_step(), 1, "the draft stays on the amount step");
+        assert_eq!(p.test_recipient(), Some(recipient));
+        assert_eq!(p.amount_str(), "0.25");
+    }
+
+    #[test]
+    fn a_modal_opened_during_a_close_animation_survives_the_stale_tick() {
+        let mut s = screen_with_key();
+        let _ = s.update(Message::OpenSend);
+        assert!(matches!(s.modal, Modal::Send(_)));
+
+        // Start the Send close, then open Receive before it settles. Opening a
+        // fresh modal restarts the chrome transition rather than inheriting the
+        // old close.
+        let _ = s.update(Message::Send(send::Message::Close));
+        assert!(
+            matches!(s.modal, Modal::Send(_)),
+            "a chrome-driven close animates out before the modal slot clears",
+        );
+        let _ = s.update(Message::OpenReceive);
+        assert!(matches!(s.modal, Modal::Receive(_)));
+
+        // The old close's deadline passes; its settling tick must not clear the
+        // modal that replaced it.
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = s.update(Message::Tick);
+        assert!(
+            matches!(s.modal, Modal::Receive(_)),
+            "a stale close-settle tick must not close the replacement modal",
         );
     }
 }

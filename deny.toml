@@ -38,6 +38,14 @@ ignore = [
     # ephemeral peer-transport keys generated at helios startup — completely
     # disjoint from the wallet's k256 signing keys.
     { id = "RUSTSEC-2024-0344", reason = "curve25519-dalek 3.2.0 Scalar29/Scalar52 timing variability, in libp2p-noise handshake. Worst case is leakage of helios's libp2p transport key, which only authenticates p2p sessions — wallet signing keys live in alloy/k256 and never reach this code." },
+    # RUSTSEC-2026-0620 covers curve25519-dalek 3.2.0 (libp2p-noise) and 4.1.3
+    # (ed25519-dalek 2.2.0 via helios's discv5/libp2p-identity). The 5.0.0 copy
+    # was bumped to 5.1.0 (wallet-connect). The bug is only in the AVX-512
+    # backend: 3.2.0 needs the nightly-only `simd_backend` feature plus
+    # target_feature=+avx512ifma, and 4.1.3 needs a nightly compiler with a
+    # runtime AVX-512 CPU. Kao pins stable 1.95.0, enables no `simd_backend`,
+    # and sets no target-cpu flags, so those backends are never compiled.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend scalar-multiplication bug. Only selectable on nightly (simd_backend for 3.2.0; nightly runtime detection for 4.1.3); Kao builds on stable with no AVX-512 target features, so the affected backend is absent. No 3.x/4.x patch exists." },
     { id = "RUSTSEC-2025-0161", reason = "libsecp256k1 0.7.2 unmaintained. Used by libp2p-identity for p2p peer IDs only — wallet transaction signing goes through alloy/k256 directly. No known vuln." },
     { id = "RUSTSEC-2024-0384", reason = "instant 0.1.13 unmaintained. Time-measurement utility used by libp2p/parking_lot 0.11/wasm-timer. No known vuln, no exposure beyond clock reads." },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 unmaintained. Build-time only, used by multihash-derive in the libp2p subtree. No runtime surface." },
@@ -151,7 +159,6 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "CC0-1.0",
     "Zlib",
     "MPL-2.0",

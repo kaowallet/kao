@@ -1686,6 +1686,18 @@ impl SendPane {
         .width(Length::Fill)
         .into()
     }
+
+    /// Recipient currently entered, for the dashboard's contact-return test.
+    #[cfg(test)]
+    pub(crate) fn test_recipient(&self) -> Option<Address> {
+        self.resolution.recipient()
+    }
+
+    /// Current wizard step, for the dashboard's contact-return test.
+    #[cfg(test)]
+    pub(crate) fn test_step(&self) -> u8 {
+        self.step
+    }
 } // end impl SendPane
 
 // ── Free helpers ────────────────────────────────────────────────────────────
@@ -3577,5 +3589,409 @@ mod tests {
                 .parse::<Address>()
                 .unwrap()
         );
+    }
+
+    // ── Recipient-step widget tests (iced_test) ─────────────────────────
+
+    fn test_theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Petal)
+    }
+
+    fn recipient_contacts(book: &ContactsBook) -> ContactsView {
+        ContactsView::merged(book, &[], &[], None, None)
+    }
+
+    #[test]
+    fn invalid_recipient_shows_parse_error_and_hides_save_cta() {
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo("definitely not an address".into()));
+
+        let portfolio = test_portfolio();
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+
+        assert!(
+            ui.find("Not a valid 0x… address or name").is_ok(),
+            "malformed recipient input must explain itself",
+        );
+        assert!(
+            ui.find("✓ valid address").is_err(),
+            "malformed recipient input must not be reported as valid",
+        );
+        assert!(
+            ui.find("+ Save as contact").is_err(),
+            "malformed recipient input must not offer the save-as-contact CTA",
+        );
+
+        // Continue is disabled, so clicking it must not advance the wizard.
+        ui.click("Continue →").expect("Continue button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::Step(_) | Message::PickRecipient { .. })),
+            "invalid recipient must not advance or pick: {messages:?}",
+        );
+    }
+
+    #[test]
+    fn valid_new_address_shows_save_cta_and_click_emits_save_as_contact() {
+        let recipient = Address::repeat_byte(0x77);
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo(format!("{recipient:#x}")));
+
+        let portfolio = test_portfolio();
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+
+        assert!(
+            ui.find("✓ valid address").is_ok(),
+            "a parsed address must be confirmed as valid",
+        );
+        ui.click("+ Save as contact")
+            .expect("new address offers the save-as-contact CTA");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "CTA should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::SaveAsContactClicked));
+    }
+
+    #[test]
+    fn recipient_in_contacts_shows_contact_name_and_hides_save_cta() {
+        let recipient = Address::repeat_byte(0xAA);
+        let mut book = ContactsBook::new();
+        book.upsert(contact(0xAA, "alice", None));
+
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo(format!("{recipient:#x}")));
+
+        let portfolio = test_portfolio();
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            recipient_contacts(&book),
+            1.0,
+        ));
+
+        assert!(
+            ui.find("✓ alice  ·  ").is_ok(),
+            "a saved recipient should be labelled with the contact name",
+        );
+        assert!(
+            ui.find("+ Save as contact").is_err(),
+            "an already-saved contact must not offer the save CTA",
+        );
+    }
+
+    #[test]
+    fn clicking_recipient_picker_row_emits_pick_recipient_and_fills_address() {
+        let recipient = Address::repeat_byte(0xAA);
+        let mut book = ContactsBook::new();
+        book.upsert(contact(0xAA, "alice", Some("alice.eth")));
+
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let portfolio = test_portfolio();
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            recipient_contacts(&book),
+            1.0,
+        ));
+
+        ui.click("alice").expect("recipient picker row is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "picker row should emit exactly one message: {messages:?}",
+        );
+        match &messages[0] {
+            Message::PickRecipient { address, ens } => {
+                assert_eq!(*address, recipient);
+                assert_eq!(ens.as_deref(), Some("alice.eth"));
+            }
+            other => panic!("expected PickRecipient, got {other:?}"),
+        }
+
+        // Applying what the row published fills the input and pins the ENS name.
+        for message in messages {
+            let _ = pane.update(message);
+        }
+        assert_eq!(pane.to, recipient.to_checksum(None));
+        assert!(
+            matches!(pane.resolution, Resolution::AddressVerifying { pinned, .. } if pinned == recipient),
+            "picked ENS contact should pin + verify the address: {:?}",
+            pane.resolution,
+        );
+    }
+
+    // ── Amount-step widget tests (iced_test) ────────────────────────────
+
+    #[test]
+    fn amount_step_blocks_review_until_positive_and_within_balance() {
+        let portfolio = test_portfolio();
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::PickRecipient {
+            address: Address::repeat_byte(0xCD),
+            ens: None,
+        });
+        let _ = pane.update(Message::Step(1));
+        assert_eq!(pane.step, 1, "amount step reached");
+
+        let click_review = |pane: &SendPane| {
+            let mut ui = iced_test::simulator(pane.view(
+                test_theme(),
+                &portfolio,
+                ContactsView::default(),
+                1.0,
+            ));
+            ui.click("Review →").expect("Review button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        // Blank amount: the review button must stay disabled.
+        assert!(
+            !click_review(&pane)
+                .iter()
+                .any(|m| matches!(m, Message::Step(2))),
+            "a blank amount must not open the review",
+        );
+
+        pane.amount = "0".into();
+        {
+            let mut ui = iced_test::simulator(pane.view(
+                test_theme(),
+                &portfolio,
+                ContactsView::default(),
+                1.0,
+            ));
+            assert!(
+                ui.find("Amount must be > 0").is_ok(),
+                "a zero amount must explain itself",
+            );
+        }
+        assert!(
+            !click_review(&pane)
+                .iter()
+                .any(|m| matches!(m, Message::Step(2))),
+            "a zero amount must not open the review",
+        );
+
+        pane.amount = "not-a-number".into();
+        {
+            let mut ui = iced_test::simulator(pane.view(
+                test_theme(),
+                &portfolio,
+                ContactsView::default(),
+                1.0,
+            ));
+            assert!(
+                ui.find("Not a valid amount").is_ok(),
+                "a malformed amount must explain itself",
+            );
+        }
+        assert!(
+            !click_review(&pane)
+                .iter()
+                .any(|m| matches!(m, Message::Step(2))),
+            "a malformed amount must not open the review",
+        );
+
+        pane.amount = "1.5".into();
+        {
+            let mut ui = iced_test::simulator(pane.view(
+                test_theme(),
+                &portfolio,
+                ContactsView::default(),
+                1.0,
+            ));
+            assert!(
+                ui.find("Exceeds balance (1.0 ETH)").is_ok(),
+                "an amount over the held balance must show the balance cap",
+            );
+        }
+        assert!(
+            !click_review(&pane)
+                .iter()
+                .any(|m| matches!(m, Message::Step(2))),
+            "an amount over the held balance must not open the review",
+        );
+
+        pane.amount = "1".into();
+        let messages = click_review(&pane);
+        assert_eq!(
+            messages.len(),
+            1,
+            "a valid amount should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::Step(2)));
+    }
+
+    #[test]
+    fn token_switch_clears_safe_amount_and_revalidates_carried_eoa_amount() {
+        let mut portfolio = test_portfolio();
+        portfolio.push(LiveToken {
+            symbol: "USDC".into(),
+            name: "USD Coin".into(),
+            chain: Chain::Mainnet.into(),
+            contract: Some(Address::repeat_byte(0x11)),
+            decimals: 6,
+            balance: "1.0".into(),
+            balance_raw: U256::from(1_000_000u64),
+            balance_f64: 1.0,
+            usd_price: 1.0,
+            usd_value: 1.0,
+        });
+
+        // Safe amount entry is cleared on a token switch so a value entered
+        // for the previous token's decimals can never ride into the review.
+        let mut safe = SendPane::new_safe(&safe_only(1, vec![0]), &[local_account_simple(1)]);
+        safe.amount = "1.5".into();
+        let _ = safe.update(Message::SetToken(1));
+        assert_eq!(safe.token_idx(), 1);
+        assert_eq!(safe.amount_str(), "");
+
+        // EOA keeps the typed value, but the amount is re-read against the
+        // newly selected token's decimals/balance, so an amount that no
+        // longer fits is blocked rather than silently reviewed.
+        let mut eoa = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = eoa.update(Message::PickRecipient {
+            address: Address::repeat_byte(0xCD),
+            ens: None,
+        });
+        let _ = eoa.update(Message::SetAmount("1.5".into()));
+        let _ = eoa.update(Message::SetToken(1));
+        let _ = eoa.update(Message::Step(1));
+        assert_eq!(eoa.token_idx(), 1);
+        assert_eq!(eoa.amount_str(), "1.5");
+
+        let mut ui =
+            iced_test::simulator(eoa.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        assert!(
+            ui.find("Exceeds balance (1.0 USDC)").is_ok(),
+            "the carried amount must be revalidated against USDC's balance",
+        );
+        ui.click("Review →").expect("Review button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::Step(2))),
+            "an amount over the newly selected token's balance must not open review: {messages:?}",
+        );
+    }
+
+    #[test]
+    fn max_click_requests_max_and_full_balance_is_reviewable() {
+        let portfolio = test_portfolio();
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::PickRecipient {
+            address: Address::repeat_byte(0xCD),
+            ens: None,
+        });
+        let _ = pane.update(Message::Step(1));
+        let _ = pane.update(Message::SetAmount("2".into()));
+
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        ui.click("Max").expect("Max button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "Max should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::Max));
+
+        // The dashboard computes the full held balance and pushes it back
+        // through `apply_max`; that exact figure must build a plan for the
+        // whole balance and pass amount validation.
+        pane.apply_max("1".into());
+        assert_eq!(pane.amount_str(), "1");
+        let plan = pane.build_plan(&portfolio).expect("full-balance plan");
+        assert_eq!(
+            plan.amount_units, portfolio[0].balance_raw,
+            "Max should offer the whole held balance",
+        );
+
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        assert!(
+            ui.find("Exceeds balance").is_err(),
+            "the max amount must not be reported as over balance",
+        );
+        ui.click("Review →").expect("Review button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "a maxed amount should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::Step(2)));
+    }
+
+    #[test]
+    fn success_step_wires_done_and_send_another_resets_the_wizard() {
+        let portfolio = test_portfolio();
+        let from = Address::repeat_byte(0xAB);
+        let hash = B256::repeat_byte(0x42);
+        let mut pane = SendPane::new_eoa(from);
+        let _ = pane.update(Message::PickRecipient {
+            address: Address::repeat_byte(0xCD),
+            ens: None,
+        });
+        let _ = pane.update(Message::SetAmount("0.5".into()));
+
+        // Broadcast success only records the hash; the dashboard schedules
+        // `AdvanceToDone` to reach the success screen.
+        let _ = pane.update(Message::BroadcastDone(Ok(hash)));
+        assert_eq!(
+            pane.eoa().map(|eoa| eoa.broadcast_done),
+            Some(true),
+            "broadcast success must mark the send done",
+        );
+        assert_eq!(pane.last_tx_hash, Some(hash));
+        assert_eq!(pane.step, 0, "BroadcastDone alone must not skip ahead");
+        let _ = pane.update(Message::AdvanceToDone);
+        assert_eq!(pane.step, 4);
+
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        assert!(ui.find("Sent!").is_ok());
+        assert!(ui.find("✓ Confirmed").is_ok());
+        assert!(ui.find("Send another").is_ok());
+        ui.click("Done").expect("Done button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "Done should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::Close));
+        let (_, outcome) = pane.update(messages[0].clone());
+        assert!(matches!(outcome, Some(Outcome::Closed)));
+
+        // "Send another" starts a fresh EOA wizard for the same sender.
+        let mut ui =
+            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        ui.click("Send another")
+            .expect("Send another button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "Send another should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::SendAnother));
+        let _ = pane.update(messages[0].clone());
+
+        assert_eq!(pane.step, 0);
+        assert_eq!(pane.to, "");
+        assert_eq!(pane.amount_str(), "");
+        assert_eq!(pane.token_idx(), 0);
+        assert_eq!(pane.eoa().map(|eoa| eoa.from), Some(from));
+        assert!(pane.last_tx_hash.is_none());
+        assert!(pane.build_plan(&portfolio).is_none());
     }
 }

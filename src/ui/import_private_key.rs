@@ -214,11 +214,29 @@ impl ImportPrivateKeyScreen {
 mod tests {
     use super::*;
     use alloy::primitives::Address;
+    use iced::widget::Id;
+    use iced_test::simulator;
 
     /// Hardhat default account #0 private key. The corresponding address is
     /// also a known constant so importing it has a predictable outcome.
     const HARDHAT_PK_0: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     const HARDHAT_ADDR_0: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut ImportPrivateKeyScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
 
     #[test]
     fn empty_input_errors() {
@@ -269,5 +287,52 @@ mod tests {
         let mut s = ImportPrivateKeyScreen::default();
         let (_, outcome) = s.update(Message::BackPressed);
         assert!(matches!(outcome, Some(Outcome::Back)));
+    }
+
+    #[test]
+    fn simulator_import_with_empty_input_shows_error() {
+        let mut s = ImportPrivateKeyScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Import Wallet →")
+                .expect("Import button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            apply(&mut s, messages).is_none(),
+            "an empty key must not emit an outcome"
+        );
+
+        let mut ui = simulator(s.view());
+        assert!(
+            ui.find("Please enter a private key.").is_ok(),
+            "the empty-key error should be visible in the widget tree"
+        );
+    }
+
+    #[test]
+    fn simulator_typing_valid_key_then_import_emits_imported() {
+        let mut s = ImportPrivateKeyScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(KEY_INPUT_ID))
+                .expect("private key input should be rendered");
+            ui.typewrite(HARDHAT_PK_0);
+            ui.click("Import Wallet →")
+                .expect("Import button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut s, messages) {
+            Some(Outcome::Imported { key_bytes }) => {
+                let b256 = B256::from(*key_bytes);
+                let signer = wallet::signer_from_bytes(&b256).unwrap();
+                let expected: Address = HARDHAT_ADDR_0.parse().unwrap();
+                assert_eq!(signer.address(), expected);
+            }
+            other => panic!("expected Imported, got {other:?}"),
+        }
+        assert!(s.error.is_none());
     }
 }

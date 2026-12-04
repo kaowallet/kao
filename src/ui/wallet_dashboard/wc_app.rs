@@ -4822,4 +4822,217 @@ mod tests {
             "another account's request"
         );
     }
+
+    /// The relay card, connected: the route sentence says who can see the user, and with no dapp
+    /// attached the CONNECTED DAPPS section says so instead of staying blank.
+    #[test]
+    fn relay_card_reports_each_route_and_the_empty_dapp_list() {
+        for (route, line) in [
+            (RouteKind::Proxied, "Connected via your proxy."),
+            (
+                RouteKind::Direct,
+                "Connected directly — the relay operator can see your IP.",
+            ),
+            (
+                RouteKind::Loopback,
+                "Connected to a relay on this computer.",
+            ),
+        ] {
+            let mut snap = snapshot();
+            snap.route = route;
+            let app = pane_with(snap, eoa());
+            let texts = super::super::test_support::texts(app.view(theme()));
+            assert!(
+                texts.iter().any(|s| s == "✓ connected"),
+                "{route:?}: {texts:?}"
+            );
+            assert!(texts.iter().any(|s| s == line), "{route:?}: {texts:?}");
+            assert!(
+                texts.iter().any(|s| s == "No dapps connected yet."),
+                "{route:?}: {texts:?}"
+            );
+        }
+    }
+
+    /// A relay outage names its state and what it means for the user; answers waiting for the relay
+    /// are counted under it. Once the runtime retires, its own reason replaces the generic off line
+    /// until the next start clears it.
+    #[test]
+    fn relay_card_reports_reconnecting_waiting_answers_and_a_retired_runtime() {
+        let now = crate::walletconnect::now_secs();
+        let mut snap = snapshot();
+        snap.relay = RelayStatus::Reconnecting {
+            since: now.saturating_sub(90),
+        };
+        snap.undelivered = 2;
+        let app = pane_with(snap, eoa());
+        let texts = super::super::test_support::texts(app.view(theme()));
+        assert!(texts.iter().any(|s| s == "! reconnecting"), "{texts:?}");
+        assert!(
+            texts.iter().any(|s| s.starts_with("Reconnecting for ")
+                && s.ends_with("dapps can't reach Kao until the relay is back.")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s
+                    == "2 answers waiting for the relay — Kao re-sends them when it reconnects."),
+            "{texts:?}"
+        );
+
+        let mut connecting = snapshot();
+        connecting.relay = RelayStatus::Connecting;
+        let app = pane_with(connecting, eoa());
+        let texts = super::super::test_support::texts(app.view(theme()));
+        assert!(texts.iter().any(|s| s == "• connecting"), "{texts:?}");
+        assert!(
+            texts.iter().any(|s| s == "Connecting to the relay…"),
+            "{texts:?}"
+        );
+
+        let mut closed = snapshot();
+        closed.relay = RelayStatus::Closed;
+        let app = pane_with(closed, eoa());
+        let texts = super::super::test_support::texts(app.view(theme()));
+        assert!(texts.iter().any(|s| s == "• off"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == OFF_LINE), "{texts:?}");
+
+        // A retired runtime's reason stands in for the generic line; a new start clears it.
+        let reason = "WalletConnect was idle for a while, so Kao turned it off.";
+        let mut app = WcApp::new();
+        app.sync(None, Some(active(eoa())), config());
+        app.set_off_reason(Some(reason.into()));
+        let texts = super::super::test_support::texts(app.view(theme()));
+        assert!(texts.iter().any(|s| s == reason), "{texts:?}");
+        assert!(!texts.iter().any(|s| s == OFF_LINE), "{texts:?}");
+        app.set_pairing(PairingUi::Starting);
+        assert!(app.off_reason.is_none());
+        let texts = super::super::test_support::texts(app.view(theme()));
+        assert!(texts.iter().any(|s| s == OFF_LINE), "{texts:?}");
+    }
+
+    /// Request and session rows explain the states that aren't actionable: an answer waiting for
+    /// the relay, a request being signed, a paused dapp, and a connection the dapp never
+    /// acknowledged. Controls follow the live state too, so stale ones emit nothing.
+    #[test]
+    fn request_and_session_rows_explain_undelivered_signing_and_paused_states() {
+        let t = topic('q');
+        let mut unconfirmed = session(topic('r'), eoa());
+        unconfirmed.ack = AckState::Unconfirmed;
+        let mut ack_pending = session(topic('s'), eoa());
+        ack_pending.ack = AckState::Pending;
+        let mut paused_session = session(t.clone(), eoa());
+        paused_session.paused = true;
+        let mut snap = snapshot();
+        snap.sessions = vec![unconfirmed, ack_pending, paused_session];
+        let mut undelivered = request(t.clone(), 1, safe());
+        undelivered.undelivered = true;
+        let mut signing = request(t.clone(), 2, eoa());
+        signing.state = QueueState::Signing { seq: 9 };
+        let mut paused = request(t.clone(), 3, eoa());
+        paused.paused = true;
+        snap.queue = vec![undelivered, signing, paused];
+        let mut app = pane_with(snap, eoa());
+
+        let texts = super::super::test_support::texts(app.view(theme()));
+        for expected in [
+            "The dapp never confirmed this connection.",
+            "Waiting for the dapp to confirm…",
+            "Paused — you rejected several requests in a row, so new ones wait here instead of opening.",
+            "Answer waiting for the relay — Kao re-sends it automatically.",
+            "Waiting for the signature…",
+            "Paused — many rejections in a row",
+            "Resume",
+            "Reject all (1)",
+        ] {
+            assert!(texts.iter().any(|s| s == expected), "{expected}: {texts:?}");
+        }
+
+        // Neither an undelivered nor a signing request can be reviewed or rejected from its row.
+        let key = |id| WcKey {
+            topic: t.clone(),
+            id,
+        };
+        for m in [
+            Message::ReviewNow { key: key(1) },
+            Message::ReviewPastHold { key: key(1) },
+            Message::RejectRequest { key: key(1) },
+            Message::SwitchTo {
+                identity: safe(),
+                key: key(1),
+            },
+            Message::ReviewNow { key: key(2) },
+            Message::RejectRequest { key: key(2) },
+            Message::SwitchTo {
+                identity: eoa(),
+                key: key(2),
+            },
+        ] {
+            assert!(app.update(m.clone()).is_none(), "{m:?}");
+        }
+
+        // Session controls follow the state too: Resume only while paused, Reject all only with
+        // requests pending, and Disconnect only for a session that exists.
+        let quiet_topic = topic('u');
+        let mut quiet = session(quiet_topic.clone(), eoa());
+        quiet.pending = 0;
+        quiet.ack = AckState::Confirmed;
+        let mut snap = snapshot();
+        snap.sessions = vec![quiet];
+        let mut quiet_app = pane_with(snap, eoa());
+        assert!(
+            quiet_app
+                .update(Message::RejectAllFrom {
+                    topic: quiet_topic.clone()
+                })
+                .is_none()
+        );
+        assert!(
+            quiet_app
+                .update(Message::Resume { topic: quiet_topic })
+                .is_none()
+        );
+        quiet_app.update(Message::AskDisconnect { topic: topic('z') });
+        assert!(quiet_app.confirm_disconnect.is_none());
+    }
+
+    /// Back inside Settings only closes the form; Back from Home leaves the pane and drops every
+    /// staged two-step confirm, so a later visit never finds one armed.
+    #[test]
+    fn back_closes_and_clears_every_staged_confirm() {
+        let t = topic('v');
+        let mut snap = snapshot();
+        snap.sessions = vec![session(t.clone(), eoa())];
+        let mut app = pane_with(snap, eoa());
+
+        app.update(Message::ToggleSettings);
+        assert_eq!(app.view, PaneView::Settings);
+        assert!(
+            app.update(Message::Back).is_none(),
+            "Settings stays in the pane"
+        );
+        assert_eq!(app.view, PaneView::Home);
+
+        app.set_restore(Some(restoring(RestorePhase::Connecting)));
+        app.set_past_connections(vec![ended(1, "a.example")], 1);
+        app.set_key_unavailable(true);
+        app.update(Message::AskDisconnect { topic: t });
+        app.update(Message::AskStop);
+        app.update(Message::AskForget);
+        app.update(Message::AskClearPast);
+        app.update(Message::AskReset);
+        assert!(app.confirm_disconnect.is_some());
+        assert!(app.confirm_stop);
+        assert!(app.confirm_forget);
+        assert!(app.confirm_clear_past);
+        assert!(app.confirm_reset);
+
+        assert!(matches!(app.update(Message::Back), Some(Outcome::Close)));
+        assert!(app.confirm_disconnect.is_none());
+        assert!(!app.confirm_stop);
+        assert!(!app.confirm_forget);
+        assert!(!app.confirm_clear_past);
+        assert!(!app.confirm_reset);
+    }
 }

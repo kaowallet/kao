@@ -163,6 +163,7 @@ url = "2"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
+iced_test = "0.14"
 tempfile = "3"
 # `http` (used in `safe::service` tests to synthesize `reqwest::Response`s via
 # reqwest's `From<http::Response<T>>`) is a regular dependency now — see the

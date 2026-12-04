@@ -190,3 +190,176 @@ fn rename_input<'a>(t: KaoTheme, draft: &'a str, placeholder: &str) -> Element<'
     .align_y(Alignment::Center)
     .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kao_theme::ThemeKind;
+    use crate::wallet::short_address;
+    use alloy::primitives::Address;
+    use iced::widget::Id;
+    use iced_test::simulator;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    #[test]
+    fn identity_name_and_verification_badge_render() {
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Main".into(),
+            None,
+            None,
+        ));
+        assert!(ui.find("Main").is_ok(), "the identity name should render");
+        assert!(
+            ui.find("Verified by Helios").is_ok(),
+            "the verified state should be visible",
+        );
+        assert!(
+            ui.find("Unverified RPC").is_err(),
+            "a verified badge must not also claim the fallback",
+        );
+
+        // An unnamed identity falls back to its short address, and the badge
+        // follows the latest network reply.
+        let address = short_address(Address::repeat_byte(0x11));
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Fallback,
+            address.clone(),
+            None,
+            None,
+        ));
+        assert!(
+            ui.find(address.as_str()).is_ok(),
+            "the address fallback should render as the identity",
+        );
+        assert!(
+            ui.find("Unverified RPC").is_ok(),
+            "the fallback state should warn that the RPC is unverified",
+        );
+    }
+
+    /// The pencil opens the rename slot; the input surfaces edits and both
+    /// the check and cross buttons publish their commit/cancel messages.
+    #[test]
+    fn pencil_opens_rename_and_input_edits_commit_and_cancel() {
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Main".into(),
+            None,
+            None,
+        ));
+        ui.click("✎").expect("rename pencil is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::BeginRenameAccount]),
+            "the pencil should only start the rename: {messages:?}",
+        );
+
+        // Empty draft: the placeholder names what is being edited, and every
+        // keystroke is published through `RenameInput`.
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Main".into(),
+            None,
+            Some(""),
+        ));
+        assert!(
+            ui.find("Wallet name").is_ok(),
+            "an account rename should prompt for a wallet name",
+        );
+        ui.click(Id::from(RENAME_INPUT_ID))
+            .expect("rename input is rendered");
+        ui.typewrite("Treasury");
+        ui.click("✓").expect("commit button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        let edits: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::RenameInput(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edits.last().copied(),
+            Some("Treasury"),
+            "typing should publish the edited draft: {messages:?}",
+        );
+        assert!(
+            matches!(messages.last(), Some(Message::CommitRename)),
+            "the check button should commit the draft: {messages:?}",
+        );
+
+        // Pre-filled draft: the value replaces the placeholder, and the cross
+        // discards without touching the input.
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Main".into(),
+            None,
+            Some("Main"),
+        ));
+        assert!(
+            ui.find("Main").is_ok(),
+            "the draft should be pre-filled with the current name",
+        );
+        assert!(
+            ui.find("Wallet name").is_err(),
+            "a non-empty draft hides the placeholder",
+        );
+        ui.click("✗").expect("cancel button is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::CancelRename]),
+            "the cross should only cancel the rename: {messages:?}",
+        );
+    }
+
+    #[test]
+    fn safe_mode_shows_the_threshold_badge_and_safe_placeholder() {
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Vault".into(),
+            Some("Safe 2 of 3".into()),
+            None,
+        ));
+        assert!(ui.find("Vault").is_ok(), "the Safe name should render");
+        assert!(
+            ui.find("Safe 2 of 3").is_ok(),
+            "the Safe threshold badge should accompany the name",
+        );
+        ui.click("✎").expect("Safe name pencil is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::BeginRenameAccount]),
+            "the Safe pencil should start a rename too: {messages:?}",
+        );
+
+        let mut ui = simulator(view(
+            theme(),
+            VerificationStatus::Verified,
+            "Vault".into(),
+            Some("Safe 2 of 3".into()),
+            Some(""),
+        ));
+        assert!(
+            ui.find("Safe name").is_ok(),
+            "a Safe rename should prompt for a Safe name",
+        );
+        assert!(
+            ui.find("Wallet name").is_err(),
+            "a Safe rename must not ask for a wallet name",
+        );
+        assert!(
+            ui.find("Safe 2 of 3").is_ok(),
+            "the badge stays put while the name is edited",
+        );
+    }
+}

@@ -201,3 +201,64 @@ impl SelectHardwareWalletScreen {
         keyboard::listen().map(Message::KeyboardEvent)
     }
 }
+
+#[cfg(test)]
+#[allow(unused_must_use)]
+mod tests {
+    use super::*;
+    use iced_test::simulator;
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut SelectHardwareWalletScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn simulator_clicking_ledger_card_emits_ledger() {
+        let mut s = SelectHardwareWalletScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Connect Ledger")
+                .expect("Ledger card should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(apply(&mut s, messages), Some(Outcome::Ledger));
+    }
+
+    #[test]
+    fn simulator_clicking_trezor_card_emits_trezor() {
+        let mut s = SelectHardwareWalletScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Connect Trezor")
+                .expect("Trezor card should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(apply(&mut s, messages), Some(Outcome::Trezor));
+    }
+
+    #[test]
+    fn simulator_clicking_back_emits_back() {
+        let mut s = SelectHardwareWalletScreen::default();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("← Back").expect("Back button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(apply(&mut s, messages), Some(Outcome::Back));
+    }
+}

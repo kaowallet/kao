@@ -254,3 +254,68 @@ impl SetupMethodScreen {
         keyboard::listen().map(Message::KeyboardEvent)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_test::simulator;
+
+    /// Every method card is wired to its own message — a mislabelled or
+    /// swapped card would start the wrong flow.
+    #[test]
+    fn every_method_card_emits_its_own_message() {
+        let screen = SetupMethodScreen::default();
+        let cards = [
+            "Import from Seed",
+            "Import Private Key",
+            "Create New Wallet",
+            "Hardware Wallet",
+            "Watch an Address",
+            "Add a Safe",
+        ];
+
+        let messages = {
+            let mut ui = simulator(screen.view());
+            for label in cards {
+                ui.click(label)
+                    .unwrap_or_else(|_| panic!("the {label:?} card is rendered"));
+            }
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [
+                    Message::ImportFromSeed,
+                    Message::ImportFromPrivateKey,
+                    Message::CreateNewWallet,
+                    Message::ConnectHardwareWallet,
+                    Message::WatchAddress,
+                    Message::AddSafe,
+                ]
+            ),
+            "{messages:?}"
+        );
+    }
+
+    /// The Back link is the add-account escape hatch: it must emit the
+    /// message the parent turns into `Outcome::Cancel`.
+    #[test]
+    fn clicking_back_emits_cancel() {
+        let mut screen = SetupMethodScreen::default();
+
+        let messages = {
+            let mut ui = simulator(screen.view());
+            ui.click("← Back").expect("the Back link is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::BackPressed]),
+            "{messages:?}"
+        );
+
+        let (_, outcome) = screen.update(messages.into_iter().next().expect("one message"));
+        assert_eq!(outcome, Some(Outcome::Cancel));
+    }
+}

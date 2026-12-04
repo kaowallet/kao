@@ -233,7 +233,200 @@ pub fn format_gas(gas: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_gas, format_gas_fee_eth, format_gwei};
+    use alloy::primitives::{Address, Bytes, U256};
+
+    use crate::chain::{Chain, NetworkId};
+    use crate::portfolio::LiveToken;
+    use crate::ui::kao_theme::{KaoTheme, ThemeKind};
+    use crate::wallet::sim::{SimOutcome, SimulationResult, TokenTransfer};
+
+    use super::{format_gas, format_gas_fee_eth, format_gwei, simulation_block};
+    use crate::ui::wallet_dashboard::test_support::texts;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Petal)
+    }
+
+    fn live_token(symbol: &str, decimals: u8, chain: NetworkId, contract: Address) -> LiveToken {
+        LiveToken {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            balance: "0".into(),
+            balance_f64: 0.0,
+            balance_raw: U256::ZERO,
+            decimals,
+            contract: Some(contract),
+            usd_price: 0.0,
+            usd_value: 0.0,
+            chain,
+        }
+    }
+
+    fn transfer(token: Address, value: u64, is_nft: bool) -> TokenTransfer {
+        TokenTransfer {
+            token,
+            from: Address::repeat_byte(0x01),
+            to: Address::repeat_byte(0x02),
+            value: U256::from(value),
+            is_nft,
+        }
+    }
+
+    fn success(transfers: Vec<TokenTransfer>, verified: bool) -> SimulationResult {
+        SimulationResult {
+            outcome: SimOutcome::Success {
+                output: Bytes::new(),
+            },
+            gas_used: 21_000,
+            transfers,
+            verified,
+            base_fee_per_gas: 12_000_000_000,
+        }
+    }
+
+    #[test]
+    fn success_renders_transfer_rows_with_symbols_and_verified_badge() {
+        // Both an ERC-20 amount (6 decimals → "1.5") and an NFT token id
+        // ("#42") should resolve through the portfolio's symbol catalogue.
+        let usdc = Address::repeat_byte(0xAA);
+        let nft = Address::repeat_byte(0xBB);
+        let sim = success(
+            vec![transfer(usdc, 1_500_000, false), transfer(nft, 42, true)],
+            true,
+        );
+        let portfolio = vec![
+            live_token("USDC", 6, NetworkId::Builtin(Chain::Mainnet), usdc),
+            live_token("KAO", 18, NetworkId::Builtin(Chain::Mainnet), nft),
+        ];
+
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &sim,
+                NetworkId::Builtin(Chain::Mainnet),
+                &portfolio,
+            )),
+            [
+                "Will execute:",
+                "✓ Verified by Helios",
+                "→ 1.5 USDC",
+                "→ #42 KAO"
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_success_reports_pass_and_unverified_simulation_warns() {
+        // No transfers still succeeds, but the copy must not claim an
+        // execution and the fallback-state badge must stay visible.
+        let sim = success(Vec::new(), false);
+
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &sim,
+                NetworkId::Builtin(Chain::Mainnet),
+                &[],
+            )),
+            ["Simulation passed ヾ(＾∇＾)", "⚠ Unverified simulation"],
+        );
+    }
+
+    #[test]
+    fn revert_halt_and_unavailable_render_their_banners() {
+        let revert = SimulationResult {
+            outcome: SimOutcome::Revert {
+                reason: "ERC20: transfer amount exceeds balance".into(),
+                raw: Bytes::new(),
+            },
+            ..success(Vec::new(), true)
+        };
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &revert,
+                NetworkId::Builtin(Chain::Mainnet),
+                &[],
+            )),
+            [
+                "(╥﹏╥) Tx would revert",
+                "ERC20: transfer amount exceeds balance",
+            ],
+        );
+
+        let halt = SimulationResult {
+            outcome: SimOutcome::Halt {
+                reason: "OutOfGas".into(),
+            },
+            ..success(Vec::new(), true)
+        };
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &halt,
+                NetworkId::Builtin(Chain::Mainnet),
+                &[],
+            )),
+            ["(╥﹏╥) Tx would halt", "OutOfGas"],
+        );
+
+        let unavailable = SimulationResult::unavailable();
+        // Built-in chains run preflight, so an unavailable result is a
+        // transient miss, not a chain-level gate.
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &unavailable,
+                NetworkId::Builtin(Chain::Mainnet),
+                &[],
+            )),
+            ["Simulation unavailable — couldn't preflight this tx"],
+        );
+        // Custom networks never run preflight — say so plainly.
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &unavailable,
+                NetworkId::Custom(8453),
+                &[],
+            )),
+            ["Simulation unavailable on this chain"],
+        );
+    }
+
+    #[test]
+    fn transfer_rows_scope_lookup_to_active_chain_and_fall_back_for_unknowns() {
+        // The same contract address exists on many chains, so a Base USDC
+        // row must not lend its symbol to a Mainnet transfer. Unknown
+        // tokens render the short address and raw base units instead.
+        let usdc = Address::repeat_byte(0xAA);
+        let sim = success(vec![transfer(usdc, 1_500_000, false)], true);
+        let portfolio = vec![live_token("USDC", 6, NetworkId::Builtin(Chain::Base), usdc)];
+
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &sim,
+                NetworkId::Builtin(Chain::Mainnet),
+                &portfolio,
+            )),
+            [
+                "Will execute:",
+                "✓ Verified by Helios",
+                "→ 1500000 units 0xaaaaaaaa…aaaaaaaa",
+            ],
+        );
+        // On the token's own chain the metadata resolves normally.
+        assert_eq!(
+            texts(simulation_block::<()>(
+                theme(),
+                &sim,
+                NetworkId::Builtin(Chain::Base),
+                &portfolio,
+            )),
+            ["Will execute:", "✓ Verified by Helios", "→ 1.5 USDC"],
+        );
+    }
 
     #[test]
     fn format_gwei_denominates_and_trims() {

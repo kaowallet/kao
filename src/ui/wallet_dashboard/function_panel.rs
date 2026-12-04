@@ -711,11 +711,402 @@ fn ty_short(ty: &alloy::dyn_abi::DynSolType) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support;
     use super::*;
-    use alloy::primitives::address;
+    use alloy::dyn_abi::DynSolType;
+    use alloy::primitives::{Bytes, I256, U256, address};
+    use clear_signing::engine::GroupIteration;
+    use iced::Point;
+    use iced_test::simulator;
 
     fn dai() -> Address {
         address!("0x6B175474E89094C44Da98b954EedeAC495271d0F")
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void)
+    }
+
+    fn index_of(texts: &[String], needle: &str) -> usize {
+        texts
+            .iter()
+            .position(|t| t == needle)
+            .unwrap_or_else(|| panic!("{needle:?} not drawn; texts: {texts:?}"))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TestMessage {
+        AddressCopied,
+    }
+
+    impl CopyKick for TestMessage {
+        fn copy_kick() -> Option<Self> {
+            Some(Self::AddressCopied)
+        }
+    }
+
+    fn decoded(state: ResolutionState, function_name: Option<&str>) -> DecodedCall {
+        DecodedCall {
+            to: Address::repeat_byte(0x11),
+            selector: [0x09, 0x5e, 0xa7, 0xb3],
+            raw_calldata: Bytes::new(),
+            function_name: function_name.map(Into::into),
+            args: Vec::new(),
+            state,
+            warnings: Vec::new(),
+            proxy_hops: Vec::new(),
+            all_verified: true,
+            target_token: None,
+            target_token_verified: true,
+        }
+    }
+
+    fn clear_model(
+        intent: &str,
+        interpolated: Option<&str>,
+        entries: Vec<DisplayEntry>,
+    ) -> DisplayModel {
+        DisplayModel {
+            intent: intent.into(),
+            interpolated_intent: interpolated.map(Into::into),
+            entries,
+            owner: None,
+            contract_name: Some("USDC".into()),
+        }
+    }
+
+    fn item(label: &str, value: &str) -> DisplayEntry {
+        DisplayEntry::Item(DisplayItem {
+            label: label.into(),
+            value: value.into(),
+        })
+    }
+
+    /// The heuristic panel is the whole mechanical review when no descriptor
+    /// matched: every decoded arg must keep its label/type/value, the
+    /// spoof/ambiguity signals must sit above the args they cast doubt on, and
+    /// the softer warnings must stay below them.
+    #[test]
+    fn simulator_heuristic_renders_args_between_leading_and_foot_warnings() {
+        let mut call = decoded(ResolutionState::Ambiguous, Some("transfer"));
+        call.args = vec![
+            DecodedArg {
+                name: Some("recipient".into()),
+                ty: DynSolType::Address,
+                display: ArgDisplay::Address {
+                    addr: Address::repeat_byte(0xAB),
+                    ens: Some("vitalik.eth".into()),
+                },
+            },
+            DecodedArg {
+                name: Some("amount".into()),
+                ty: DynSolType::Uint(256),
+                display: ArgDisplay::Uint {
+                    raw: U256::from(1_000),
+                    formatted: "1,000 USDC".into(),
+                },
+            },
+            DecodedArg {
+                name: Some("delta".into()),
+                ty: DynSolType::Int(128),
+                display: ArgDisplay::Int {
+                    raw: I256::try_from(-42).unwrap(),
+                    formatted: "-42".into(),
+                },
+            },
+            DecodedArg {
+                name: Some("enabled".into()),
+                ty: DynSolType::Bool,
+                display: ArgDisplay::Bool(true),
+            },
+            DecodedArg {
+                name: Some("memo".into()),
+                ty: DynSolType::String,
+                display: ArgDisplay::String("hello".into()),
+            },
+            DecodedArg {
+                name: Some("data".into()),
+                ty: DynSolType::Bytes,
+                display: ArgDisplay::Bytes(Bytes::from_static(&[0xde, 0xad])),
+            },
+            DecodedArg {
+                name: Some("pair".into()),
+                ty: DynSolType::Tuple(vec![DynSolType::Uint(256), DynSolType::Uint(256)]),
+                display: ArgDisplay::Raw("(1,2)".into()),
+            },
+        ];
+        call.warnings = vec![
+            Warning::AmbiguousSignature {
+                candidates: vec!["foo(uint256)".into(), "bar(uint256)".into()],
+            },
+            Warning::BytecodeMismatch {
+                candidates: vec!["transfer(address,uint256)".into()],
+            },
+            Warning::InfiniteApproval {
+                spender: Address::repeat_byte(0xCD),
+                token: Address::repeat_byte(0xEF),
+            },
+            Warning::UnverifiedBytecode,
+        ];
+
+        let result = DecodeResult::Heuristic(call);
+        let el = view::<TestMessage>(theme(), Some(&result), false)
+            .expect("a call with args always renders the panel");
+        let texts = test_support::texts(el);
+
+        assert_eq!(texts[0], "⚠ ambiguous: foo(uint256), bar(uint256)");
+        assert_eq!(
+            texts[1],
+            "⚠ possible spoof — on-chain code matches no known signature (claimed: transfer(address,uint256))"
+        );
+        for expected in [
+            "· recipient: address",
+            "vitalik.eth  0xabab…abab",
+            "· amount: uint256",
+            "1,000 USDC",
+            "· delta: int128",
+            "-42",
+            "· enabled: bool",
+            "true",
+            "· memo: string",
+            "\"hello\"",
+            "· data: bytes",
+            "0xdead",
+            "· pair: (uint256,uint256)",
+            "(1,2)",
+        ] {
+            assert!(
+                texts.iter().any(|s| s == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+
+        let first_arg = index_of(&texts, "· recipient: address");
+        let last_arg = index_of(&texts, "· pair: (uint256,uint256)");
+        let ambiguous = index_of(&texts, "⚠ ambiguous: foo(uint256), bar(uint256)");
+        let spoof = index_of(
+            &texts,
+            "⚠ possible spoof — on-chain code matches no known signature (claimed: transfer(address,uint256))",
+        );
+        let infinite = index_of(&texts, "⚠ infinite approval to 0xcdcd…cdcd");
+        let unverified = index_of(&texts, "⚠ bytecode read fell back to unverified RPC");
+        assert!(ambiguous < first_arg);
+        assert!(spoof < first_arg);
+        assert!(infinite > last_arg, "foot warnings stay below the args");
+        assert!(unverified > last_arg);
+        assert!(infinite < unverified, "foot warnings keep decode order");
+    }
+
+    /// The clear-signed panel drops rows the headline already spelled out —
+    /// including an entire group whose items were all said — while a partial
+    /// group keeps its label and a nested call always renders. Info
+    /// diagnostics never become warning strips.
+    #[test]
+    fn simulator_clear_signed_panel_keeps_only_what_the_headline_has_not_said() {
+        let visible_address = Address::repeat_byte(0x42);
+        let result = DecodeResult::ClearSigned {
+            model: clear_model(
+                "Approve 800 DAI",
+                Some(&format!(
+                    "Approve 800 DAI to {} for Aave, paying 2 gwei",
+                    dai()
+                )),
+                vec![
+                    item("Amount", "800 DAI"),
+                    item("Spender", &dai().to_checksum(None)),
+                    DisplayEntry::Group {
+                        label: "Fees".into(),
+                        iteration: GroupIteration::Sequential,
+                        items: vec![
+                            DisplayItem {
+                                label: "Gas".into(),
+                                value: "2 gwei".into(),
+                            },
+                            DisplayItem {
+                                label: "Tip".into(),
+                                value: "1 gwei".into(),
+                            },
+                        ],
+                    },
+                    DisplayEntry::Group {
+                        label: "Already shown".into(),
+                        iteration: GroupIteration::Bundled,
+                        items: vec![DisplayItem {
+                            label: "Intent".into(),
+                            value: "Approve 800 DAI".into(),
+                        }],
+                    },
+                    item("Recipient", &format!("{visible_address:#x}")),
+                    DisplayEntry::Nested {
+                        label: "Inner call".into(),
+                        intent: "Transfer 5 USDC".into(),
+                        owner: None,
+                        entries: vec![item("To", "0x0000000000000000000000000000000000000002")],
+                    },
+                ],
+            ),
+            diagnostics: vec![
+                FormatDiagnostic {
+                    code: "info".into(),
+                    severity: DiagnosticSeverity::Info,
+                    message: "info-only detail".into(),
+                },
+                FormatDiagnostic {
+                    code: "warning".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: "fee line could not be resolved".into(),
+                },
+            ],
+            proxy_hops: Vec::new(),
+            all_verified: true,
+            warnings: vec![Warning::UnaccountedCalldata {
+                decoded: 64,
+                total: 96,
+            }],
+        };
+
+        let texts = test_support::texts(
+            view::<TestMessage>(theme(), Some(&result), false)
+                .expect("the entries and warning survive dedupe"),
+        );
+
+        assert_eq!(
+            texts[0],
+            "⚠ 32 byte(s) of calldata are not shown above — the arguments account for 64 of 96",
+            "unaccounted calldata leads the panel"
+        );
+        assert!(
+            !texts.iter().any(|s| s == "· Amount"),
+            "the headline already said the amount: {texts:?}"
+        );
+        assert!(!texts.iter().any(|s| s == "· Spender"));
+        assert!(
+            !texts.iter().any(|s| s == "800 DAI"),
+            "no panel echo of a headline value"
+        );
+        assert!(
+            !texts.iter().any(|s| s == "· Gas"),
+            "an item the headline said is dropped from its group"
+        );
+        assert!(
+            texts.iter().any(|s| s == "· Tip"),
+            "the unsaid sibling survives"
+        );
+        assert!(
+            texts.iter().any(|s| s == "Fees"),
+            "a partial group keeps its label"
+        );
+        assert!(
+            !texts.iter().any(|s| s == "Already shown"),
+            "a fully-said group takes its label with it"
+        );
+        assert!(texts.iter().any(|s| s == "· Recipient"));
+        assert!(texts.iter().any(|s| s == "Inner call"));
+        assert!(texts.iter().any(|s| s == "Transfer 5 USDC"));
+        assert!(
+            texts.iter().any(|s| s == "· To"),
+            "nested entries always render"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s == "⚠ fee line could not be resolved")
+        );
+        assert!(
+            !texts.iter().any(|s| s == "⚠ info-only detail"),
+            "info diagnostics never render as warnings"
+        );
+    }
+
+    /// Loading keeps a sized placeholder; empty decodes render no panel at
+    /// all (the headline carries them); an unknown call still shows the raw
+    /// calldata footprint.
+    #[test]
+    fn simulator_empty_loading_and_unknown_states_are_explicit() {
+        let t = theme();
+
+        assert!(
+            view::<TestMessage>(t, None, false).is_none(),
+            "no decode, no panel"
+        );
+        assert!(
+            view::<TestMessage>(t, Some(&DecodeResult::Empty), false).is_none(),
+            "a native transfer has nothing mechanical to show"
+        );
+        let mut empty = decoded(ResolutionState::Empty, None);
+        empty.raw_calldata = Bytes::from_static(&[1, 2, 3, 4]);
+        assert!(
+            view::<TestMessage>(t, Some(&DecodeResult::Heuristic(empty)), false).is_none(),
+            "an empty heuristic decode renders nothing"
+        );
+        let quiet = decoded(ResolutionState::Resolved, Some("pause"));
+        assert!(
+            view::<TestMessage>(t, Some(&DecodeResult::Heuristic(quiet)), false).is_none(),
+            "a resolved no-arg call is fully described by its headline"
+        );
+
+        let loading = view::<TestMessage>(t, None, true).expect("loading keeps the card sized");
+        let loading_texts = test_support::texts(loading);
+        assert!(loading_texts.iter().any(|s| s == "(・_・;) resolving…"));
+        assert_eq!(
+            loading_texts
+                .iter()
+                .filter(|s| s.as_str() == "· ···")
+                .count(),
+            2,
+            "two placeholder rows hold the layout open"
+        );
+
+        let mut unknown = decoded(ResolutionState::Unknown, None);
+        unknown.raw_calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        let texts = test_support::texts(
+            view::<TestMessage>(t, Some(&DecodeResult::Heuristic(unknown)), false)
+                .expect("an unknown call shows its raw calldata"),
+        );
+        assert!(
+            texts.iter().any(|s| s == "· raw"),
+            "unknown calls still show bytes"
+        );
+        assert!(texts.iter().any(|s| s == "0xdeadbeef0102"));
+    }
+
+    /// A clear-signed address entry is a click-to-copy target: the click must
+    /// publish the host's `copy_kick`, not just write the clipboard silently,
+    /// so the dashboard's "Copied!" toast starts animating.
+    #[test]
+    fn simulator_address_entry_click_publishes_the_copy_kick() {
+        let result = DecodeResult::ClearSigned {
+            model: clear_model(
+                "Send to a recipient",
+                None,
+                vec![item(
+                    "Recipient",
+                    &format!("{:#x}", Address::repeat_byte(0x42)),
+                )],
+            ),
+            diagnostics: Vec::new(),
+            proxy_hops: Vec::new(),
+            all_verified: true,
+            warnings: Vec::new(),
+        };
+        let el =
+            view::<TestMessage>(theme(), Some(&result), false).expect("an address entry renders");
+        let mut ui = simulator(el);
+        let label = ui
+            .find("· Recipient")
+            .expect("entry label is drawn")
+            .bounds();
+        // The address widget is a custom hit target, not selectable text: the
+        // coloured row sits one 2px gap below its label, ~21px tall.
+        ui.point_at(Point::new(label.center().x, label.y + label.height + 12.0));
+        let _ = ui.simulate(iced_test::simulator::click());
+
+        let messages = ui.into_messages().collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            vec![TestMessage::AddressCopied],
+            "clicking the address must publish its copy kick"
+        );
     }
 
     fn text_part(s: &str) -> HeadlinePart {

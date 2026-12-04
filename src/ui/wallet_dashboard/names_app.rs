@@ -800,16 +800,19 @@ impl NamesApp {
     }
 
     /// Result of a duration-change re-quote (ENS). Refreshes the panel's price.
-    /// Dropped if the user has since changed the term again (the in-flight
-    /// `years` no longer matches the panel) or has left the Ready phase.
+    /// Dropped if the user has since changed the name or term again, or has
+    /// left the Ready phase. Matching on the label as well as the term keeps a
+    /// quote for an abandoned name from repainting a new flow that happens to
+    /// use the same duration.
     pub fn on_quote(
         &mut self,
+        label: &str,
         years: u32,
         result: Result<crate::names::manage::RegisterQuote, String>,
     ) {
         let before = self.trace_snapshot();
         let Some(r) = &mut self.reg else { return };
-        if r.years != years {
+        if r.label != label || r.years != years {
             return;
         }
         r.quoting = false;
@@ -973,6 +976,12 @@ impl NamesApp {
 
     // ── views ─────────────────────────────────────────────────────────────────
 
+    /// Whether the pane is on its home view. Used by the Apps launcher to
+    /// distinguish "← Apps" from the in-flow "← Names" back links.
+    pub fn is_home(&self) -> bool {
+        matches!(self.view, View::Home)
+    }
+
     pub fn view<'a>(&'a self, t: KaoTheme) -> Element<'a, Message> {
         match &self.view {
             View::Home => self.home_view(t),
@@ -982,6 +991,9 @@ impl NamesApp {
     }
 
     fn home_view<'a>(&'a self, t: KaoTheme) -> Element<'a, Message> {
+        let back = ghost_button(t, text("← Apps").size(13).color(t.sub).font(bold()))
+            .on_press(Message::Back);
+
         let header = row![
             column![
                 screen_title(t, "Names"),
@@ -1018,6 +1030,8 @@ impl NamesApp {
         .width(Length::Fill);
 
         let mut body = column![
+            back,
+            Space::new().height(10),
             header,
             Space::new().height(16),
             search,
@@ -1803,6 +1817,28 @@ mod tests {
         }
     }
 
+    fn hit(registry: Registry, label: &str, status: HitStatus) -> SearchHit {
+        SearchHit {
+            full: registry.full_name(label),
+            registry,
+            label: label.to_string(),
+            status,
+        }
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void)
+    }
+
+    fn ens_quote(years: u32, total: u64) -> crate::names::manage::RegisterQuote {
+        crate::names::manage::RegisterQuote {
+            base: U256::from(total),
+            premium: U256::ZERO,
+            total: U256::from(total),
+            duration_secs: registrar::ens_duration_secs(years),
+        }
+    }
+
     #[test]
     fn on_open_kicks_off_one_reverse_scan() {
         let mut a = app();
@@ -1962,7 +1998,7 @@ mod tests {
             total: U256::from(200u64),
             duration_secs: registrar::ens_duration_secs(2),
         };
-        a.on_quote(2, Ok(two_year));
+        a.on_quote("vitalik", 2, Ok(two_year));
         assert!(!a.reg.as_ref().unwrap().quoting);
         match &a.reg.as_ref().unwrap().phase {
             RegPhase::Ready { quote: Some(q) } => assert_eq!(q.total, U256::from(200u64)),
@@ -1976,7 +2012,7 @@ mod tests {
             total: U256::from(100u64),
             duration_secs: registrar::YEAR_SECONDS,
         };
-        a.on_quote(1, Ok(stale));
+        a.on_quote("vitalik", 1, Ok(stale));
         match &a.reg.as_ref().unwrap().phase {
             RegPhase::Ready { quote: Some(q) } => {
                 assert_eq!(q.total, U256::from(200u64), "stale re-quote must not win")
@@ -2333,5 +2369,218 @@ mod tests {
             .expect("commit-reveal name carries an expiry");
         assert!(exp > crate::names::manage::now_secs());
         assert_eq!(a.owned[0].state(), NameState::Active);
+    }
+
+    #[test]
+    fn search_validation_and_failure_leave_no_stale_state() {
+        let mut a = app();
+        a.results = vec![hit(Registry::Ens, "old", HitStatus::Taken { owner: None })];
+        a.update(Message::QueryChanged("cow.".into()));
+
+        let out = a.update(Message::Search);
+        assert!(out.is_none(), "an invalid query must not reach the network");
+        assert!(!a.searching, "the pane is not left waiting on a search");
+        assert!(
+            !a.pending_search,
+            "pressing Search consumes the scheduled debounce"
+        );
+        assert!(a.results.is_empty(), "editing the box dropped the old rows");
+        let (is_err, msg) = a.notice.as_ref().expect("invalid query shows a notice");
+        assert!(*is_err, "the notice is an error");
+        assert_eq!(msg, "XNS names use @, e.g. alice@xns");
+
+        // A well-formed query that fails at the network layer has the same
+        // contract: no spinner, no rows, and an error the Home pane renders.
+        a.update(Message::QueryChanged("kitty".into()));
+        let seq = match a.update(Message::Search) {
+            Some(Outcome::Search { seq, .. }) => seq,
+            other => panic!("expected Search, got {other:?}"),
+        };
+        assert!(a.searching);
+        a.on_search(seq, Err("rpc unavailable".into()));
+        assert!(!a.searching, "a failed search must clear the spinner");
+        assert!(a.results.is_empty());
+        let (is_err, msg) = a.notice.as_ref().expect("failure shows a notice");
+        assert!(*is_err);
+        assert_eq!(msg, "rpc unavailable");
+
+        let mut ui = iced_test::simulator(a.view(theme()));
+        assert!(ui.find("rpc unavailable").is_ok());
+    }
+
+    #[test]
+    fn simulator_renders_available_taken_owned_and_unavailable_rows() {
+        let mut a = app();
+        a.update(Message::QueryChanged("rat".into()));
+        let seq = match a.update(Message::Search) {
+            Some(Outcome::Search { seq, .. }) => seq,
+            other => panic!("expected Search, got {other:?}"),
+        };
+        a.on_search(
+            seq,
+            Ok(vec![
+                hit(Registry::Ens, "rat", HitStatus::Available { quote: None }),
+                hit(Registry::Gns, "rat", HitStatus::Taken { owner: None }),
+                hit(
+                    Registry::Xns {
+                        namespace: "crops".to_string(),
+                    },
+                    "rat",
+                    HitStatus::Taken {
+                        owner: Some(a.owner),
+                    },
+                ),
+                hit(
+                    Registry::Wns,
+                    "rat",
+                    HitStatus::Unavailable {
+                        reason: "reserved by the registrar".to_string(),
+                    },
+                ),
+            ]),
+        );
+        assert!(!a.searching && !a.pending_search);
+
+        let mut ui = iced_test::simulator(a.view(theme()));
+        assert!(
+            ui.find("available · price unavailable").is_ok(),
+            "available row shows its price state"
+        );
+        assert!(ui.find("taken").is_ok(), "a foreign taken row says taken");
+        assert!(
+            ui.find("you own this").is_ok(),
+            "a row owned by the active account is marked as ours"
+        );
+        assert!(
+            ui.find("reserved by the registrar").is_ok(),
+            "an unavailable row surfaces its reason"
+        );
+
+        // Only the available row offers Register, and it targets that row.
+        ui.click("Register")
+            .expect("available row has a Register pill");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::PickResult(0)]),
+            "Register should open the available row: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn simulator_register_cta_is_gated_during_requote_and_back_returns_home() {
+        let mut a = app();
+        a.results = vec![hit(
+            Registry::Ens,
+            "vitalik",
+            HitStatus::Available {
+                quote: Some(ens_quote(1, 100)),
+            },
+        )];
+        a.update(Message::PickResult(0));
+        assert_eq!(a.view, View::Register);
+
+        // Changing the term starts a re-quote; the CTA must be inert until the
+        // fresh price lands, so nobody commits against a stale quote.
+        assert!(matches!(
+            a.update(Message::YearsInc),
+            Some(Outcome::Quote { .. })
+        ));
+        assert!(a.reg.as_ref().unwrap().quoting);
+
+        let messages = {
+            let mut ui = iced_test::simulator(a.view(theme()));
+            assert!(
+                ui.find("calculating…").is_ok(),
+                "the in-flight quote replaces the price"
+            );
+            ui.click("Register — step 1 of 2 (commit)")
+                .expect("the CTA is still rendered while quoting");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            messages.is_empty(),
+            "the CTA must not emit StartRegister while quoting: {messages:?}"
+        );
+
+        // The fresh quote lands → the CTA becomes live.
+        a.on_quote("vitalik", 2, Ok(ens_quote(2, 200)));
+        assert!(!a.reg.as_ref().unwrap().quoting);
+        let messages = {
+            let mut ui = iced_test::simulator(a.view(theme()));
+            ui.click("Register — step 1 of 2 (commit)")
+                .expect("the CTA is live after the quote lands");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::StartRegister]),
+            "the live CTA should start registration: {messages:?}"
+        );
+
+        // Back drops the flow and returns to the names home.
+        let messages = {
+            let mut ui = iced_test::simulator(a.view(theme()));
+            ui.click("← Names")
+                .expect("register view has a back affordance");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(messages.as_slice(), [Message::Back]));
+        for msg in messages {
+            a.update(msg);
+        }
+        assert_eq!(a.view, View::Home);
+        assert!(a.reg.is_none(), "leaving the panel discards its flow");
+    }
+
+    #[test]
+    fn stale_quote_from_an_earlier_name_does_not_repaint_the_current_flow() {
+        let mut a = app();
+        // Start a quote for "aaa" at two years, then leave the panel before it
+        // lands.
+        a.results = vec![hit(
+            Registry::Ens,
+            "aaa",
+            HitStatus::Available {
+                quote: Some(ens_quote(1, 111)),
+            },
+        )];
+        a.update(Message::PickResult(0));
+        assert!(matches!(
+            a.update(Message::YearsInc),
+            Some(Outcome::Quote { years: 2, label, .. }) if label == "aaa"
+        ));
+        a.update(Message::Back);
+
+        // Start a fresh flow for "bbb" and move it to the same two-year term,
+        // leaving bbb's own re-quote in flight.
+        a.results = vec![hit(
+            Registry::Ens,
+            "bbb",
+            HitStatus::Available {
+                quote: Some(ens_quote(1, 222)),
+            },
+        )];
+        a.update(Message::PickResult(0));
+        assert!(matches!(
+            a.update(Message::YearsInc),
+            Some(Outcome::Quote { years: 2, label, .. }) if label == "bbb"
+        ));
+        assert!(a.reg.as_ref().unwrap().quoting);
+
+        // aaa's slow quote now arrives. It shares only the term with the active
+        // flow, so it must be dropped rather than enabling bbb's CTA with
+        // aaa's price.
+        a.on_quote("aaa", 2, Ok(ens_quote(2, 111)));
+        match &a.reg.as_ref().unwrap().phase {
+            RegPhase::Ready { quote: Some(q) } => assert_eq!(
+                q.total,
+                U256::from(222),
+                "bbb's quote must not be replaced by aaa's"
+            ),
+            other => panic!("expected bbb's Ready quote, got {other:?}"),
+        }
+        assert!(
+            a.reg.as_ref().unwrap().quoting,
+            "bbb's own quote is still in flight"
+        );
     }
 }

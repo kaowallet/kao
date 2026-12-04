@@ -1,5 +1,5 @@
 //! ZeroDev Kernel v3.3 owned by a security key: an ERC-4337 account whose only authority is a
-//! P-256 WebAuthn credential, checked by ZeroDev's `WebAuthnValidator` 0.0.3.
+//! P-256 WebAuthn credential, checked by ZeroDev's `WebAuthnValidator` 0.0.3 ([`super::zerodev`]).
 //!
 //! How the pieces fit:
 //! - The account is a minimal proxy to the Kernel implementation, deployed through ZeroDev's
@@ -21,13 +21,14 @@
 //! way in (another validator) was installed while the key still worked.
 
 use alloy::primitives::aliases::U192;
-use alloy::primitives::{Address, B256, Bytes, FixedBytes, U256, address, b256, keccak256, uint};
+use alloy::primitives::{Address, B256, Bytes, FixedBytes, U256, address, b256, keccak256};
 use alloy::sol;
-use alloy::sol_types::{SolCall, SolValue};
+use alloy::sol_types::SolCall;
 
 use super::erc7579::{Call, encode_execute};
 use super::userop::Factory;
-use super::webauthn::{Assertion, client_data_json};
+use super::webauthn::Assertion;
+use super::zerodev::{self, WEBAUTHN_VALIDATOR, WebAuthnKey};
 use super::{AaError, EntryPoint};
 
 sol! {
@@ -47,11 +48,6 @@ sol! {
             payable
             returns (address);
     }
-
-    struct WebAuthnValidatorData {
-        uint256 pubKeyX;
-        uint256 pubKeyY;
-    }
 }
 
 /// Kernel v3.3 is built for `EntryPoint` v0.7 and accepts operations from no other.
@@ -67,37 +63,8 @@ pub const META_FACTORY: Address = address!("0xd703aaE79538628d27099B8c4f621bE4CC
 /// `keccak256` of the proxy creation code [`FACTORY`] deploys, for the CREATE2 address.
 pub const INIT_CODE_HASH: B256 =
     b256!("0xc452397f1e7518f8cea0566ac057e243bb1643f6298aba8eec8cdee78ee3b3dd");
-/// ZeroDev `WebAuthnValidator` 0.0.3. The two earlier versions are marked unpatched by ZeroDev
-/// and must never be used for a new account.
-pub const WEBAUTHN_VALIDATOR: Address = address!("0x7ab16Ff354AcB328452F1D445b3Ddee9a91e9e69");
-
 /// Kernel `ValidationType` for a validator module, the first byte of a root validator id.
 const VALIDATION_TYPE_VALIDATOR: u8 = 0x01;
-
-/// Where Kao says a signing request comes from, in the client data a key signs. The validator
-/// doesn't check it; it only has to be the same shape in real and placeholder signatures.
-pub const ORIGIN: &str = "https://kaowallet.com";
-
-/// Whether `chain_id` has the P-256 precompile (RIP-7212 / EIP-7951, address `0x100`).
-///
-/// A signature tells the validator which verifier to call. The precompile is far cheaper; the
-/// fallback is Daimo's Solidity verifier. Only chains where the precompile was seen returning a
-/// correct result are listed. Elsewhere the fallback is used, which is only right if that
-/// verifier is deployed there, so an unlisted chain needs checking before an account is offered.
-pub fn has_p256_precompile(chain_id: u64) -> bool {
-    matches!(chain_id, 1 | 10 | 8453)
-}
-
-/// A FIDO2 credential's public half: what an account is created from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebAuthnKey {
-    /// P-256 public key coordinates.
-    pub x: U256,
-    pub y: U256,
-    /// The credential id the key returned at creation. Needed again to ask the key to sign.
-    /// Its hash is part of the account's initialization, and so of its address.
-    pub credential_id: Bytes,
-}
 
 /// A Kernel v3.3 account rooted in one [`WebAuthnKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,11 +79,7 @@ impl KernelAccount {
     /// Refuses a zero coordinate, which the validator rejects at install: such an account could
     /// be given an address but never deployed.
     pub fn new(key: WebAuthnKey, index: U256) -> Result<Self, AaError> {
-        if key.x.is_zero() || key.y.is_zero() {
-            return Err(AaError::Unsupported(
-                "security key returned an invalid public key".into(),
-            ));
-        }
+        key.validate()?;
         Ok(Self { key, index })
     }
 
@@ -129,18 +92,10 @@ impl KernelAccount {
         let mut root = [0u8; 21];
         root[0] = VALIDATION_TYPE_VALIDATOR;
         root[1..].copy_from_slice(WEBAUTHN_VALIDATOR.as_slice());
-        let validator_data = (
-            WebAuthnValidatorData {
-                pubKeyX: self.key.x,
-                pubKeyY: self.key.y,
-            },
-            keccak256(&self.key.credential_id),
-        )
-            .abi_encode_params();
         IKernel::initializeCall {
             rootValidator: FixedBytes(root),
             hook: Address::ZERO,
-            validatorData: validator_data.into(),
+            validatorData: self.key.install_data(),
             hookData: Bytes::new(),
             initConfig: Vec::new(),
         }
@@ -194,52 +149,23 @@ impl KernelAccount {
 
     /// The `clientDataJSON` to have the key sign for an operation hash.
     pub fn client_data(&self, user_op_hash: B256) -> Result<String, AaError> {
-        client_data_json(user_op_hash, ORIGIN)
+        zerodev::client_data(user_op_hash)
     }
 
     /// The operation's `signature` from the key's assertion over [`Self::client_data`].
-    ///
-    /// The assertion is checked first against `user_op_hash`, so a response the validator would
-    /// reject fails here with its reason.
     pub fn signature(
         &self,
         assertion: &Assertion,
         user_op_hash: B256,
         chain_id: u64,
     ) -> Result<Bytes, AaError> {
-        assertion.check(user_op_hash)?;
-        Ok(encode_signature(assertion, has_p256_precompile(chain_id)))
+        zerodev::signature(assertion, user_op_hash, chain_id)
     }
 
-    /// A placeholder with the size and shape of a real signature, for gas estimation. It fails
-    /// validation (as an estimate expects) after doing the same work: `r` and `s` are valid
-    /// scalars, so the P-256 verifier runs in full rather than bailing out early.
+    /// A placeholder with the size and shape of a real signature, for gas estimation.
     pub fn dummy_signature(&self, chain_id: u64) -> Bytes {
-        let assertion = Assertion {
-            // rpIdHash, flags UP|UV, signCount: the 37 bytes a hardware key returns.
-            authenticator_data: [&[0x11u8; 32][..], &[0x05, 0, 0, 0, 1]].concat().into(),
-            client_data_json: client_data_json(B256::repeat_byte(0x11), ORIGIN)
-                .expect("ORIGIN is plain ASCII"),
-            r: uint!(0x635bc6d0f68ff895cae8a288ecf7542a6a9cd555df784b73e1e2ea7e9104b1db_U256),
-            s: uint!(0x15e9015d280cb19527881c625fee43fd3a405d5b0d199a8c8e6589a7381209e4_U256),
-        };
-        encode_signature(&assertion, has_p256_precompile(chain_id))
+        zerodev::dummy_signature(chain_id)
     }
-}
-
-/// `abi.encode(authenticatorData, clientDataJSON, responseTypeLocation, r, s, usePrecompiled)`,
-/// the layout `WebAuthnValidator` decodes.
-fn encode_signature(assertion: &Assertion, use_precompile: bool) -> Bytes {
-    (
-        assertion.authenticator_data.clone(),
-        assertion.client_data_json.clone(),
-        U256::from(super::webauthn::TYPE_LOCATION),
-        assertion.r,
-        assertion.s,
-        use_precompile,
-    )
-        .abi_encode_params()
-        .into()
 }
 
 #[cfg(test)]
@@ -248,8 +174,9 @@ mod tests {
     use super::super::userop::UserOp;
     use super::super::webauthn::tests::{FORK_HASH, FORK_ORIGIN, fork_assertion};
     use super::super::webauthn::{P256_HALF_N, P256_N};
+    use super::super::zerodev::ORIGIN;
     use super::*;
-    use alloy::primitives::bytes;
+    use alloy::primitives::{bytes, uint};
 
     /// The openssl-generated key and made-up credential id of the mainnet-fork run.
     fn fork_account() -> KernelAccount {

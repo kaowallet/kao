@@ -19,7 +19,10 @@
 //! On top of it sit the account implementations:
 //! - [`erc7579`]: the `execute` ABI modular accounts share,
 //! - [`webauthn`]: FIDO2 security-key assertions as signatures (P-256, not post-quantum),
-//! - [`kernel`]: ZeroDev Kernel v3.3 owned by one security key.
+//! - [`zerodev`]: the validator module that checks them on-chain,
+//! - [`kernel`] and [`nexus`]: ZeroDev Kernel v3.3 and Biconomy Nexus 1.3.3, each owned by one
+//!   security key through that validator,
+//! - [`account`]: the choice between them.
 //!
 //! Not here yet: talking to a security key (CTAP2), a post-quantum validator, the review of a
 //! `UserOp` before signing, and any UI. Nothing in the app calls this module until those exist,
@@ -30,12 +33,15 @@
     reason = "engine only: the account model and UI that call it are not written yet"
 )]
 
+pub mod account;
 pub mod bundler;
 pub mod entrypoint;
 pub mod erc7579;
 pub mod kernel;
+pub mod nexus;
 pub mod userop;
 pub mod webauthn;
+pub mod zerodev;
 
 #[cfg(test)]
 mod tests_edge;

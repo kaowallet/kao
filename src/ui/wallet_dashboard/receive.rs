@@ -221,3 +221,227 @@ impl ReceivePane {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kao_theme::ThemeKind;
+    use iced::Point;
+    use iced_test::simulator;
+
+    /// A well-known address with a mixed-case EIP-55 checksum, so the pane
+    /// renders the same form the copy action writes.
+    const ADDR: &str = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045";
+    const COPY_LABEL: &str = "Copy Address (ﾉ◕ヮ◕)ﾉ";
+    const COPIED_LABEL: &str = "Copied! ٩(◕‿◕｡)۶";
+
+    fn address() -> Address {
+        ADDR.parse().expect("a valid address literal")
+    }
+
+    fn pane() -> ReceivePane {
+        ReceivePane::new(address())
+    }
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    fn apply(p: &mut ReceivePane, messages: Vec<Message>) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = p.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    /// The modal says what it is, offers the copy action, and leaves a
+    /// 300px-high hole for the QR code. When encoding is unavailable, the
+    /// pane swaps in its placeholder instead — and the copy action survives.
+    #[test]
+    fn view_renders_the_copy_affordance_and_the_qr_block() {
+        let t = theme();
+        let p = pane();
+
+        let mut ui = simulator(p.view(t, 1.0));
+        assert!(ui.find("Receive").is_ok(), "title should render");
+        assert!(
+            ui.find("Share your address").is_ok(),
+            "subtitle should render"
+        );
+        assert!(
+            ui.find("QR code unavailable").is_err(),
+            "an encodable address must not show the QR placeholder"
+        );
+        let sub = ui
+            .find("Share your address")
+            .expect("subtitle is rendered")
+            .bounds();
+        let sub_bottom = sub.y + sub.height;
+        let copy = ui
+            .find(COPY_LABEL)
+            .expect("copy button is rendered")
+            .bounds();
+        assert!(
+            copy.y - sub_bottom >= 300.0,
+            "the 300px QR block should sit between the subtitle and the copy action \
+             (subtitle bottom {sub_bottom:.1}, copy top {:.1})",
+            copy.y,
+        );
+
+        let mut degraded = ReceivePane::new(address());
+        degraded.qr = None;
+        let mut ui = simulator(degraded.view(t, 1.0));
+        assert!(
+            ui.find("QR code unavailable").is_ok(),
+            "a pane without QR data should explain the gap"
+        );
+        assert!(
+            ui.find(COPY_LABEL).is_ok(),
+            "the copy affordance must survive a failed QR encode"
+        );
+        let sub = ui
+            .find("Share your address")
+            .expect("subtitle is rendered")
+            .bounds();
+        let sub_bottom = sub.y + sub.height;
+        let copy = ui
+            .find(COPY_LABEL)
+            .expect("copy button is rendered")
+            .bounds();
+        assert!(
+            copy.y - sub_bottom < 300.0,
+            "the placeholder must not reserve the full QR block \
+             (subtitle bottom {sub_bottom:.1}, copy top {:.1})",
+            copy.y,
+        );
+    }
+
+    /// Pressing the real button publishes `Copy`; applying it flips the
+    /// button to its confirmation label, and `CopyReset` flips it back.
+    #[test]
+    fn copy_button_emits_copy_and_swaps_to_the_copied_label() {
+        let t = theme();
+        let mut p = pane();
+
+        let messages = {
+            let mut ui = simulator(p.view(t, 1.0));
+            ui.click(COPY_LABEL).expect("copy button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Copy]),
+            "one click should publish exactly Copy, got {messages:?}"
+        );
+        assert!(
+            apply(&mut p, messages).is_none(),
+            "Copy must not close the modal"
+        );
+        assert!(p.copied, "Copy should mark the pane as copied");
+
+        {
+            let mut ui = simulator(p.view(t, 1.0));
+            assert!(
+                ui.find(COPIED_LABEL).is_ok(),
+                "the button should confirm the copy"
+            );
+            assert!(
+                ui.find(COPY_LABEL).is_err(),
+                "the idle copy label should be gone while confirming"
+            );
+        }
+
+        let _ = p.update(Message::CopyReset);
+        assert!(!p.copied);
+        let mut ui = simulator(p.view(t, 1.0));
+        assert!(
+            ui.find(COPY_LABEL).is_ok(),
+            "CopyReset should restore the idle label"
+        );
+        assert!(ui.find(COPIED_LABEL).is_err());
+    }
+
+    /// The coloured address is a custom hit target rather than plain text
+    /// widgets, so it is not visible to selectors: click where the address
+    /// card sits, directly above the copy button, and check the real wiring —
+    /// the kick message and the copy-toast timestamp.
+    #[test]
+    fn clicking_the_address_emits_the_copy_kick() {
+        let t = theme();
+
+        let p = pane();
+        let messages = {
+            let mut ui = simulator(p.view(t, 1.0));
+            let copy = ui
+                .find(COPY_LABEL)
+                .expect("copy button is rendered")
+                .bounds();
+            // 13px button padding + 14px gap + 12px card padding + half of
+            // the 14px address row = the row's vertical centre.
+            ui.point_at(Point::new(copy.center().x, copy.y - 49.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            matches!(messages.as_slice(), [Message::AddressCopied]),
+            "clicking the address must publish only its copy kick, got {messages:?}"
+        );
+        assert!(
+            crate::ui::kao_widgets::copy_toast_progress().is_some(),
+            "the address widget should have recorded the copy for the toast"
+        );
+    }
+
+    /// A click on the card is swallowed (`BoxClickIgnored`); only the
+    /// backdrop and Escape close the modal.
+    #[test]
+    fn backdrop_and_escape_close_but_an_inside_click_does_not() {
+        let t = theme();
+        let mut p = pane();
+
+        let inside = {
+            let mut ui = simulator(p.view(t, 1.0));
+            ui.click("Receive").expect("the card title is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(inside.as_slice(), [Message::BoxClickIgnored]),
+            "a click inside the card must not dismiss it, got {inside:?}"
+        );
+        assert!(apply(&mut p, inside).is_none());
+
+        let outside = {
+            let mut ui = simulator(p.view(t, 1.0));
+            ui.point_at(Point::new(8.0, 8.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(outside.as_slice(), [Message::Close]),
+            "the backdrop should close the modal, got {outside:?}"
+        );
+        assert!(
+            matches!(apply(&mut p, outside), Some(Outcome::Closed)),
+            "Close should bubble the Closed outcome"
+        );
+
+        let escape = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        };
+        let (_, outcome) = p.update(Message::Key(escape));
+        assert!(
+            matches!(outcome, Some(Outcome::Closed)),
+            "Escape should close the modal"
+        );
+    }
+}

@@ -572,3 +572,262 @@ fn explorer_for(tx: &IndexedTx) -> (String, String) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::Chain;
+    use crate::indexer::TokenTransfer;
+    use crate::ui::kao_theme::ThemeKind;
+    use crate::wallet::Contact;
+    use alloy::primitives::{Address, B256, U256};
+    use iced_test::selector::{Candidate, Target};
+    use iced_test::simulator;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Petal)
+    }
+
+    fn addr(byte: u8) -> Address {
+        Address::repeat_byte(byte)
+    }
+
+    fn contact(byte: u8, name: &str) -> Contact {
+        Contact {
+            name: name.to_string(),
+            address: [byte; 20],
+            kaomoji: String::new(),
+            notes: String::new(),
+            ens: None,
+        }
+    }
+
+    /// Incoming 1.5 ETH on Mainnet with every optional row populated.
+    fn native_tx() -> IndexedTx {
+        IndexedTx {
+            hash: B256::repeat_byte(0xAB),
+            block_number: 21_000_001,
+            timestamp: 0,
+            from: addr(0x11),
+            to: Some(addr(0x22)),
+            value: U256::from(1_500_000_000_000_000_000u64),
+            gas_used: Some(21_000),
+            gas_price: Some(1_000_000_000),
+            status: TxStatus::Success,
+            direction: TxDirection::In,
+            method: None,
+            token: None,
+            chain: Chain::Mainnet,
+        }
+    }
+
+    /// Outgoing 12.5 USDC on Base that reverted.
+    fn erc20_tx() -> IndexedTx {
+        IndexedTx {
+            hash: B256::repeat_byte(0xCD),
+            block_number: 20_000_000,
+            timestamp: 0,
+            from: addr(0x11),
+            to: Some(addr(0x22)),
+            value: U256::ZERO,
+            gas_used: None,
+            gas_price: None,
+            status: TxStatus::Failure,
+            direction: TxDirection::Out,
+            method: Some("transfer".to_string()),
+            token: Some(TokenTransfer {
+                contract: addr(0xCC),
+                symbol: "USDC".to_string(),
+                decimals: 6,
+                amount_raw: U256::from(12_500_000u64),
+                is_nft: false,
+                token_id: None,
+            }),
+            chain: Chain::Base,
+        }
+    }
+
+    #[test]
+    fn incoming_native_tx_renders_direction_status_amount_and_chain() {
+        let pane = TxDetailsPane::new(native_tx());
+        let book = ContactsBook::new();
+        let mut ui = simulator(pane.view(theme(), 1.0, &book));
+
+        for expected in [
+            "Received",
+            "+1.5000",
+            "ETH",
+            "✓ Success",
+            "From",
+            "To",
+            "Network",
+            "Ethereum Mainnet",
+            "Block",
+            "21000001",
+        ] {
+            assert!(
+                ui.find(expected).is_ok(),
+                "expected {expected:?} in the incoming tx details",
+            );
+        }
+        assert!(
+            ui.find("Sent").is_err(),
+            "an incoming tx must not be labelled Sent",
+        );
+    }
+
+    #[test]
+    fn outgoing_erc20_tx_shows_failure_token_contract_and_contact_names() {
+        let mut book = ContactsBook::new();
+        book.upsert(contact(0x11, "bob"));
+        book.upsert(contact(0x22, "alice"));
+
+        let pane = TxDetailsPane::new(erc20_tx());
+        let mut ui = simulator(pane.view(theme(), 1.0, &book));
+
+        for expected in [
+            "Sent",
+            "× Failed",
+            "−12.5000",
+            "USDC",
+            "Token contract",
+            "Base",
+            "Method",
+            "transfer",
+            "bob",
+            "alice",
+        ] {
+            assert!(
+                ui.find(expected).is_ok(),
+                "expected {expected:?} in the outgoing ERC-20 tx details",
+            );
+        }
+        assert!(
+            ui.find("Collection").is_err(),
+            "an ERC-20 row must not be labelled as an NFT collection",
+        );
+        assert!(
+            ui.find("Received").is_err(),
+            "an outgoing tx must not be labelled Received",
+        );
+    }
+
+    #[test]
+    fn copy_affordances_emit_full_hash_explorer_url_and_checksummed_from() {
+        let pane = TxDetailsPane::new(native_tx());
+        let expected_hash = format!("{:#x}", pane.tx.hash);
+        let expected_from = pane.tx.from.to_checksum(None);
+        let expected_url = pane.explorer_url.clone();
+        let url_label = pane.copy_url_label.clone();
+
+        assert!(
+            url_label.starts_with("Copy ") && url_label.ends_with(" link"),
+            "explorer button label should name the provider: {url_label:?}",
+        );
+        assert!(
+            expected_url.ends_with(&format!("/tx/{expected_hash}")),
+            "explorer URL should deep-link the tx hash: {expected_url:?}",
+        );
+
+        let book = ContactsBook::new();
+        let mut ui = simulator(pane.view(theme(), 1.0, &book));
+
+        ui.click("Copy hash").expect("Copy hash action is rendered");
+
+        // Several fields carry a plain "Copy" affordance; pick the one on
+        // the From row by lining it up with the label's vertical centre.
+        let from = ui.find("From").expect("From field is rendered").bounds();
+        let from_y = from.center_y();
+        ui.click(move |candidate: Candidate<'_>| {
+            let is_row_copy = matches!(
+                &candidate,
+                Candidate::Text { content, .. } if *content == "Copy"
+            );
+            (is_row_copy && (candidate.bounds().center_y() - from_y).abs() < 2.0)
+                .then(|| Target::from(candidate))
+        })
+        .expect("From field copy affordance is rendered");
+
+        ui.click(url_label.as_str())
+            .expect("explorer link copy action is rendered");
+
+        // `colored_address` is a custom widget, so its chunks are not
+        // visible to selectors; click inside the address row just under
+        // the From label to exercise the click-to-copy surface itself.
+        ui.point_at(iced::Point::new(
+            from.center_x(),
+            from.y + from.height + 16.0,
+        ));
+        ui.simulate(iced_test::simulator::click());
+
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            4,
+            "each affordance should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::CopyHash));
+        assert!(matches!(messages[1], Message::CopyFrom));
+        assert!(matches!(messages[2], Message::CopyExplorerUrl));
+        assert!(
+            matches!(messages[3], Message::AddressCopied),
+            "clicking the address row should kick the copied toast: {:?}",
+            messages[3],
+        );
+
+        let mut pane = pane;
+        let mut copied = Vec::new();
+        for message in messages {
+            match pane.update(message).1 {
+                Some(Outcome::CopyText(text)) => copied.push(text),
+                Some(Outcome::Closed) => panic!("a copy affordance must not close the pane"),
+                None => {}
+            }
+        }
+        assert_eq!(copied, vec![expected_hash, expected_from, expected_url]);
+    }
+
+    #[test]
+    fn backdrop_click_closes_but_inside_click_is_ignored() {
+        let mut pane = TxDetailsPane::new(native_tx());
+        let book = ContactsBook::new();
+
+        // Far outside the 420px-wide modal box, so this lands on the dimmed
+        // backdrop rather than the pane itself.
+        let mut ui = simulator(pane.view(theme(), 1.0, &book));
+        ui.point_at(iced::Point::new(8.0, 8.0));
+        ui.simulate(iced_test::simulator::click());
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "backdrop press should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::Close));
+        assert!(
+            matches!(pane.update(messages[0].clone()).1, Some(Outcome::Closed)),
+            "the backdrop click must resolve to Closed",
+        );
+
+        // A click inside the box must not fall through to the backdrop.
+        let mut ui = simulator(pane.view(theme(), 1.0, &book));
+        let inside = ui
+            .find("Received")
+            .expect("direction label is rendered")
+            .bounds()
+            .center();
+        ui.point_at(inside);
+        ui.simulate(iced_test::simulator::click());
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert_eq!(
+            messages.len(),
+            1,
+            "inside press should emit exactly one message: {messages:?}",
+        );
+        assert!(matches!(messages[0], Message::BoxClickIgnored));
+        assert!(
+            pane.update(messages[0].clone()).1.is_none(),
+            "a click inside the box must not close the pane",
+        );
+    }
+}

@@ -2583,6 +2583,323 @@ impl NetworkSetupScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::widget::Id;
+    use iced_test::simulator;
+
+    /// Feed simulator-produced messages through `update`, returning the last
+    /// non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut NetworkSetupScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    /// Choosing a key-based RPC provider swaps the Kao server field for — and
+    /// only for — that provider's API-key field, and Continue stays inert until
+    /// the key is non-blank.
+    #[test]
+    fn rpc_provider_swaps_fields_and_requires_a_key() {
+        let mut s = NetworkSetupScreen::new(WizardMode::Onboarding);
+
+        // Kao (the default) shows its server URL, not an API-key field.
+        {
+            let mut ui = simulator(s.view());
+            assert!(ui.find(Id::from(KAO_SERVER_INPUT_ID)).is_ok());
+            assert!(ui.find(Id::from(RPC_KEY_INPUT_ID)).is_err());
+        }
+
+        // The dRPC card selects that provider.
+        let selected = {
+            let mut ui = simulator(s.view());
+            ui.click("dRPC").expect("the dRPC option card is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(
+                selected.as_slice(),
+                [Message::SetRpcProvider(RpcProvider::Drpc)]
+            ),
+            "{selected:?}"
+        );
+        let _ = apply(&mut s, selected);
+
+        // The key field replaces the server URL field.
+        {
+            let mut ui = simulator(s.view());
+            assert!(ui.find(Id::from(RPC_KEY_INPUT_ID)).is_ok());
+            assert!(ui.find(Id::from(KAO_SERVER_INPUT_ID)).is_err());
+        }
+
+        // An empty key leaves Continue disabled, so a click emits nothing.
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            clicked.is_empty(),
+            "Continue must be disabled without a key"
+        );
+        assert_eq!(s.step, WizardStep::Rpc);
+
+        // Typing a key enables the same button, which advances the wizard.
+        let typed = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(RPC_KEY_INPUT_ID))
+                .expect("the dRPC key input is rendered");
+            ui.typewrite("drpc-key-123");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        assert!(apply(&mut s, typed).is_none());
+        assert_eq!(s.draft.rpc_key.as_str(), "drpc-key-123");
+
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::Continue]),
+            "{clicked:?}"
+        );
+        let _ = apply(&mut s, clicked);
+        assert_eq!(s.step, WizardStep::Api);
+    }
+
+    /// Blockscout's optional URL field only accepts HTTPS: an http:// value
+    /// leaves Continue inert, and correcting it advances to the Safe step.
+    #[test]
+    fn blockscout_custom_url_must_be_https() {
+        let mut s = NetworkSetupScreen::new(WizardMode::Onboarding);
+        let _ = s.update(Message::GoToStep(WizardStep::Api));
+
+        let selected = {
+            let mut ui = simulator(s.view());
+            ui.click("Blockscout")
+                .expect("the Blockscout option card is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(
+                selected.as_slice(),
+                [Message::SetApiProvider(ApiProvider::Blockscout)]
+            ),
+            "{selected:?}"
+        );
+        let _ = apply(&mut s, selected);
+
+        let typed = {
+            let mut ui = simulator(s.view());
+            ui.click(Id::from(BLOCKSCOUT_URL_INPUT_ID))
+                .expect("the optional Blockscout URL input is rendered");
+            ui.typewrite("http://blockscout.example.org");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        let _ = apply(&mut s, typed);
+        assert_eq!(s.draft.blockscout_url, "http://blockscout.example.org");
+
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(clicked.is_empty(), "http:// must not pass the HTTPS gate");
+        assert_eq!(s.step, WizardStep::Api);
+
+        // A corrected HTTPS URL passes, and the same button advances.
+        let _ = s.update(Message::BlockscoutUrlInput(
+            "https://blockscout.example.org".to_string(),
+        ));
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::Continue]),
+            "{clicked:?}"
+        );
+        let _ = apply(&mut s, clicked);
+        assert_eq!(s.step, WizardStep::SafeTx);
+    }
+
+    /// The custom-network list is wired end to end: Add appends a row, a
+    /// built-in chain id keeps Continue disabled and shows the row hint, a
+    /// valid id advances to Review, and Delete removes the row again.
+    #[test]
+    fn custom_network_add_validate_and_delete() {
+        const RPC_PLACEHOLDER: &str = "https://… or http://127.0.0.1:8545";
+
+        let mut s = NetworkSetupScreen::new(WizardMode::Onboarding);
+        let _ = s.update(Message::GoToStep(WizardStep::CustomNetworks));
+
+        {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("No custom networks yet. Add one to track its balance in your portfolio.")
+                    .is_ok()
+            );
+            assert!(ui.find("Network 1").is_err());
+        }
+
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("＋ Add custom network")
+                .expect("the add button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::CustomNetAdd]),
+            "{clicked:?}"
+        );
+        let _ = apply(&mut s, clicked);
+        assert_eq!(s.draft.custom_networks.len(), 1);
+
+        {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("Network 1").is_ok());
+            assert!(ui.find("Delete").is_ok());
+            assert!(ui.find("On").is_ok());
+            assert!(
+                ui.find("No custom networks yet. Add one to track its balance in your portfolio.")
+                    .is_err()
+            );
+        }
+
+        // Fill the row: name, a built-in chain id (rejected), and a valid URL.
+        let typed = {
+            let mut ui = simulator(s.view());
+            ui.click("Sepolia").expect("the name input is rendered");
+            ui.typewrite("Sepolia");
+            ui.click("11155111")
+                .expect("the chain-id input is rendered");
+            ui.typewrite("1");
+            ui.click(RPC_PLACEHOLDER)
+                .expect("the RPC URL input is rendered");
+            ui.typewrite("https://sepolia.example");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(!typed.is_empty(), "typing should emit input messages");
+        let _ = apply(&mut s, typed);
+        assert_eq!(s.draft.custom_networks[0].name, "Sepolia");
+        assert_eq!(s.draft.custom_networks[0].chain_id, "1");
+        assert_eq!(
+            s.draft.custom_networks[0].rpc_url.as_str(),
+            "https://sepolia.example"
+        );
+
+        {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find(
+                    "Needs a name, a unique chain id (not 1, 10 or 8453), and a valid http(s) RPC URL."
+                )
+                .is_ok(),
+                "the per-row hint should explain why the row blocks Continue"
+            );
+        }
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            clicked.is_empty(),
+            "a built-in chain id must not pass validation"
+        );
+        assert_eq!(s.step, WizardStep::CustomNetworks);
+
+        // The same row with a usable chain id passes and reaches Review.
+        let _ = s.update(Message::CustomNetChainIdInput(0, "11155111".to_string()));
+        {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find(
+                    "Needs a name, a unique chain id (not 1, 10 or 8453), and a valid http(s) RPC URL."
+                )
+                .is_err(),
+                "the hint should disappear once the row is valid"
+            );
+        }
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Continue →").expect("Continue is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::Continue]),
+            "{clicked:?}"
+        );
+        let _ = apply(&mut s, clicked);
+        assert_eq!(s.step, WizardStep::Review);
+
+        // Back on the list, Delete removes the row and restores the empty state.
+        let _ = s.update(Message::GoToStep(WizardStep::CustomNetworks));
+        let clicked = {
+            let mut ui = simulator(s.view());
+            ui.click("Delete")
+                .expect("the row Delete action is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(clicked.as_slice(), [Message::CustomNetRemove(0)]),
+            "{clicked:?}"
+        );
+        let _ = apply(&mut s, clicked);
+        assert!(s.draft.custom_networks.is_empty());
+        {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("No custom networks yet. Add one to track its balance in your portfolio.")
+                    .is_ok()
+            );
+        }
+    }
+
+    /// Settings mode starts on `Close` (an outcome), while later steps show
+    /// `Back` and move to the previous step instead of closing.
+    #[test]
+    fn settings_mode_close_and_back_are_wired() {
+        let mut s = NetworkSetupScreen::new(WizardMode::Settings);
+
+        let clicked = {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("← Close").is_ok(),
+                "the first step closes in Settings mode"
+            );
+            assert!(ui.find("← Back").is_err());
+            ui.click("← Close").expect("the Close button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(clicked.as_slice(), [Message::Back]), "{clicked:?}");
+        assert!(matches!(apply(&mut s, clicked), Some(Outcome::Closed)));
+
+        let _ = s.update(Message::GoToStep(WizardStep::Proxy));
+        let clicked = {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("← Back").is_ok(), "later steps go back");
+            assert!(ui.find("← Close").is_err());
+            ui.click("← Back").expect("the Back button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(clicked.as_slice(), [Message::Back]), "{clicked:?}");
+        assert!(
+            apply(&mut s, clicked).is_none(),
+            "Back must not close mid-wizard"
+        );
+        assert_eq!(s.step, WizardStep::SafeTx);
+    }
 
     /// A key that can't be a header value must not reach settings, where it
     /// would be dropped silently; jumping via the rail can't get around it.

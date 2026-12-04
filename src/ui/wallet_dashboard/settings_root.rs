@@ -119,6 +119,8 @@ fn settings_row<'a>(
 mod tests {
     use super::*;
     use crate::ui::kao_theme::ThemeKind;
+    use iced::Point;
+    use iced_test::simulator;
 
     fn theme() -> KaoTheme {
         KaoTheme::for_kind(ThemeKind::Void)
@@ -156,5 +158,55 @@ mod tests {
         // The footer is text, not a control.
         let footer = version_line();
         assert!(super::super::test_support::click_text(view(theme()), &footer).is_empty());
+    }
+
+    /// Each category row is a real button in the simulator: clicking its label publishes exactly
+    /// that row's pane message, so the coordinator can open the matching sub-screen.
+    #[test]
+    fn each_category_row_emits_its_pane_message() {
+        for (label, _, _) in SETTINGS_ROWS {
+            let mut ui = simulator(view(theme()));
+            ui.click(*label)
+                .unwrap_or_else(|error| panic!("{label} row is not clickable: {error}"));
+            let messages = ui.into_messages().collect::<Vec<_>>();
+            assert_eq!(
+                messages.len(),
+                1,
+                "{label} should publish exactly one message: {messages:?}"
+            );
+            assert_eq!(
+                format!("{:?}", messages[0]),
+                format!("{:?}", row_message(label)),
+                "{label} opened the wrong settings pane"
+            );
+        }
+    }
+
+    /// The whole card is the hit target, not just its text: a press in the avatar gutter left of
+    /// the label still lands on the row's button.
+    #[test]
+    fn each_row_opens_from_the_avatar_gutter_too() {
+        for (label, _, _) in SETTINGS_ROWS {
+            let mut ui = simulator(view(theme()));
+            let label_bounds = ui
+                .find(*label)
+                .unwrap_or_else(|error| panic!("{label} label is not drawn: {error}"))
+                .visible_bounds()
+                .unwrap_or_else(|| panic!("{label} label is off-screen"));
+            // Row padding is 17px inside a 24px container inset; x=48 sits on the 38px avatar.
+            ui.point_at(Point::new(48.0, label_bounds.center_y()));
+            ui.simulate(iced_test::simulator::click());
+            let messages = ui.into_messages().collect::<Vec<_>>();
+            assert_eq!(
+                messages.len(),
+                1,
+                "{label}: pressing the avatar should open the row: {messages:?}"
+            );
+            assert_eq!(
+                format!("{:?}", messages[0]),
+                format!("{:?}", row_message(label)),
+                "{label} opened the wrong settings pane"
+            );
+        }
     }
 }

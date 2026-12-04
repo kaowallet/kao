@@ -660,3 +660,165 @@ fn trezor_err_message(e: TrezorError) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+#[allow(unused_must_use)]
+mod tests {
+    use super::*;
+    use crate::net::MockFetcher;
+    use iced_test::simulator;
+
+    fn address(tag: u8) -> Address {
+        Address::from([tag; 20])
+    }
+
+    fn row(hd_index: u32, balance: Option<Result<String, String>>) -> PickRow {
+        PickRow {
+            hd_index,
+            address: address(hd_index as u8 + 1),
+            balance,
+            fetching: false,
+        }
+    }
+
+    /// Build a screen in an arbitrary stage without running any probe task.
+    /// The mock fetcher is never hit in these tests: the simulator only
+    /// collects messages, and we discard the tasks `update` returns.
+    fn screen(mode: Mode, stage: Stage) -> ConnectTrezorScreen {
+        ConnectTrezorScreen {
+            mode,
+            stage,
+            network: Arc::new(MockFetcher::new()),
+        }
+    }
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut ConnectTrezorScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn simulator_connecting_shows_probe_instructions_and_back_emits_back() {
+        let mut s = screen(Mode::Setup, Stage::Connecting);
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.find("Connect your Trezor")
+                .expect("setup title should be rendered");
+            ui.find("Plug your Trezor in via USB")
+                .expect("USB instruction should be rendered");
+            ui.find("Unlock the device with your PIN")
+                .expect("PIN instruction should be rendered");
+            ui.find("…probing device")
+                .expect("busy copy should be rendered while probing");
+            // No signer can be built yet, so there must be no actionable
+            // pick/retry control during the initial probe.
+            assert!(ui.find("Select").is_err());
+            assert!(ui.find("Retry").is_err());
+            ui.click("← Back").expect("Back button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(matches!(apply(&mut s, messages), Some(Outcome::Back)));
+    }
+
+    #[test]
+    fn simulator_reconnect_connecting_uses_reconnect_title() {
+        let s = screen(
+            Mode::Reconnect {
+                path: TrezorHdPath::TrezorLive(0),
+                expected_address: address(1),
+            },
+            Stage::Connecting,
+        );
+        let mut ui = simulator(s.view());
+        ui.find("Reconnecting to Trezor…")
+            .expect("reconnect title should be rendered");
+        assert!(
+            ui.find("Connect your Trezor").is_err(),
+            "setup title must not leak into reconnect mode"
+        );
+    }
+
+    #[test]
+    fn simulator_error_shows_copy_and_retry_restarts_the_probe() {
+        let msg = "Couldn't read your Trezor's features. Make sure it's plugged in, \
+                   unlocked with your PIN, and not already in use by Trezor Suite or \
+                   another wallet.";
+        let mut s = screen(Mode::Setup, Stage::Error(msg.to_string()));
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.find("Couldn't connect")
+                .expect("error title should be rendered");
+            ui.find(msg).expect("error copy should be rendered");
+            ui.find("Plug your Trezor in via USB")
+                .expect("troubleshooting instructions should be rendered");
+            ui.click("Retry").expect("Retry button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(
+            apply(&mut s, messages).is_none(),
+            "Retry must not complete setup on its own"
+        );
+        assert!(matches!(s.stage, Stage::Connecting));
+
+        let mut ui = simulator(s.view());
+        ui.find("…probing device")
+            .expect("retry should return to the busy connecting view");
+        ui.find("Connect your Trezor")
+            .expect("setup title should be back after retry");
+        assert!(
+            ui.find("Retry").is_err(),
+            "Retry must be gone while probing"
+        );
+    }
+
+    #[test]
+    fn simulator_picking_select_enters_building_for_that_row() {
+        let mut s = screen(
+            Mode::Setup,
+            Stage::Picking {
+                rows: vec![row(1, None), row(2, Some(Ok("1.5".into())))],
+            },
+        );
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.find("Choose a Trezor Account")
+                .expect("picking title should be rendered");
+            ui.find("Loading…")
+                .expect("unfetched rows should show a busy balance");
+            ui.find("1.5 ETH")
+                .expect("fetched balances should be displayed");
+            // The first row belongs to HD index 1; `click` targets the first
+            // "Select" in traversal order, so the emitted Pick must carry 1.
+            ui.click("Select").expect("Select pill should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert!(apply(&mut s, messages).is_none());
+        assert!(matches!(s.stage, Stage::Building { picked: 1 }));
+
+        let mut ui = simulator(s.view());
+        ui.find("Confirm on your Trezor")
+            .expect("building title should be rendered");
+        ui.find("Approve the address request on the device to finish setup.")
+            .expect("device confirmation instruction should be rendered");
+        ui.find("HD account #1 (m/44'/60'/0'/0/1)")
+            .expect("building view should name the picked HD account");
+        assert!(ui.find("Select").is_err());
+        assert!(ui.find("Retry").is_err());
+    }
+}

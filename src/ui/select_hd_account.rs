@@ -535,6 +535,7 @@ fn derive_more(parent: &HdParentKey, start: u32) -> Result<Vec<DerivedAccount>, 
 mod tests {
     use super::*;
     use crate::net::MockFetcher;
+    use iced_test::simulator;
 
     const PHRASE: &str = "test test test test test test test test test test test junk";
 
@@ -558,6 +559,22 @@ mod tests {
 
     fn fake_parent_key() -> HdParentKey {
         wallet::derive_parent_key(PHRASE).expect("parent key")
+    }
+
+    /// Feed the messages produced by a `Simulator` back through `update`,
+    /// returning the last non-`None` outcome (mirrors the app loop).
+    fn apply(
+        screen: &mut SelectHdAccountScreen,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = screen.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
     }
 
     #[test]
@@ -679,5 +696,121 @@ mod tests {
         let (_task, outcome) = s.update(Message::LoadMore);
         assert!(outcome.is_none());
         assert_eq!(s.next_index, before_index);
+    }
+
+    #[test]
+    fn simulator_load_more_is_disabled_while_deriving_and_clickable_when_ready() {
+        let mut s = dummy_screen();
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            assert!(
+                ui.find("Deriving accounts…").is_ok(),
+                "the busy placeholder should be visible before accounts derive"
+            );
+            ui.click("Load More Accounts")
+                .expect("Load More button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            messages.is_empty(),
+            "Load More must be inert while deriving: {messages:?}"
+        );
+
+        s.update(Message::InitialReady(Ok((
+            fake_parent_key(),
+            vec![fake_derived(0, 0x11)],
+        ))));
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Load More Accounts")
+                .expect("Load More button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::LoadMore]),
+            "Load More should emit LoadMore once ready: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn simulator_clicking_select_emits_selected_for_that_rows_hd_index() {
+        let mut s = dummy_screen();
+        // Non-zero, non-contiguous indices make a row-position bug visible:
+        // the first row is index 2 and must not be mistaken for index 0.
+        s.update(Message::InitialReady(Ok((
+            fake_parent_key(),
+            vec![fake_derived(2, 0x22), fake_derived(7, 0x77)],
+        ))));
+
+        let messages = {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("2").is_ok(), "the first row should show its index");
+            ui.click("Select")
+                .expect("a Select button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut s, messages) {
+            Some(Outcome::Selected { key_bytes }) => {
+                assert_eq!(*key_bytes, [0x22; 32], "the first row's key is selected");
+            }
+            other => panic!("expected Selected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn simulator_renders_index_short_address_and_balance_states() {
+        let mut s = dummy_screen();
+        s.update(Message::InitialReady(Ok((
+            fake_parent_key(),
+            vec![
+                fake_derived(0, 0x11),
+                fake_derived(1, 0x22),
+                fake_derived(2, 0x33),
+            ],
+        ))));
+        s.accounts[0].balance = Some(Ok("12.3456".into()));
+        s.accounts[1].balance = Some(Err("timeout".into()));
+        // accounts[2].balance stays None: still loading.
+
+        let mut ui = simulator(s.view());
+        assert!(ui.find("0").is_ok(), "row 0 should show its index");
+        assert!(
+            ui.find("0x111111…1111").is_ok(),
+            "the first address should be shortened"
+        );
+        assert!(ui.find("12.3 ETH").is_ok(), "a fetched balance is applied");
+        assert!(ui.find("1").is_ok(), "row 1 should show its index");
+        assert!(
+            ui.find("0x222222…2222").is_ok(),
+            "the second address should be shortened"
+        );
+        assert!(ui.find("—").is_ok(), "a failed balance shows a dash");
+        assert!(ui.find("2").is_ok(), "row 2 should show its index");
+        assert!(
+            ui.find("0x333333…3333").is_ok(),
+            "the third address should be shortened"
+        );
+        assert!(
+            ui.find("Loading…").is_ok(),
+            "an unfetched balance shows the loading label"
+        );
+    }
+
+    #[test]
+    fn simulator_clicking_back_emits_back_with_phrase() {
+        let mut s = dummy_screen();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("← Back").expect("Back button should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        match apply(&mut s, messages) {
+            Some(Outcome::Back { phrase }) => assert_eq!(phrase.expose_secret(), PHRASE),
+            other => panic!("expected Back, got {other:?}"),
+        }
     }
 }

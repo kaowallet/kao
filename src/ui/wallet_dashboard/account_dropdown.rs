@@ -419,3 +419,223 @@ fn manage_accounts_row<'a>(t: KaoTheme) -> Element<'a, Message> {
         .on_press(Message::Manage)
         .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kao_theme::ThemeKind;
+    use crate::wallet::{LedgerHdPath, SafeTrust, account_address};
+    use iced_test::simulator;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    /// Feed a widget click's messages through `update`, returning the last
+    /// outcome (mirrors the coordinator's dispatch loop).
+    fn apply(
+        dropdown: &mut AccountDropdown,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Option<Outcome> {
+        let mut outcome = None;
+        for message in messages {
+            let (_, next) = dropdown.update(message);
+            if next.is_some() {
+                outcome = next;
+            }
+        }
+        outcome
+    }
+
+    fn ledger(address_byte: u8, name: &str) -> AccountDescriptor {
+        AccountDescriptor::Ledger {
+            name: Some(name.into()),
+            path: LedgerHdPath::LedgerLive(0),
+            address: [address_byte; 20],
+        }
+    }
+
+    fn watch(address_byte: u8, name: &str) -> AccountDescriptor {
+        AccountDescriptor::ViewOnly {
+            name: Some(name.into()),
+            address: [address_byte; 20],
+        }
+    }
+
+    /// A Mainnet Safe owned by `owner`, linking `linked` account indices.
+    fn safe(byte: u8, name: &str, owner: &AccountDescriptor, linked: Vec<u32>) -> SafeDescriptor {
+        SafeDescriptor {
+            name: Some(name.into()),
+            chain_id: Chain::Mainnet.chain_id(),
+            address: [byte; 20],
+            version: "1.4.1".into(),
+            trust: SafeTrust::Canonical,
+            threshold: 1,
+            owners: vec![account_address(owner).unwrap().into_array()],
+            modules: Vec::new(),
+            guard: None,
+            fallback_handler: None,
+            module_guard: None,
+            linked_signer_indices: linked,
+            sibling_chains: Vec::new(),
+            cached_at: 0,
+            tx_service_url: None,
+        }
+    }
+
+    /// The rows are the whole point of the overlay: names, signer kinds,
+    /// short addresses, the Safe badge + chain, the "Safe signer" cross-chip,
+    /// and — with an EOA active — ◉ on it and ○ everywhere else.
+    #[test]
+    fn simulator_renders_account_and_safe_rows_with_active_markers() {
+        let accounts = [ledger(0xAA, "Ledger key"), watch(0xBB, "Cold watch")];
+        let safes = [safe(0x55, "Treasury", &accounts[0], vec![0])];
+        let t = theme();
+        let d = AccountDropdown::new();
+
+        let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+
+        assert!(ui.find("Ledger key").is_ok(), "first account row");
+        assert!(ui.find("Ledger").is_ok(), "hardware-wallet kind");
+        assert!(
+            ui.find(account_short_address(&accounts[0])).is_ok(),
+            "account address is abbreviated under its name"
+        );
+        assert!(
+            ui.find("Safe signer").is_ok(),
+            "account 0 is linked by Treasury, so it gets the cross-badge"
+        );
+        assert!(ui.find("Cold watch").is_ok(), "second account row");
+        assert!(ui.find("View Only").is_ok(), "watch-only kind");
+        assert!(
+            ui.find(account_short_address(&accounts[1])).is_ok(),
+            "second account address"
+        );
+
+        assert!(ui.find("Treasury").is_ok(), "Safe row");
+        assert!(ui.find("Safe").is_ok(), "signable Safe badge");
+        assert!(ui.find("Ethereum Mainnet").is_ok(), "Safe chain label");
+        assert!(
+            ui.find(short_address(safes[0].address())).is_ok(),
+            "Safe address"
+        );
+
+        assert!(
+            ui.find("◉").is_ok(),
+            "the active EOA carries the filled marker"
+        );
+        assert!(
+            ui.find("○").is_ok(),
+            "inactive account and Safe rows carry the hollow marker"
+        );
+        assert!(ui.find("Add new address").is_ok());
+        assert!(ui.find("Manage accounts").is_ok());
+    }
+
+    /// Clicking any account row bubbles `Select(idx)`; the coordinator turns
+    /// that into a switch (including selecting the already-active account,
+    /// which is also how the user steps out of Safe mode).
+    #[test]
+    fn simulator_clicking_an_account_row_switches_account() {
+        let accounts = [ledger(0xAA, "Main"), watch(0xBB, "Cold")];
+        let safes: [SafeDescriptor; 0] = [];
+        let t = theme();
+        let mut d = AccountDropdown::new();
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 1, None));
+            ui.click("Main").expect("first account row is clickable");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(apply(&mut d, messages), Some(Outcome::Switch(0))));
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 1, None));
+            ui.click("Cold").expect("second account row is clickable");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(apply(&mut d, messages), Some(Outcome::Switch(1))),
+            "re-selecting the active account still emits Switch so Safe mode can exit"
+        );
+    }
+
+    /// A Safe with a live signing link opens the Safe send flow; a watch-only
+    /// Safe renders muted as "Safe (watch)" and must not pretend to be
+    /// clickable.
+    #[test]
+    fn simulator_signable_safe_selects_while_watch_only_safe_is_inert() {
+        let accounts = [ledger(0xAA, "Signer"), watch(0xBB, "Watcher")];
+        let safes = [
+            safe(0x55, "Treasury", &accounts[0], vec![0]),
+            safe(0x77, "Observed", &accounts[1], vec![]),
+        ];
+        let t = theme();
+        let mut d = AccountDropdown::new();
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+            assert!(ui.find("Treasury").is_ok());
+            assert!(
+                ui.find("Safe (watch)").is_ok(),
+                "watch-only Safe carries the muted badge"
+            );
+            ui.click("Treasury")
+                .expect("signable Safe row is clickable");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            apply(&mut d, messages),
+            Some(Outcome::SelectSafe(0))
+        ));
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+            ui.click("Observed")
+                .expect("watch-only Safe row still renders");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            apply(&mut d, messages).is_none(),
+            "a watch-only Safe has no signing path, so its row is inert"
+        );
+    }
+
+    /// Even with no accounts and no Safes, the overlay keeps the two escape
+    /// hatches — add a fresh address or jump into Settings → Accounts.
+    #[test]
+    fn simulator_empty_wallet_still_offers_add_and_manage() {
+        let accounts: [AccountDescriptor; 0] = [];
+        let safes: [SafeDescriptor; 0] = [];
+        let t = theme();
+        let mut d = AccountDropdown::new();
+
+        {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+            assert!(
+                ui.find("Account 1").is_err(),
+                "an empty wallet must not invent an account row"
+            );
+            assert!(
+                ui.find("Safe 1").is_err(),
+                "an empty wallet must not invent a Safe row"
+            );
+            assert!(ui.find("Add new address").is_ok());
+            assert!(ui.find("Manage accounts").is_ok());
+        }
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+            ui.click("Add new address").expect("Add row is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(apply(&mut d, messages), Some(Outcome::Add)));
+
+        let messages = {
+            let mut ui = simulator(d.view(t, &accounts, &safes, 0, None));
+            ui.click("Manage accounts").expect("Manage row is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(apply(&mut d, messages), Some(Outcome::Manage)));
+    }
+}

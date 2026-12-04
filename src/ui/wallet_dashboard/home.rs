@@ -541,6 +541,241 @@ pub(super) fn network_display_name(network: NetworkId) -> String {
 mod tests {
     use super::*;
     use crate::chain::Chain;
+    use crate::ui::kao_theme::ThemeKind;
+    use alloy::primitives::{Address, B256, U256};
+    use iced_test::simulator;
+
+    fn test_theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Petal)
+    }
+
+    /// A Mainnet portfolio row. `usd_price` is derived from `usd_value` so a
+    /// non-zero value renders a dollar figure and zero renders the "—" dash.
+    fn token(name: &str, symbol: &str, balance: &str, usd_value: f64) -> LiveToken {
+        LiveToken {
+            symbol: symbol.into(),
+            name: name.into(),
+            balance: balance.into(),
+            balance_f64: 0.0,
+            balance_raw: U256::ZERO,
+            decimals: 18,
+            contract: None,
+            usd_price: if usd_value > 0.0 { 1.0 } else { 0.0 },
+            usd_value,
+            chain: Chain::Mainnet.into(),
+        }
+    }
+
+    fn pending_tx(nonce: u64, value: u64, operation: u8, state: SafeTxState) -> PendingSafeTx {
+        PendingSafeTx {
+            safe_tx_hash: B256::repeat_byte(0xab),
+            to: Address::repeat_byte(0xdd),
+            value: U256::from(value),
+            data: alloy::primitives::Bytes::new(),
+            operation,
+            nonce,
+            state,
+            submission_ts: 0,
+        }
+    }
+
+    #[test]
+    fn quick_actions_follow_identity_capabilities() {
+        let t = test_theme();
+        let tokens = [token("Ether", "ETH", "1.5", 10.0)];
+
+        // A signing, swappable identity gets all three actions, each wired to
+        // its own navigation message.
+        let mut ui = simulator(view(t, true, true, &tokens, false, false, &[], false, None));
+        assert!(ui.find("Send").is_ok(), "Send is available");
+        assert!(ui.find("Receive").is_ok(), "Receive always shows");
+        assert!(ui.find("Swap").is_ok(), "Swap is available");
+        ui.click("Send").expect("Send quick action is rendered");
+        ui.click("Receive")
+            .expect("Receive quick action is rendered");
+        ui.click("Swap").expect("Swap quick action is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::OpenSend, Message::OpenReceive, Message::OpenSwap]
+            ),
+            "each action publishes its own navigation message: {messages:?}",
+        );
+
+        // A view-only identity (or a Safe that can't swap) hides Send and Swap
+        // entirely — not merely disabled — while Receive keeps working.
+        let mut ui = simulator(view(
+            t,
+            false,
+            false,
+            &tokens,
+            false,
+            false,
+            &[],
+            false,
+            None,
+        ));
+        assert!(ui.find("Send").is_err(), "view-only must not offer Send");
+        assert!(ui.find("Swap").is_err(), "view-only must not offer Swap");
+        assert!(ui.find("Receive").is_ok(), "Receive always shows");
+        ui.click("Receive")
+            .expect("Receive quick action is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::OpenReceive]),
+            "Receive stays wired for view-only identities: {messages:?}",
+        );
+    }
+
+    #[test]
+    fn portfolio_rows_render_and_total_matches_rounded_rows() {
+        let t = test_theme();
+        let tokens = [
+            token("Ether", "ETH", "1.5", 24.996),
+            token("USD Coin", "USDC", "0.006", 0.006),
+            token("Dust", "DUST", "42", 0.0),
+        ];
+        let mut ui = simulator(view(t, true, true, &tokens, false, false, &[], false, None));
+
+        assert!(ui.find("TOTAL BALANCE").is_ok());
+        assert!(ui.find("ASSETS").is_ok());
+        // Rows round to "$25.00" + "$0.01"; the hero total must be the sum of
+        // those displayed values ("$25.01"), not the raw-sum "$25.00".
+        assert!(
+            ui.find("$25.01").is_ok(),
+            "hero total must match the rounded rows",
+        );
+        assert!(ui.find("$25.00").is_ok(), "24.996 renders as $25.00");
+        assert!(ui.find("$0.01").is_ok(), "0.006 renders as $0.01");
+        assert!(ui.find("—").is_ok(), "an unpriced token shows a dash");
+        assert!(ui.find("Ether").is_ok());
+        assert!(ui.find("1.5 ETH").is_ok());
+        assert!(ui.find("USD Coin").is_ok());
+        assert!(ui.find("0.006 USDC").is_ok());
+        assert!(ui.find("Dust").is_ok());
+        assert!(ui.find("42 DUST").is_ok());
+
+        // While the first load is in flight the rows are replaced by a single
+        // loading line — a stale/empty total is still shown, but no rows.
+        let mut loading = simulator(view(t, true, true, &tokens, true, false, &[], false, None));
+        assert!(loading.find("Loading portfolio…").is_ok());
+        assert!(
+            loading.find("Ether").is_err(),
+            "rows must not render while the first load is in flight",
+        );
+
+        // An empty portfolio is a clean zero, not an empty string.
+        let mut empty = simulator(view(t, true, true, &[], false, false, &[], false, None));
+        assert!(empty.find("$0.00").is_ok());
+        assert!(empty.find("Loading portfolio…").is_err());
+    }
+
+    #[test]
+    fn refresh_chip_is_inert_while_a_refresh_is_in_flight() {
+        let t = test_theme();
+        let tokens = [token("Ether", "ETH", "1.5", 10.0)];
+
+        let mut ui = simulator(view(t, true, true, &tokens, false, false, &[], false, None));
+        ui.click("↻ refresh")
+            .expect("idle refresh chip is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::RefreshPortfolio]),
+            "an idle click re-issues the fetch: {messages:?}",
+        );
+
+        // In flight, the glyph changes and the button is inert so a
+        // double-tap can't queue two parallel fetches.
+        let mut ui = simulator(view(t, true, true, &tokens, false, true, &[], false, None));
+        assert!(ui.find("(；・∀・) refreshing").is_ok());
+        assert!(ui.find("↻ refresh").is_err());
+        ui.click("(；・∀・) refreshing")
+            .expect("refreshing chip is rendered");
+        assert!(
+            ui.into_messages().next().is_none(),
+            "clicking while refreshing must not queue another fetch",
+        );
+    }
+
+    #[test]
+    fn pending_safe_queue_renders_rows_and_states() {
+        let t = test_theme();
+        let queue = [
+            pending_tx(
+                3,
+                500_000_000_000_000_000,
+                0,
+                SafeTxState::AwaitingConfirmations {
+                    have: 1,
+                    required: 2,
+                },
+            ),
+            pending_tx(
+                4,
+                0,
+                1,
+                SafeTxState::AwaitingExecution {
+                    required: 2,
+                    is_next: true,
+                },
+            ),
+            pending_tx(
+                5,
+                0,
+                0,
+                SafeTxState::AwaitingExecution {
+                    required: 2,
+                    is_next: false,
+                },
+            ),
+        ];
+        let recipient = format!("To {}", short_address(Address::repeat_byte(0xdd)));
+
+        let mut ui = simulator(view(t, false, true, &[], false, false, &queue, false, None));
+        assert!(ui.find("PENDING TRANSACTIONS").is_ok());
+        assert!(ui.find(recipient.as_str()).is_ok());
+        assert!(ui.find("nonce 3").is_ok());
+        assert!(ui.find("0.5 ETH").is_ok());
+        assert!(ui.find("1/2 signatures").is_ok());
+        assert!(ui.find("⚠ delegatecall").is_ok());
+        assert!(ui.find("Ready to execute").is_ok());
+        assert!(ui.find("Queued").is_ok());
+        assert!(ui.find("ASSETS").is_ok());
+
+        // Rows are buttons: clicking the second row's meta line opens that
+        // row's detail, carrying its index (not the nonce or a constant).
+        ui.click("nonce 4").expect("second pending row is rendered");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [Message::OpenSafeTxDetails(1)]),
+            "the clicked row must open its own details: {messages:?}",
+        );
+
+        // An empty, settled queue hides the section entirely rather than
+        // leaving a bare header.
+        let mut empty = simulator(view(t, false, true, &[], false, false, &[], false, None));
+        assert!(empty.find("PENDING TRANSACTIONS").is_err());
+
+        // Loading and failure both keep the header and explain themselves.
+        let mut loading = simulator(view(t, false, true, &[], false, false, &[], true, None));
+        assert!(loading.find("PENDING TRANSACTIONS").is_ok());
+        assert!(loading.find("Loading pending transactions…").is_ok());
+
+        let mut errored = simulator(view(
+            t,
+            false,
+            true,
+            &[],
+            false,
+            false,
+            &[],
+            false,
+            Some("boom"),
+        ));
+        assert!(errored.find("PENDING TRANSACTIONS").is_ok());
+        assert!(errored.find("Couldn't load pending transactions.").is_ok());
+    }
 
     #[test]
     fn usd_cents_carry_into_dollars() {

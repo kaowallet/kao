@@ -22,6 +22,7 @@ mod activity;
 mod appearance;
 mod approvals_app;
 mod apps;
+mod bundler_settings;
 mod connection_history_settings;
 mod contacts_settings;
 mod function_panel;
@@ -410,6 +411,9 @@ pub enum Message {
     AccountsSettings(accounts_settings::Message),
     OpenAppearanceSettings,
     CloseAppearanceSettings,
+    /// Open Settings → Bundler (from the Settings root).
+    OpenBundlerSettings,
+    BundlerSettings(bundler_settings::Message),
     OpenContactsSettings,
     /// Open Settings → Signed messages (from the Settings root).
     OpenSignedMessagesSettings,
@@ -914,6 +918,7 @@ enum SettingsPane {
     Safes(SafesPane),
     Accounts(AccountsPane),
     Appearance,
+    Bundler(bundler_settings::BundlerPane),
     Contacts(ContactsPane),
     SignedMessages(SignedMessagesPane),
     Connections(ConnectionsPane),
@@ -928,6 +933,7 @@ impl SettingsPane {
             SettingsPane::Safes(_) => "Safes",
             SettingsPane::Accounts(_) => "Accounts",
             SettingsPane::Appearance => "Appearance",
+            SettingsPane::Bundler(_) => "Bundler",
             SettingsPane::Contacts(_) => "Contacts",
             SettingsPane::SignedMessages(_) => "SignedMessages",
             SettingsPane::Connections(_) => "Connections",
@@ -7701,6 +7707,25 @@ impl WalletScreen {
             Message::CloseAppearanceSettings => {
                 self.settings_pane = SettingsPane::Root;
             }
+            Message::OpenBundlerSettings => {
+                self.settings_pane = SettingsPane::Bundler(bundler_settings::BundlerPane::new(
+                    crate::settings::bundler(),
+                ));
+            }
+            Message::BundlerSettings(child_msg) => {
+                let SettingsPane::Bundler(pane) = &mut self.settings_pane else {
+                    return (Task::none(), None);
+                };
+                match pane.update(child_msg) {
+                    Some(bundler_settings::Outcome::Closed) => {
+                        self.settings_pane = SettingsPane::Root;
+                    }
+                    Some(bundler_settings::Outcome::Save(settings)) => {
+                        crate::settings::set_bundler(settings);
+                    }
+                    None => {}
+                }
+            }
             Message::OpenContactsSettings => {
                 // Reached from Settings, not from a Send draft.
                 self.send_contact_return = None;
@@ -8315,6 +8340,7 @@ impl WalletScreen {
                 SettingsPane::Safes(p) => p.view(t, &self.accounts).map(Message::SafesSettings),
                 SettingsPane::Accounts(p) => p.view(t).map(Message::AccountsSettings),
                 SettingsPane::Appearance => appearance::view(t, self.theme_kind),
+                SettingsPane::Bundler(p) => p.view(t).map(Message::BundlerSettings),
                 SettingsPane::Contacts(p) => p.view(t).map(Message::Contacts),
                 SettingsPane::SignedMessages(p) => p.view(t).map(Message::SignedMessagesSettings),
                 SettingsPane::Connections(p) => p.view(t).map(Message::ConnectionHistorySettings),

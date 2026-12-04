@@ -26,6 +26,11 @@ const SETTINGS_ROWS: &[(&str, &str, &str)] = &[
         "(・ω・)ノ",
         "Dapps you connected with WalletConnect",
     ),
+    (
+        "Bundler",
+        "(^_^)/",
+        "Smart-account operations · provider · API key",
+    ),
     ("Appearance", "(｡◕‿◕｡)", "Theme · palette"),
 ];
 
@@ -38,6 +43,7 @@ fn row_message(label: &str) -> Message {
         "Contacts" => Message::OpenContactsSettings,
         "Signed messages" => Message::OpenSignedMessagesSettings,
         "Connection history" => Message::OpenConnectionHistorySettings,
+        "Bundler" => Message::OpenBundlerSettings,
         "Appearance" => Message::OpenAppearanceSettings,
         other => unreachable!("settings row {other:?} has no pane"),
     }

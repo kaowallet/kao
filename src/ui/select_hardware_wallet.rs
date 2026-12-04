@@ -14,6 +14,7 @@ use crate::ui::kao_widgets::{
 pub enum Message {
     ConnectLedger,
     ConnectTrezor,
+    ConnectSecurityKey,
     BackPressed,
     KeyboardEvent(keyboard::Event),
 }
@@ -22,6 +23,7 @@ pub enum Message {
 pub enum Outcome {
     Ledger,
     Trezor,
+    SecurityKey,
     Back,
 }
 
@@ -31,13 +33,20 @@ impl Outcome {
         match self {
             Outcome::Ledger => "Ledger",
             Outcome::Trezor => "Trezor",
+            Outcome::SecurityKey => "SecurityKey",
             Outcome::Back => "Back",
         }
     }
 }
 
 #[derive(Debug, Default)]
-pub struct SelectHardwareWalletScreen {}
+pub struct SelectHardwareWalletScreen {
+    /// Offer a security key beside the hardware wallets. Off by default: a
+    /// security key owns a smart account, not an EOA, so it is only offered
+    /// where a new account is being added, never where an EOA signer is
+    /// being picked (a Safe owner).
+    security_key: bool,
+}
 
 struct DeviceCard<'a> {
     bg: Color,
@@ -49,11 +58,20 @@ struct DeviceCard<'a> {
 }
 
 impl SelectHardwareWalletScreen {
+    /// The picker for adding an account, which also offers a security key.
+    pub fn for_new_account() -> Self {
+        Self { security_key: true }
+    }
+
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Outcome>) {
         crate::trace_msg!("select_hw", &message);
         let (task, outcome) = match message {
             Message::ConnectLedger => (Task::none(), Some(Outcome::Ledger)),
             Message::ConnectTrezor => (Task::none(), Some(Outcome::Trezor)),
+            Message::ConnectSecurityKey if self.security_key => {
+                (Task::none(), Some(Outcome::SecurityKey))
+            }
+            Message::ConnectSecurityKey => (Task::none(), None),
             Message::BackPressed => (Task::none(), Some(Outcome::Back)),
             Message::KeyboardEvent(keyboard::Event::KeyPressed { key, .. }) => match &key {
                 keyboard::Key::Character(c) if c.as_str() == "1" => {
@@ -61,6 +79,9 @@ impl SelectHardwareWalletScreen {
                 }
                 keyboard::Key::Character(c) if c.as_str() == "2" => {
                     (Task::none(), Some(Outcome::Trezor))
+                }
+                keyboard::Key::Character(c) if c.as_str() == "3" && self.security_key => {
+                    (Task::none(), Some(Outcome::SecurityKey))
                 }
                 keyboard::Key::Named(keyboard::key::Named::Escape) => {
                     (Task::none(), Some(Outcome::Back))
@@ -101,11 +122,30 @@ impl SelectHardwareWalletScreen {
             },
         );
 
+        let security_key_card = self.security_key.then(|| {
+            self.device_card(
+                t,
+                DeviceCard {
+                    bg: t.ab3,
+                    accent: t.a3,
+                    number: "3",
+                    label: "Use a Security Key",
+                    sub: "A smart account owned by a YubiKey or Nitrokey",
+                    on_press: Message::ConnectSecurityKey,
+                },
+            )
+        });
+
+        let mut hint_keys = row![hint_pill(t, "1"), Space::new().width(4), hint_pill(t, "2")]
+            .align_y(Alignment::Center);
+        if self.security_key {
+            hint_keys = hint_keys
+                .push(Space::new().width(4))
+                .push(hint_pill(t, "3"));
+        }
         let hint = container(
             row![
-                hint_pill(t, "1"),
-                Space::new().width(4),
-                hint_pill(t, "2"),
+                hint_keys,
                 Space::new().width(8),
                 text("pick a device").size(11).color(t.sub).font(mono()),
             ]
@@ -127,13 +167,17 @@ impl SelectHardwareWalletScreen {
             ledger_card,
             vspace(10),
             trezor_card,
-            vspace(16),
-            hint,
-            vspace(12),
-            back,
         ]
         .width(Length::Fill)
         .align_x(Alignment::Center);
+        let content = match security_key_card {
+            Some(card) => content.push(vspace(10)).push(card),
+            None => content,
+        }
+        .push(vspace(16))
+        .push(hint)
+        .push(vspace(12))
+        .push(back);
 
         auth_background(t, auth_card(t, 460.0, content.into()))
     }
@@ -248,6 +292,38 @@ mod tests {
         };
 
         assert_eq!(apply(&mut s, messages), Some(Outcome::Trezor));
+    }
+
+    #[test]
+    fn security_key_is_offered_only_for_a_new_account() {
+        let mut s = SelectHardwareWalletScreen::for_new_account();
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Use a Security Key")
+                .expect("security key card should be rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert_eq!(apply(&mut s, messages), Some(Outcome::SecurityKey));
+
+        // Where an EOA signer is being picked it is neither shown nor reachable.
+        let mut s = SelectHardwareWalletScreen::default();
+        assert!(simulator(s.view()).click("Use a Security Key").is_err());
+        assert_eq!(s.update(Message::ConnectSecurityKey).1, None);
+        let three = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("3".into()),
+            modified_key: keyboard::Key::Character("3".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Digit3),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        };
+        assert_eq!(s.update(Message::KeyboardEvent(three.clone())).1, None);
+        let mut s = SelectHardwareWalletScreen::for_new_account();
+        assert_eq!(
+            s.update(Message::KeyboardEvent(three)).1,
+            Some(Outcome::SecurityKey)
+        );
     }
 
     #[test]

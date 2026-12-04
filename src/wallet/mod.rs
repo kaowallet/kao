@@ -1516,10 +1516,6 @@ pub fn local_account(signer: &PrivateKeySigner) -> AccountDescriptor {
 
 /// Build the descriptor of a new security-key account: `key` under
 /// `implementation`, with the address that implementation derives for it.
-#[allow(
-    dead_code,
-    reason = "called by the account-creation flow, which is not built yet"
-)]
 pub fn security_key_account(
     implementation: crate::aa::account::Implementation,
     index: u32,

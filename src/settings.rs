@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use alloy::primitives::B256;
 use serde::{Deserialize, Serialize};
 
+use crate::aa::provider::{BundlerProvider, BundlerSettings};
 use crate::chain::{Chain, PerChain};
 use crate::ui::kao_theme::ThemeKind;
 
@@ -327,6 +328,8 @@ struct State {
     /// as normalized by [`parse_walletconnect_relay_input`]; `None` → the public
     /// relay (`wallet_connect::relay::rpc::DEFAULT_RELAY_URL`).
     walletconnect_relay_url: Option<String>,
+    /// ERC-4337 bundler choice.
+    bundler: BundlerSettings,
 }
 
 impl std::fmt::Debug for State {
@@ -368,6 +371,8 @@ impl std::fmt::Debug for State {
                 "walletconnect_relay_url",
                 &redact(&self.walletconnect_relay_url),
             )
+            // Its own Debug shows keys and URL as present or absent.
+            .field("bundler", &self.bundler)
             .finish()
     }
 }
@@ -418,6 +423,7 @@ fn default_state() -> State {
         custom_networks: seeded_custom_networks(),
         walletconnect_project_id: None,
         walletconnect_relay_url: None,
+        bundler: BundlerSettings::default(),
     }
 }
 
@@ -510,6 +516,18 @@ struct OnDisk {
     walletconnect_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     walletconnect_relay_url: Option<String>,
+    /// ERC-4337 bundler choice (`crate::aa::provider`). Each provider keeps
+    /// its own key so switching never sends one company's key to another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundler_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundler_pimlico_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundler_alchemy_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundler_candide_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundler_custom_url: Option<String>,
 }
 
 /// On-disk form of a [`CustomNetwork`]. Separate from the runtime type so the
@@ -709,6 +727,21 @@ fn parse(text: &str) -> State {
             });
     }
 
+    // An unknown provider name falls back to the default; unusable keys and
+    // URLs are dropped, which the settings pane then reports as missing.
+    state.bundler = BundlerSettings {
+        provider: on_disk
+            .bundler_provider
+            .as_deref()
+            .and_then(BundlerProvider::from_key)
+            .unwrap_or_default(),
+        pimlico_key: on_disk.bundler_pimlico_key,
+        alchemy_key: on_disk.bundler_alchemy_key,
+        candide_key: on_disk.bundler_candide_key,
+        custom_url: on_disk.bundler_custom_url,
+    }
+    .sanitized();
+
     state
 }
 
@@ -812,6 +845,14 @@ fn serialize(state: &State) -> String {
         },
         walletconnect_project_id: state.walletconnect_project_id.clone(),
         walletconnect_relay_url: state.walletconnect_relay_url.clone(),
+        // The default provider is not written, so a config that never
+        // touched the bundler stays free of it.
+        bundler_provider: (state.bundler.provider != BundlerProvider::default())
+            .then(|| state.bundler.provider.key().to_string()),
+        bundler_pimlico_key: state.bundler.pimlico_key.clone(),
+        bundler_alchemy_key: state.bundler.alchemy_key.clone(),
+        bundler_candide_key: state.bundler.candide_key.clone(),
+        bundler_custom_url: state.bundler.custom_url.clone(),
     };
     toml::to_string(&on_disk).expect("serializing settings cannot fail")
 }
@@ -1443,6 +1484,30 @@ pub fn walletconnect_project_id() -> Option<String> {
         .expect("settings mutex poisoned")
         .walletconnect_project_id
         .clone()
+}
+
+/// The user's ERC-4337 bundler choice.
+pub fn bundler() -> BundlerSettings {
+    ensure()
+        .lock()
+        .expect("settings mutex poisoned")
+        .bundler
+        .clone()
+}
+
+/// Replace the bundler choice. Unusable keys and URLs are dropped first.
+pub fn set_bundler(value: BundlerSettings) {
+    let value = value.sanitized();
+    let to = value.provider.key();
+    let from = {
+        let mut state = ensure().lock().expect("settings mutex poisoned");
+        let from = state.bundler.provider.key();
+        state.bundler = value;
+        from
+    };
+    // Keys and URL are credentials: only the provider's name is traced.
+    crate::trace::state("settings", "bundler_provider", from, to);
+    write_all();
 }
 
 /// The user's relay override, if any (normalized, no trailing `/`).
@@ -2385,6 +2450,13 @@ enabled = true
             blockscout_base_url: Some("https://base.blockscout.com".into()),
             blockscout_api_key: Some("BLOCKSCOUT_TEST_KEY".into()),
             safe_api_key: Some("SAFE_TEST_KEY".into()),
+            bundler: BundlerSettings {
+                provider: BundlerProvider::Candide,
+                pimlico_key: Some("PIMLICO_TEST_KEY".into()),
+                alchemy_key: None,
+                candide_key: Some("CANDIDE_TEST_KEY".into()),
+                custom_url: Some("https://bundler.example/{chain_id}".into()),
+            },
             ..default_state()
         };
         let serialized = serialize(&original);
@@ -2406,6 +2478,15 @@ enabled = true
         assert_eq!(parsed.blockscout_api_key, original.blockscout_api_key);
         assert_eq!(parsed.safe_api_key, original.safe_api_key);
         assert!(!format!("{original:?}").contains("SAFE_TEST_KEY"));
+        assert_eq!(parsed.bundler, original.bundler);
+        assert!(!format!("{original:?}").contains("CANDIDE_TEST_KEY"));
+        // A stock config never mentions the bundler; a broken one falls back.
+        assert!(!serialize(&default_state()).contains("bundler"));
+        let broken = parse(
+            "bundler_provider = \"stackup\"\nbundler_alchemy_key = \"a b\"\n\
+             bundler_custom_url = \"http://example.com\"\n",
+        );
+        assert_eq!(broken.bundler, BundlerSettings::default());
         // auto_checkpoint isn't persisted; parsed value reverts to the default.
         assert_eq!(parsed.auto_checkpoint, default_state().auto_checkpoint);
     }

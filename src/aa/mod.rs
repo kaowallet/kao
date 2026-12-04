@@ -23,7 +23,8 @@
 //! - [`kernel`] and [`nexus`]: ZeroDev Kernel v3.3 and Biconomy Nexus 1.3.3, each owned by one
 //!   security key through that validator,
 //! - [`account`]: the choice between them,
-//! - [`ctap`]: the USB conversation with the key itself.
+//! - [`ctap`]: the USB conversation with the key itself,
+//! - [`provider`]: which bundler the user chose, and its URL.
 //!
 //! Not here yet: a post-quantum validator, the review of a `UserOp` before signing, and any UI.
 //! Nothing in the app calls this module until those exist, hence the `dead_code` allowance.
@@ -40,6 +41,7 @@ pub mod entrypoint;
 pub mod erc7579;
 pub mod kernel;
 pub mod nexus;
+pub mod provider;
 pub mod userop;
 pub mod webauthn;
 pub mod zerodev;

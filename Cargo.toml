@@ -128,6 +128,14 @@ revm = { version = "43.0.3", default-features = false, features = [
 # `http2`: was already on through helios' default features; declared because Kao's own TLS config
 # (`src/tls.rs`) offers `h2` in ALPN, and a negotiated `h2` must be one reqwest can speak.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "http2"] }
+# alloy's own reqwest (0.13, re-exported as `alloy::transports::http::reqwest`)
+# is built without `socks`, so under a `socks5h://` ALL_PROXY (Tor) every
+# JSON-RPC request alloy sends failed with "unsupported scheme socks5h".
+# Declaring the same 0.13 here only turns that feature on through unification
+# (it adds no crates: reqwest 0.13 speaks SOCKS through hyper-util). With
+# `socks5h` the proxy resolves the host, as for Kao's reqwest 0.12. Not used
+# by name: use the alloy re-export (see `src/tls.rs`).
+reqwest-alloy = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 # `http::Uri` is the exact parser reqwest/hyper-util use for the `ALL_PROXY`
 # value, so we reuse it to validate a user's proxy address before storing it —
 # rejecting anything that would make reqwest silently ignore the proxy and

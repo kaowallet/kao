@@ -390,12 +390,13 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
         );
     }
 
-    /// What a client built here sends first to an explicit `socks5h://` proxy, or `None` if it
-    /// never dialled the proxy.
-    async fn first_bytes_to_socks_proxy(
+    /// Play a SOCKS5 proxy for one request from a client built here: answer the greeting with
+    /// "no auth", then return the CONNECT request the client sends, or `None` if it never dialled
+    /// the proxy.
+    async fn connect_request_seen_by_socks_proxy(
         send: impl FnOnce(String) -> futures::future::BoxFuture<'static, ()>,
     ) -> Option<Vec<u8>> {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let request = tokio::spawn(send(format!("socks5h://{addr}")));
@@ -405,6 +406,17 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
             request.abort();
             return None;
         };
+        let mut greeting = [0u8; 3];
+        tokio::time::timeout(wait, sock.read_exact(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            greeting,
+            [0x05, 0x01, 0x00],
+            "SOCKS5 greeting, no-auth only"
+        );
+        sock.write_all(&[0x05, 0x00]).await.unwrap();
         let mut buf = vec![0u8; 64];
         let n = tokio::time::timeout(wait, sock.read(&mut buf))
             .await
@@ -415,11 +427,20 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
         Some(buf)
     }
 
-    /// A preconfigured TLS config must not change routing: Kao's reqwest 0.12 clients still open
-    /// with a SOCKS5 greeting (no-auth), so Tor/SOCKS5h users stay proxied.
+    /// CONNECT to `rpc.example:443` by name (ATYP 0x03): the proxy resolves the host, so no DNS
+    /// query leaves this machine.
+    fn connect_by_name() -> Vec<u8> {
+        let mut expected = vec![0x05, 0x01, 0x00, 0x03, 11];
+        expected.extend_from_slice(b"rpc.example");
+        expected.extend_from_slice(&443u16.to_be_bytes());
+        expected
+    }
+
+    /// A preconfigured TLS config must not change routing: Kao's reqwest 0.12 clients still tunnel
+    /// through a `socks5h://` proxy (Tor) and leave DNS to it.
     #[tokio::test]
-    async fn http_client_still_speaks_socks5_to_the_proxy() {
-        let first = first_bytes_to_socks_proxy(|proxy| {
+    async fn http_client_tunnels_through_socks5h() {
+        let seen = connect_request_seen_by_socks_proxy(|proxy| {
             Box::pin(async move {
                 let client = http_client_builder()
                     .proxy(reqwest::Proxy::all(proxy).unwrap())
@@ -429,35 +450,24 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
             })
         })
         .await;
-        assert_eq!(first.as_deref(), Some(&[0x05, 0x01, 0x00][..]));
+        assert_eq!(seen, Some(connect_by_name()));
     }
 
-    /// alloy's reqwest 0.13 is built without its `socks` feature, so a `socks5h://` proxy makes
-    /// the request fail before any connection: closed, never direct and never plaintext CONNECT.
-    /// If the feature is turned on, the first bytes must be a SOCKS5 greeting.
+    /// alloy's reqwest 0.13 has `socks` on (declared in Cargo.toml for exactly this). Without it,
+    /// a `socks5h://` proxy failed every JSON-RPC request with "unsupported scheme socks5h".
     #[tokio::test]
-    async fn rpc_client_never_bypasses_a_socks_proxy() {
-        let first = first_bytes_to_socks_proxy(|proxy| {
+    async fn rpc_client_tunnels_through_socks5h() {
+        let seen = connect_request_seen_by_socks_proxy(|proxy| {
             Box::pin(async move {
                 use alloy::transports::http::reqwest as reqwest13;
                 let client = rpc_client_builder()
                     .proxy(reqwest13::Proxy::all(proxy).unwrap())
                     .build()
                     .unwrap();
-                let result = client.get("https://rpc.example/").send().await;
-                assert!(
-                    result.is_err(),
-                    "no proxy listener answered, yet: {result:?}"
-                );
+                let _ = client.get("https://rpc.example/").send().await;
             })
         })
         .await;
-        if let Some(bytes) = first {
-            assert_eq!(
-                bytes.first(),
-                Some(&0x05),
-                "non-SOCKS bytes to the proxy: {bytes:?}"
-            );
-        }
+        assert_eq!(seen, Some(connect_by_name()));
     }
 }

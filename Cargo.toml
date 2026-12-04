@@ -223,9 +223,14 @@ installMode = "both"
 
 [package.metadata.packager.deb]
 section = "utils"
+# hidapi's Linux hidraw backend, pulled in by ctap-hid-fido2 for security-key
+# signing, links libudev.so.1 at runtime.
+depends = ["libudev1"]
 
 [package.metadata.packager.appimage]
 
 [package.metadata.packager.pacman]
+# Arch ships libudev.so.1 in systemd-libs (systemd itself depends on it).
+depends = ["systemd-libs"]
 
 [package.metadata.packager.dmg]

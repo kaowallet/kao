@@ -35,6 +35,9 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # hidapi's Linux backend (via ctap-hid-fido2, for security-key signing)
+      # compiles the C hidraw implementation against libudev.
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -47,6 +50,8 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # Same as the clippy job: hidapi needs libudev to build on Linux.
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 

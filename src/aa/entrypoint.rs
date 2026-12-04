@@ -92,7 +92,7 @@ pub fn get_sender_address_call(init_code: Bytes) -> Bytes {
 /// asking never deploys anything. This is how an account gets an address it can receive funds
 /// at before it exists on-chain. A zero address means the factory call itself failed.
 pub fn decode_sender_address(revert_data: &[u8]) -> Result<Address, AaError> {
-    let sender = IEntryPoint::SenderAddressResult::abi_decode(revert_data)
+    let sender = IEntryPoint::SenderAddressResult::abi_decode_validate(revert_data)
         .map_err(|e| AaError::Decode(format!("getSenderAddress did not return an address: {e}")))?
         .sender;
     if sender.is_zero() {

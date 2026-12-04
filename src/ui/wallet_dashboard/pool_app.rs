@@ -958,7 +958,11 @@ impl PoolApp {
                 if let Some(bal) = self.selected_account_balance() {
                     let info = &self.pools[self.withdraw_pool];
                     let amount = bal * U256::from(pct) / U256::from(100u8);
-                    self.withdraw_amount = format_token_balance(amount, info.decimals).0;
+                    // Use the exact units, not the display formatter: rounding
+                    // 100% to 4–6 decimals can parse back above the note balance.
+                    if let Ok(units) = format_units(amount, info.decimals) {
+                        self.withdraw_amount = trim_zeros(&units);
+                    }
                 }
                 None
             }
@@ -2756,11 +2760,9 @@ mod tests {
         assert!(app.submitted.is_none());
     }
 
-    /// A "100%" chip must not round the amount *above* the spendable balance: the proof would
-    /// be built for more value than the note holds. The chip formats through the 4–6 decimal
-    /// display formatter, so a full balance with more precision parses back larger.
+    /// A "100%" chip must not round the amount *above* the spendable balance:
+    /// the proof would be built for more value than the note holds.
     #[test]
-    #[ignore = "known bug: percent chips render the amount with 4–6 display decimals, so 100% can parse back above the spendable balance"]
     fn hundred_percent_chip_never_exceeds_the_spendable_balance() {
         let mut app = PoolApp::new();
         let pool = Address::repeat_byte(0x77);

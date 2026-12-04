@@ -22,11 +22,11 @@
 //! - [`zerodev`]: the validator module that checks them on-chain,
 //! - [`kernel`] and [`nexus`]: ZeroDev Kernel v3.3 and Biconomy Nexus 1.3.3, each owned by one
 //!   security key through that validator,
-//! - [`account`]: the choice between them.
+//! - [`account`]: the choice between them,
+//! - [`ctap`]: the USB conversation with the key itself.
 //!
-//! Not here yet: talking to a security key (CTAP2), a post-quantum validator, the review of a
-//! `UserOp` before signing, and any UI. Nothing in the app calls this module until those exist,
-//! hence the `dead_code` allowance.
+//! Not here yet: a post-quantum validator, the review of a `UserOp` before signing, and any UI.
+//! Nothing in the app calls this module until those exist, hence the `dead_code` allowance.
 
 #![allow(
     dead_code,
@@ -35,6 +35,7 @@
 
 pub mod account;
 pub mod bundler;
+pub mod ctap;
 pub mod entrypoint;
 pub mod erc7579;
 pub mod kernel;

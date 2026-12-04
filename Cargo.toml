@@ -179,6 +179,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 zeroize = { version = "1.9", features = ["derive"] }
+# CTAP2 over USB HID, for accounts owned by a FIDO2 security key (YubiKey, Nitrokey): see
+# `src/aa/ctap.rs`. `default-features = false` drops its ring backend for the aws-lc-rs one
+# already in the tree. It brings its own `hidapi` (the C library's native backend) beside the
+# Ledger stack's `hidapi-rusb`; the two link together on macOS, and a Linux build must be
+# checked whenever either is bumped, since both wrap the same C sources.
+ctap-hid-fido2 = { version = "3.6.1", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
 iced_test = "0.14"

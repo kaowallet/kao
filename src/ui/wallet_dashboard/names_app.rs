@@ -800,16 +800,19 @@ impl NamesApp {
     }
 
     /// Result of a duration-change re-quote (ENS). Refreshes the panel's price.
-    /// Dropped if the user has since changed the term again (the in-flight
-    /// `years` no longer matches the panel) or has left the Ready phase.
+    /// Dropped if the user has since changed the name or term again, or has
+    /// left the Ready phase. Matching on the label as well as the term keeps a
+    /// quote for an abandoned name from repainting a new flow that happens to
+    /// use the same duration.
     pub fn on_quote(
         &mut self,
+        label: &str,
         years: u32,
         result: Result<crate::names::manage::RegisterQuote, String>,
     ) {
         let before = self.trace_snapshot();
         let Some(r) = &mut self.reg else { return };
-        if r.years != years {
+        if r.label != label || r.years != years {
             return;
         }
         r.quoting = false;
@@ -973,6 +976,12 @@ impl NamesApp {
 
     // ── views ─────────────────────────────────────────────────────────────────
 
+    /// Whether the pane is on its home view. Used by the Apps launcher to
+    /// distinguish "← Apps" from the in-flow "← Names" back links.
+    pub fn is_home(&self) -> bool {
+        matches!(self.view, View::Home)
+    }
+
     pub fn view<'a>(&'a self, t: KaoTheme) -> Element<'a, Message> {
         match &self.view {
             View::Home => self.home_view(t),
@@ -982,6 +991,9 @@ impl NamesApp {
     }
 
     fn home_view<'a>(&'a self, t: KaoTheme) -> Element<'a, Message> {
+        let back = ghost_button(t, text("← Apps").size(13).color(t.sub).font(bold()))
+            .on_press(Message::Back);
+
         let header = row![
             column![
                 screen_title(t, "Names"),
@@ -1018,6 +1030,8 @@ impl NamesApp {
         .width(Length::Fill);
 
         let mut body = column![
+            back,
+            Space::new().height(10),
             header,
             Space::new().height(16),
             search,
@@ -1984,7 +1998,7 @@ mod tests {
             total: U256::from(200u64),
             duration_secs: registrar::ens_duration_secs(2),
         };
-        a.on_quote(2, Ok(two_year));
+        a.on_quote("vitalik", 2, Ok(two_year));
         assert!(!a.reg.as_ref().unwrap().quoting);
         match &a.reg.as_ref().unwrap().phase {
             RegPhase::Ready { quote: Some(q) } => assert_eq!(q.total, U256::from(200u64)),
@@ -1998,7 +2012,7 @@ mod tests {
             total: U256::from(100u64),
             duration_secs: registrar::YEAR_SECONDS,
         };
-        a.on_quote(1, Ok(stale));
+        a.on_quote("vitalik", 1, Ok(stale));
         match &a.reg.as_ref().unwrap().phase {
             RegPhase::Ready { quote: Some(q) } => {
                 assert_eq!(q.total, U256::from(200u64), "stale re-quote must not win")
@@ -2489,7 +2503,7 @@ mod tests {
         );
 
         // The fresh quote lands → the CTA becomes live.
-        a.on_quote(2, Ok(ens_quote(2, 200)));
+        a.on_quote("vitalik", 2, Ok(ens_quote(2, 200)));
         assert!(!a.reg.as_ref().unwrap().quoting);
         let messages = {
             let mut ui = iced_test::simulator(a.view(theme()));
@@ -2518,7 +2532,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: on_quote matches only on years, so a stale quote from a previous name can repaint a new flow with the same term"]
     fn stale_quote_from_an_earlier_name_does_not_repaint_the_current_flow() {
         let mut a = app();
         // Start a quote for "aaa" at two years, then leave the panel before it
@@ -2556,7 +2569,7 @@ mod tests {
         // aaa's slow quote now arrives. It shares only the term with the active
         // flow, so it must be dropped rather than enabling bbb's CTA with
         // aaa's price.
-        a.on_quote(2, Ok(ens_quote(2, 111)));
+        a.on_quote("aaa", 2, Ok(ens_quote(2, 111)));
         match &a.reg.as_ref().unwrap().phase {
             RegPhase::Ready { quote: Some(q) } => assert_eq!(
                 q.total,

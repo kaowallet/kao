@@ -9,16 +9,21 @@
 //! is unlike EIP-7702 (`txbuilder::eip7702`), where the account is still an EOA and its
 //! secp256k1 key stays in control whatever it delegates to.
 //!
-//! This module is scheme-agnostic: to everything here a signature is opaque bytes produced by a
+//! The engine is scheme-agnostic: to it a signature is opaque bytes produced by a
 //! [`UserOpSigner`]. It holds
 //! - [`userop`]: the operation, its packed on-chain form, and the hash an account signs,
 //! - [`entrypoint`]: the `EntryPoint` deployments and the read calls a wallet makes against them
 //!   (nonce, counterfactual address, deposit),
 //! - [`bundler`]: the bundler's JSON-RPC API.
 //!
-//! Not here yet: an account type (which factory, which `execute` ABI, which signature scheme),
-//! the review of a `UserOp` before signing, and any UI. Nothing in the app calls this module
-//! until those exist, hence the `dead_code` allowance.
+//! On top of it sit the account implementations:
+//! - [`erc7579`]: the `execute` ABI modular accounts share,
+//! - [`webauthn`]: FIDO2 security-key assertions as signatures (P-256, not post-quantum),
+//! - [`kernel`]: ZeroDev Kernel v3.3 owned by one security key.
+//!
+//! Not here yet: talking to a security key (CTAP2), a post-quantum validator, the review of a
+//! `UserOp` before signing, and any UI. Nothing in the app calls this module until those exist,
+//! hence the `dead_code` allowance.
 
 #![allow(
     dead_code,
@@ -27,7 +32,10 @@
 
 pub mod bundler;
 pub mod entrypoint;
+pub mod erc7579;
+pub mod kernel;
 pub mod userop;
+pub mod webauthn;
 
 #[cfg(test)]
 mod tests_edge;

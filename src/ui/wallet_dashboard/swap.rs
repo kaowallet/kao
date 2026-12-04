@@ -116,8 +116,9 @@ impl SwapPane {
     }
 
     /// Coordinator feeds a quote (or its error) back into the composer.
-    pub fn on_quote(&mut self, result: Result<QuoteResponse, String>) {
-        self.composer.update(composer::Message::QuoteResult(result));
+    pub fn on_quote(&mut self, seq: u64, result: Result<QuoteResponse, String>) {
+        self.composer
+            .update(composer::Message::QuoteResult { seq, result });
     }
 
     /// Placement succeeded — switch to blocking status tracking.
@@ -626,7 +627,7 @@ mod tests {
             "the loading action must be inert"
         );
 
-        pane.on_quote(Err("quote failed: no route".into()));
+        pane.on_quote(1, Err("quote failed: no route".into()));
         let failed = texts(pane.compose_view(theme(), &[]));
         assert!(
             failed.iter().any(|s| s == "quote failed: no route"),
@@ -644,7 +645,7 @@ mod tests {
         // Retry, then land a quote and place from the pinned action row.
         let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
         assert!(matches!(out, Some(Outcome::RequestQuote(_))));
-        pane.on_quote(Ok(quote()));
+        pane.on_quote(2, Ok(quote()));
         let ready = texts(pane.compose_view(theme(), &[]));
         assert!(
             ready.iter().any(|s| s == "Place order") && ready.iter().any(|s| s == "Edit"),
@@ -810,7 +811,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: a quote in flight is applied after the amount is edited, so Place pairs the stale quote with the new draft"]
     fn stale_quote_after_editing_the_amount_is_rejected() {
         let mut pane = valid_pane();
         let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
@@ -824,7 +824,7 @@ mod tests {
 
         // The response for the old 1.0 draft lands after that edit. It must not
         // become the quote for the 0.5 draft.
-        pane.on_quote(Ok(quote()));
+        pane.on_quote(1, Ok(quote()));
         let shown = texts(pane.compose_view(theme(), &[]));
         assert!(
             shown.iter().any(|s| s == "Get quote") && !shown.iter().any(|s| s == "Place order"),
@@ -834,6 +834,34 @@ mod tests {
         assert!(
             out.is_none(),
             "Place must not pair the stale 1.0 quote with the edited 0.5 draft"
+        );
+    }
+
+    #[test]
+    fn an_older_quote_cannot_overtake_a_newer_request() {
+        let mut pane = valid_pane();
+        let _ = pane.update(Message::Composer(composer::Message::GetQuote));
+        let _ = pane.update(Message::Composer(composer::Message::SetAmount(
+            "0.5".into(),
+        )));
+        let (_, out) = pane.update(Message::Composer(composer::Message::GetQuote));
+        assert!(matches!(out, Some(Outcome::RequestQuote(_))));
+
+        // The first request's answer cannot stand in for the second request.
+        pane.on_quote(1, Ok(quote()));
+        assert!(
+            !texts(pane.compose_view(theme(), &[]))
+                .iter()
+                .any(|s| s == "Place order"),
+            "an older quote must not unlock Place for the newer draft"
+        );
+
+        pane.on_quote(2, Ok(quote()));
+        assert!(
+            texts(pane.compose_view(theme(), &[]))
+                .iter()
+                .any(|s| s == "Place order"),
+            "the matching quote should unlock Place"
         );
     }
 

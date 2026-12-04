@@ -265,12 +265,21 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
         )
     }
 
+    /// Clones of the real configs, each with its own empty session store. The cached configs share
+    /// one store, and rustls remembers per server name which group the server last chose (the
+    /// "kx hint") and leads with it next time. Without a fresh store, a classical handshake to
+    /// `pq.test` in one test makes the next ClientHello to `pq.test` start with X25519 alone, so the
+    /// outcome would depend on test order.
     fn configs() -> [(&'static str, ClientConfig); 3] {
         [
             ("relay", (*relay_config()).clone()),
             ("http", http_config()),
             ("rpc", rpc_config()),
         ]
+        .map(|(name, mut config)| {
+            config.resumption = rustls::client::Resumption::in_memory_sessions(32);
+            (name, config)
+        })
     }
 
     #[test]

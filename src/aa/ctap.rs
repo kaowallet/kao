@@ -54,6 +54,17 @@ impl std::fmt::Debug for Device {
     }
 }
 
+#[cfg(test)]
+impl Device {
+    /// A device that exists only as a label, for UI tests. Opening it fails.
+    pub(crate) fn fake(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            param: HidParam::Path("kao-test-device".into()),
+        }
+    }
+}
+
 /// The FIDO security keys plugged in right now.
 pub fn devices() -> Vec<Device> {
     guarded(ctap_hid_fido2::get_fidokey_devices)

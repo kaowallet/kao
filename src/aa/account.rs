@@ -58,6 +58,22 @@ impl Implementation {
         }
     }
 
+    /// The contract's own name, for places too narrow for [`Self::label`].
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Kernel => "Kernel",
+            Self::Nexus => "Nexus",
+        }
+    }
+
+    /// Who wrote the contract, and its version.
+    pub const fn maker(self) -> &'static str {
+        match self {
+            Self::Kernel => "ZeroDev · v3.3",
+            Self::Nexus => "Biconomy · v1.3.3",
+        }
+    }
+
     /// The account `key` owns under this implementation. `index` distinguishes several accounts
     /// on the same key; `0` is the first.
     pub fn account(self, key: WebAuthnKey, index: U256) -> Result<Box<dyn Account>, AaError> {

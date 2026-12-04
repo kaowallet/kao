@@ -16,6 +16,7 @@ mod safe;
 mod sanitize;
 mod settings;
 mod sign;
+mod tls;
 mod trace;
 mod txbuilder;
 mod ui;

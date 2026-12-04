@@ -1,5 +1,5 @@
 //! The relay socket: route selection (direct only for a loopback relay, SOCKS5h whenever a proxy is
-//! installed, fail closed), an explicit ring + webpki-roots TLS config, the WebSocket handshake over
+//! installed, fail closed), Kao's hybrid post-quantum TLS config, the WebSocket handshake over
 //! Kao's own stream, and the frame pump that bridges it to the crate's [`Connection`].
 //!
 //! Why Kao has its own transport: `wallet-connect` is built with `default-features = false`, which
@@ -12,9 +12,9 @@
 //!   install, refuses rather than going direct. Only a relay on this machine is dialled directly.
 //! - [`socks5h_connect`] speaks RFC 1928 itself: no-auth only, the host sent as a name (ATYP 0x03) so
 //!   DNS happens at the proxy, every reply byte checked.
-//! - [`tls_config`] builds rustls on an explicit ring provider with the bundled Mozilla roots. It
-//!   never touches the process-level default provider, which reqwest consults for every client it
-//!   builds.
+//! - [`tls_config`] is [`crate::tls::relay_config`]: rustls on an explicit aws-lc-rs provider
+//!   offering `X25519MLKEM768` first, with the bundled Mozilla roots. It never touches the
+//!   process-level default provider, which reqwest consults for every client it builds.
 //! - [`KaoConnector`] signs a fresh relay JWT per (re)connect, bounds the whole dial with a timeout,
 //!   backs off on connections that die young ([`FlapGuard`]), and hands the socket to a pump that
 //!   pings and drops a silent relay so the crate reconnects.
@@ -24,7 +24,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
@@ -129,7 +129,7 @@ pub fn route_for(
 ///   proxies aren't SOCKS at all);
 /// - no explicit port, a path, a query, or embedded credentials (Kao's tunnel is no-auth only, so a
 ///   proxy that wants a login could never be satisfied — refuse up front rather than fail later).
-fn installed_proxy_authority(proxy_url: &str) -> Result<String, RouteError> {
+pub(crate) fn installed_proxy_authority(proxy_url: &str) -> Result<String, RouteError> {
     let uri: http::Uri = proxy_url
         .parse()
         .map_err(|_| RouteError::ProxyUnparseable)?;
@@ -209,32 +209,11 @@ impl Timeouts {
 
 // ───────────────────────────── TLS & WebSocket config ─────────────────────────────
 
-/// `ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-/// .with_safe_default_protocol_versions()?.with_root_certificates(webpki roots).with_no_client_auth()`,
-/// cached in a OnceLock. Never the provider-less builder, never a process-default install.
-///
-/// Both ring and aws-lc-rs are compiled into rustls here (reqwest 0.12 vs 0.13/alloy), so rustls
-/// can't pick a process default on its own — the provider-less builder would panic — and installing
-/// one would silently re-point every reqwest client built afterwards. An explicit provider avoids
-/// both. ring is the one Kao's own reqwest 0.12 uses. Roots are the Mozilla set reqwest and
-/// hyper-rustls bundle; no ALPN (tokio-tungstenite's own default). TLS 1.2 + 1.3.
+/// The relay's TLS config: [`crate::tls::relay_config`] (hybrid post-quantum key exchange first,
+/// Mozilla roots, no ALPN, TLS 1.2 + 1.3), built once on an explicit provider. Never the
+/// provider-less builder, never a process-default install: see `src/tls.rs`.
 fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                // Static: ring's default provider ships suites for both safe versions.
-                .expect("ring provider supports TLS 1.2 and 1.3")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Arc::new(config)
-        })
-        .clone()
+    crate::tls::relay_config()
 }
 
 /// tungstenite's defaults accept 64 MiB messages / 16 MiB frames — a free memory-exhaustion lever
@@ -263,7 +242,7 @@ fn encode_connect_request(host: &url::Host<&str>, port: u16) -> io::Result<Vec<u
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "the relay host name must be 1–255 bytes to send through SOCKS5",
+                        "the host name must be 1–255 bytes to send through SOCKS5",
                     )
                 })?;
             request.push(SOCKS_ATYP_DOMAIN);
@@ -284,14 +263,19 @@ fn encode_connect_request(host: &url::Host<&str>, port: u16) -> io::Result<Vec<u
 }
 
 /// No-auth method only; strict replies; drains BND.ADDR/PORT for every ATYP. Any failure is final
-/// (callers never fall back to a direct dial).
+/// (callers never fall back to a direct dial). Shared with the post-quantum TLS probe
+/// (`crate::tls::probe`), which tunnels its handshakes the same way.
 ///
 /// `proxy` is the installed authority (`127.0.0.1:9050`, `[::1]:9050`, `proxy.lan:1080`); resolving
 /// the *proxy's* own name locally is expected. The reply is read with exact-length reads, so not one
 /// byte of the tunnelled stream (the TLS ServerHello) is consumed. Error text never names the proxy
 /// address (the settings trace treats it as identifying) or the relay URL. No timeout of its own:
 /// [`KaoConnector`] bounds the whole dial with [`Timeouts::connect_total`].
-async fn socks5h_connect(proxy: &str, host: url::Host<&str>, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn socks5h_connect(
+    proxy: &str,
+    host: url::Host<&str>,
+    port: u16,
+) -> io::Result<TcpStream> {
     // Encode first: a host the proxy can't be asked for never opens a socket.
     let request = encode_connect_request(&host, port)?;
     let mut stream = TcpStream::connect(proxy)
@@ -332,7 +316,7 @@ async fn socks5h_connect(proxy: &str, host: url::Host<&str>, port: u16) -> io::R
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
             format!(
-                "the SOCKS5 proxy couldn't reach the relay: {}",
+                "the SOCKS5 proxy couldn't reach the server: {}",
                 socks_reply_text(reply)
             ),
         ));
@@ -784,8 +768,9 @@ async fn open_socket(
     Ok(ws)
 }
 
-/// A direct TCP dial: a loopback relay, or a public one when no proxy is configured at all.
-async fn dial_direct(host: &url::Host<&str>, port: u16) -> io::Result<TcpStream> {
+/// A direct TCP dial: a loopback relay, or a public one when no proxy is configured at all. Also
+/// the direct leg of the post-quantum TLS probe (`crate::tls::probe`).
+pub(crate) async fn dial_direct(host: &url::Host<&str>, port: u16) -> io::Result<TcpStream> {
     let stream = match host {
         url::Host::Domain(name) => TcpStream::connect((*name, port)).await?,
         url::Host::Ipv4(ip) => TcpStream::connect(SocketAddr::from((*ip, port))).await?,
@@ -1270,15 +1255,9 @@ mod tests {
             rustls::crypto::CryptoProvider::get_default().is_none(),
             "building the relay's TLS config must not install a process-wide provider"
         );
-        // The explicit provider is ring's (same suites), not whatever a default would have been.
-        let ring = rustls::crypto::ring::default_provider();
-        let suites = |p: &rustls::crypto::CryptoProvider| {
-            p.cipher_suites
-                .iter()
-                .map(|s| s.suite())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(suites(a.crypto_provider()), suites(&ring));
+        // The explicit provider is Kao's hybrid post-quantum one, not whatever a default would have
+        // been.
+        assert!(Arc::ptr_eq(a.crypto_provider(), &crate::tls::provider()));
         assert!(a.alpn_protocols.is_empty());
         assert!(a.enable_sni);
     }

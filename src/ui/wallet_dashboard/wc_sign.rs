@@ -2610,7 +2610,7 @@ mod tests {
             self.state.last_status(c)
         }
         async fn provider(&self, _: Chain) -> Option<RootProvider<Ethereum>> {
-            Some(RootProvider::<Ethereum>::new_http(self.url.parse().ok()?))
+            Some(crate::net::provider_for_url(self.url.parse().ok()?))
         }
         async fn get_code(&self, a: Address, c: Chain) -> Result<VerifiedRead<Bytes>, String> {
             self.state.get_code(a, c).await

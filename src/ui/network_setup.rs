@@ -21,6 +21,7 @@ use alloy::primitives::B256;
 
 use crate::chain::{Chain, PerChain};
 use crate::settings::{self, ApiProvider, ProxyType, RpcProvider};
+use crate::tls::probe::{Target, Verdict};
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
     BadgeKind, auth_background, black, bold, error_text, kao_scrollable_style, kao_text,
@@ -367,6 +368,11 @@ pub enum Message {
     RefreshCheckpoint,
     /// Result of an in-flight checkpoint refresh.
     CheckpointFetched(Result<B256, String>),
+    /// Review step: handshake with every draft RPC endpoint to see which negotiate post-quantum
+    /// key exchange. Only ever on this click: probing is network traffic the user asks for.
+    CheckPostQuantum,
+    /// Verdicts for the endpoints probed, in order.
+    PostQuantumChecked(Vec<(Target, Verdict)>),
     MostPrivatePreset,
     Continue,
     Back,
@@ -407,6 +413,29 @@ pub struct NetworkSetupScreen {
     error: Option<String>,
     /// True while a checkpoint refresh is in flight (Consensus step).
     checkpoint_fetching: bool,
+    /// The Review step's post-quantum TLS check.
+    pq_check: PqCheck,
+}
+
+/// State of the Review step's post-quantum TLS check. Results keep the endpoints they were taken
+/// for, so the view can tell when the draft has moved on since.
+#[derive(Debug, Default)]
+enum PqCheck {
+    #[default]
+    Idle,
+    Running,
+    Done(Vec<(Target, Verdict)>),
+}
+
+impl PqCheck {
+    /// Variant name for the GUI state trace.
+    fn name(&self) -> &'static str {
+        match self {
+            PqCheck::Idle => "Idle",
+            PqCheck::Running => "Running",
+            PqCheck::Done(_) => "Done",
+        }
+    }
 }
 
 impl NetworkSetupScreen {
@@ -451,6 +480,7 @@ impl NetworkSetupScreen {
             draft,
             error: None,
             checkpoint_fetching: false,
+            pq_check: PqCheck::Idle,
         }
     }
 
@@ -461,6 +491,7 @@ impl NetworkSetupScreen {
         let step_before = self.step.name();
         let fetching_before = self.checkpoint_fetching;
         let error_before = self.error.is_some();
+        let pq_before = self.pq_check.name();
 
         let (task, outcome) = self.update_inner(message);
 
@@ -475,6 +506,9 @@ impl NetworkSetupScreen {
                 fetching_before,
                 self.checkpoint_fetching,
             );
+        }
+        if pq_before != self.pq_check.name() {
+            crate::trace::state("network_setup", "pq_check", pq_before, self.pq_check.name());
         }
         if error_before != self.error.is_some() {
             let s = |shown: bool| if shown { "shown" } else { "none" };
@@ -634,6 +668,24 @@ impl NetworkSetupScreen {
                 }
                 (Task::none(), None)
             }
+            Message::CheckPostQuantum => {
+                if matches!(self.pq_check, PqCheck::Running) {
+                    return (Task::none(), None);
+                }
+                self.pq_check = PqCheck::Running;
+                let proxy = crate::tls::probe::proxy_for(self.draft_proxy());
+                (
+                    Task::perform(
+                        crate::tls::probe::probe_all(self.pq_targets(), proxy),
+                        Message::PostQuantumChecked,
+                    ),
+                    None,
+                )
+            }
+            Message::PostQuantumChecked(results) => {
+                self.pq_check = PqCheck::Done(results);
+                (Task::none(), None)
+            }
             Message::MostPrivatePreset => {
                 self.draft.rpc_provider = RpcProvider::Kao;
                 self.draft.rpc_key.clear();
@@ -741,6 +793,48 @@ impl NetworkSetupScreen {
         self.draft
             .proxy_enabled
             .then(|| self.draft.proxy_address.trim().to_string())
+    }
+
+    /// Every RPC endpoint the draft would use: each built-in chain's execution and consensus
+    /// endpoint, then each custom network's, merged per host (see [`crate::tls::probe::targets`]).
+    /// Consensus endpoints are used by Helios only; the view says what that means for them.
+    fn pq_targets(&self) -> Vec<Target> {
+        let d = &self.draft;
+        let exec = settings::provider_exec_urls(
+            d.rpc_provider,
+            d.rpc_key.as_str().trim(),
+            d.custom_rpc_url.as_str().trim(),
+            d.kao_server_url.trim(),
+        );
+        let mut endpoints: Vec<(String, String)> = Vec::new();
+        for chain in Chain::ALL {
+            if let Some(url) = exec.get(chain) {
+                endpoints.push((format!("{} execution", chain.label()), url.clone()));
+            }
+        }
+        for chain in Chain::ALL {
+            // Blank falls back to the chain's default, as `settings::consensus_rpcs` does.
+            let url = d.consensus_rpcs.get(chain).trim();
+            let url = if url.is_empty() {
+                chain.default_consensus_url()
+            } else {
+                url
+            };
+            endpoints.push((format!("{} consensus", chain.label()), url.to_owned()));
+        }
+        for n in d.custom_networks.iter().filter(|n| !n.is_blank()) {
+            let name = match n.name.trim() {
+                "" => format!("Chain {}", n.chain_id.trim()),
+                name => name.to_owned(),
+            };
+            let name = if n.enabled {
+                name
+            } else {
+                format!("{name} (off)")
+            };
+            endpoints.push((name, n.rpc_url.as_str().to_owned()));
+        }
+        crate::tls::probe::targets(endpoints)
     }
 
     // ── Validation ──────────────────────────────────────────────────────
@@ -2260,8 +2354,99 @@ impl NetworkSetupScreen {
             ..container::Style::default()
         });
 
-        column![summary, vspace(16), meter,]
+        column![
+            summary,
+            vspace(16),
+            meter,
+            vspace(16),
+            self.view_pq_check(t)
+        ]
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// The post-quantum TLS card: a button, then one row per endpoint with what it negotiated.
+    fn view_pq_check(&self, t: KaoTheme) -> Element<'_, Message> {
+        let running = matches!(self.pq_check, PqCheck::Running);
+        let label = match &self.pq_check {
+            PqCheck::Idle => "Check endpoints",
+            PqCheck::Running => "Checking…",
+            PqCheck::Done(_) => "Check again",
+        };
+        let mut button = small_secondary_button(t, label);
+        if !running {
+            button = button.on_press(Message::CheckPostQuantum);
+        }
+        let route = if self.draft.proxy_enabled || proxy_env::installed_url().is_some() {
+            "through your proxy"
+        } else {
+            "directly"
+        };
+        let header = row![
+            text("Post-quantum TLS")
+                .size(11)
+                .color(t.sub)
+                .font(mono_bold())
+                .width(Length::Fill),
+            button,
+        ]
+        .align_y(Alignment::Center);
+        let blurb = text(format!(
+            "Kao offers hybrid ML-KEM key exchange first on every connection; the server decides. \
+             The check connects to each endpoint {route} and only completes a TLS handshake: no \
+             request is sent, so API keys in the URL stay on this machine."
+        ))
+        .size(12)
+        .color(t.sub);
+
+        let mut body = column![header, vspace(6), blurb].width(Length::Fill);
+
+        if let PqCheck::Done(results) = &self.pq_check {
+            let probed: Vec<&Target> = results.iter().map(|(target, _)| target).collect();
+            let current = self.pq_targets();
+            if probed != current.iter().collect::<Vec<_>>() {
+                body = body.push(vspace(8)).push(
+                    text("Endpoints changed since this check. Check again for current results.")
+                        .size(12)
+                        .color(t.down)
+                        .font(bold()),
+                );
+            }
+            body = body.push(vspace(10));
+            for (target, verdict) in results {
+                body = body.push(pq_row(t, target, verdict)).push(vspace(6));
+            }
+            let helios_uses = results.iter().any(|(target, _)| {
+                target
+                    .uses
+                    .iter()
+                    .any(|u| u.ends_with(" execution") || u.ends_with(" consensus"))
+            });
+            if helios_uses {
+                body = body.push(
+                    text(
+                        "Helios, which verifies Mainnet, Base and Optimism, still opens its own \
+                         connections to the execution and consensus endpoints with classical \
+                         X25519. A post-quantum result there covers Kao's own requests only.",
+                    )
+                    .size(11)
+                    .color(t.sub),
+                );
+            }
+        }
+
+        container(body)
+            .padding(Padding::from([14, 18]))
             .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(t.card_alt)),
+                border: Border {
+                    color: t.border,
+                    width: 1.0,
+                    radius: Radius::from(14),
+                },
+                ..container::Style::default()
+            })
             .into()
     }
 
@@ -2578,6 +2763,45 @@ impl NetworkSetupScreen {
     pub fn subscription(&self) -> Subscription<Message> {
         keyboard::listen().map(|e| Message::KeyboardEvent(KeyEvent(e)))
     }
+}
+
+/// One endpoint's result: host, what uses it, and a badge for what it negotiated.
+fn pq_row<'a>(t: KaoTheme, target: &Target, verdict: &Verdict) -> Element<'a, Message> {
+    let (kind, badge, detail) = match verdict {
+        Verdict::PostQuantum { group } => (BadgeKind::Good, "Post-quantum", group.clone()),
+        Verdict::Classical { group, version } => (
+            BadgeKind::Warning,
+            "Classical",
+            format!("{group} · {version}"),
+        ),
+        Verdict::Plaintext if target.is_loopback() => (
+            BadgeKind::Info,
+            "No TLS",
+            "plain http, this computer".into(),
+        ),
+        Verdict::Plaintext => (BadgeKind::Warning, "No TLS", "plain http".into()),
+        Verdict::Failed(e) => (BadgeKind::Caution, "No answer", e.clone()),
+    };
+    row![
+        column![
+            text(target.display())
+                .size(13)
+                .color(t.text)
+                .font(mono_bold()),
+            text(target.uses.join(", ")).size(11).color(t.sub),
+        ]
+        .width(Length::FillPortion(3)),
+        column![
+            privacy_badge(t, kind, badge),
+            text(detail).size(11).color(t.sub).font(mono()),
+        ]
+        .spacing(2)
+        .align_x(Alignment::End)
+        .width(Length::FillPortion(2)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 #[cfg(test)]
@@ -3030,5 +3254,79 @@ mod tests {
         let _ = s.update(Message::SetProxyType(ProxyType::Socks));
         let _ = s.update(Message::ProxyAddressInput("  1.2.3.4:1080  ".to_string()));
         assert_eq!(s.draft_proxy().as_deref(), Some("1.2.3.4:1080"));
+    }
+
+    /// The check probes what the draft would use: dRPC's host once for all three chains, each
+    /// consensus endpoint (blank L2 → its default), and custom rows (blank rows skipped, disabled
+    /// ones marked). The API key in the dRPC path never reaches a target.
+    #[test]
+    fn pq_targets_follow_the_draft_without_keys() {
+        let mut s = NetworkSetupScreen::new(WizardMode::Onboarding);
+        s.draft.rpc_provider = RpcProvider::Drpc;
+        s.draft.rpc_key = "SECRETKEY".to_string().into();
+        s.draft.consensus_rpcs.set(Chain::Base, "  ".to_string());
+        s.draft.custom_networks = vec![
+            CustomNetworkDraft {
+                name: "Anvil".into(),
+                chain_id: "31337".into(),
+                rpc_url: "http://127.0.0.1:8545".to_string().into(),
+                symbol: String::new(),
+                enabled: false,
+            },
+            CustomNetworkDraft::default(),
+        ];
+        let targets = s.pq_targets();
+        let shown: Vec<(String, Vec<String>)> = targets
+            .iter()
+            .map(|t| (t.display(), t.uses.clone()))
+            .collect();
+        let host = |u: &str| url::Url::parse(u).unwrap().host_str().unwrap().to_owned();
+        assert_eq!(shown[0].0, "lb.drpc.live");
+        assert_eq!(
+            shown[0].1,
+            ["Mainnet execution", "Base execution", "Optimism execution"]
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|(h, uses)| *h == host(Chain::Base.default_consensus_url())
+                    && uses.contains(&"Base consensus".to_owned()))
+        );
+        assert_eq!(
+            shown.last().unwrap(),
+            &("127.0.0.1:8545".to_owned(), vec!["Anvil (off)".to_owned()])
+        );
+        assert!(!format!("{targets:?}").contains("SECRETKEY"));
+    }
+
+    /// The button starts the check once (a second click while running is ignored), and results
+    /// land in Done; the card renders them without panicking.
+    #[test]
+    fn pq_check_runs_once_and_shows_results() {
+        let mut s = NetworkSetupScreen::new(WizardMode::Onboarding);
+        s.step = WizardStep::Review;
+        let _ = s.update(Message::CheckPostQuantum);
+        assert!(matches!(s.pq_check, PqCheck::Running));
+        let _ = s.update(Message::CheckPostQuantum);
+        assert!(matches!(s.pq_check, PqCheck::Running));
+
+        let results: Vec<(Target, Verdict)> = s
+            .pq_targets()
+            .into_iter()
+            .map(|t| {
+                (
+                    t,
+                    Verdict::Classical {
+                        group: "X25519".into(),
+                        version: "TLS 1.3",
+                    },
+                )
+            })
+            .collect();
+        let _ = s.update(Message::PostQuantumChecked(results));
+        assert!(matches!(&s.pq_check, PqCheck::Done(r) if !r.is_empty()));
+        let mut ui = simulator(s.view());
+        assert!(ui.find("Check again").is_ok());
+        assert!(ui.find("! Classical").is_ok());
     }
 }

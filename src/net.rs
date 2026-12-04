@@ -1318,27 +1318,30 @@ fn build_fallback(url: &str) -> Option<RootProvider<Ethereum>> {
 /// Loopback traffic also never leaves the machine, so there is nothing to
 /// anonymize by proxying it. We therefore give loopback providers a reqwest
 /// client with `.no_proxy()` (direct), while every non-loopback destination
-/// keeps the proxied default client unchanged — so no public/remote RPC can
+/// keeps reqwest's default env-proxy detection — so no public/remote RPC can
 /// ever slip past the proxy.
-fn provider_for_url(u: url::Url) -> RootProvider<Ethereum> {
+///
+/// Both clients come from [`crate::tls::rpc_client_builder`], so JSON-RPC TLS
+/// offers hybrid post-quantum key exchange first (alloy's own default client
+/// would negotiate classical X25519).
+pub(crate) fn provider_for_url(u: url::Url) -> RootProvider<Ethereum> {
+    // Built from alloy's *re-exported* reqwest, not the crate's direct
+    // `reqwest` dependency: alloy resolves its own (newer) reqwest, and
+    // `new_http_with_client` wants a `Client` of that version.
+    let mut builder = crate::tls::rpc_client_builder();
     if is_loopback_host(u.host_str()) {
         // `.no_proxy()` opts this client out of `ALL_PROXY`/`NO_PROXY` env
         // detection entirely — a genuinely direct connection to loopback.
-        //
-        // Built from alloy's *re-exported* reqwest, not the crate's direct
-        // `reqwest` dependency: alloy 2.0.1 resolves its own (newer) reqwest,
-        // and `new_http_with_client` wants a `Client` of that version. Using
-        // the bare `reqwest::Client` here would be a different type.
-        let client = alloy::transports::http::reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("reqwest client with no_proxy cannot fail to build");
-        // `new_http_with_client` is `new_http` with a caller-supplied client:
-        // same transport/`is_local` wiring, just not the default proxied one.
-        RootProvider::<Ethereum>::new(RpcClient::new_http_with_client(client, u))
-    } else {
-        RootProvider::<Ethereum>::new_http(u)
+        builder = builder.no_proxy();
     }
+    // The same build alloy's `new_http` does (`Client::new()`, which panics on
+    // failure), only with Kao's TLS config.
+    let client = builder
+        .build()
+        .expect("reqwest client with a preconfigured TLS config cannot fail to build");
+    // `new_http_with_client` is `new_http` with a caller-supplied client:
+    // same transport/`is_local` wiring.
+    RootProvider::<Ethereum>::new(RpcClient::new_http_with_client(client, u))
 }
 
 /// True for the hosts that must never be proxied: `localhost`, the whole IPv4
@@ -1531,7 +1534,7 @@ async fn probe_op_consensus(consensus_url: &url::Url) -> Result<(), String> {
         .get_or_init(|| {
             // Default proxy detection, like helios's own `reqwest::get`, so
             // the probe takes the same route the poller will.
-            reqwest::Client::builder()
+            crate::tls::http_client_builder()
                 .timeout(Duration::from_secs(5))
                 .connect_timeout(Duration::from_secs(3))
                 .user_agent(concat!("kao/", env!("CARGO_PKG_VERSION")))
@@ -1923,7 +1926,7 @@ fn proxy_http_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
         connect_timeout_s = connect_timeout.as_secs(),
         "checkpoint refresh: building http client"
     );
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::tls::http_client_builder()
         .timeout(req_timeout)
         .connect_timeout(connect_timeout)
         .user_agent(concat!("kao/", env!("CARGO_PKG_VERSION")));

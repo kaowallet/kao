@@ -506,7 +506,7 @@ mod tests {
     /// so a test that returns a *logical* error (guard / assert) rather than a
     /// connection error proves that path made no network call.
     fn dead_provider() -> RootProvider<Ethereum> {
-        RootProvider::<Ethereum>::new_http("http://127.0.0.1:1".parse().unwrap())
+        crate::net::provider_for_url("http://127.0.0.1:1".parse().unwrap())
     }
 
     fn quoted() -> Fees {

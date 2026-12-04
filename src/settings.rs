@@ -1708,48 +1708,53 @@ pub fn apply_rpc_provider(provider: RpcProvider, key: &str, custom_url: &str) {
     // Generate per-chain URL lists.
     let consensus = default_consensus_url_map();
     match provider {
-        RpcProvider::Kao => {
-            let exec = kao_exec_urls(&kao_server_url());
-            for chain in Chain::ALL {
-                set_rpcs(chain, vec![exec.get(chain).clone()]);
-                set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
-            }
+        RpcProvider::Drpc => set_drpc_api_key(Some(key.to_string())),
+        RpcProvider::Alchemy => set_alchemy_api_key(Some(key.to_string())),
+        RpcProvider::Kao | RpcProvider::OneRpc | RpcProvider::Custom => {}
+    }
+    let exec = provider_exec_urls(provider, key, custom_url, &kao_server_url());
+    for chain in Chain::ALL {
+        // `None` only for Custom Mainnet with no URL: keep what's stored.
+        if let Some(url) = exec.get(chain) {
+            set_rpcs(chain, vec![url.clone()]);
         }
-        RpcProvider::OneRpc => {
-            let exec = one_rpc_exec_urls();
-            for chain in Chain::ALL {
-                set_rpcs(chain, vec![exec.get(chain).clone()]);
-                set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
-            }
+        set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
+    }
+}
+
+/// The per-chain execution RPC each wizard provider choice resolves to, without persisting
+/// anything: what [`apply_rpc_provider`] stores, and what the wizard's post-quantum check probes
+/// for a draft. `kao_server` is the Kao server base URL the Kao provider derives its URLs from.
+/// `None` only for Custom Mainnet with no URL typed (apply keeps the stored list then).
+pub fn provider_exec_urls(
+    provider: RpcProvider,
+    key: &str,
+    custom_url: &str,
+    kao_server: &str,
+) -> PerChain<Option<String>> {
+    let all = |urls: PerChain<String>| {
+        let mut out = PerChain::<Option<String>>::default();
+        for chain in Chain::ALL {
+            out.set(chain, Some(urls.get(chain).clone()));
         }
-        RpcProvider::Drpc => {
-            let exec = drpc_exec_urls(key);
-            set_drpc_api_key(Some(key.to_string()));
-            for chain in Chain::ALL {
-                set_rpcs(chain, vec![exec.get(chain).clone()]);
-                set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
-            }
-        }
-        RpcProvider::Alchemy => {
-            let exec = alchemy_exec_urls(key);
-            set_alchemy_api_key(Some(key.to_string()));
-            for chain in Chain::ALL {
-                set_rpcs(chain, vec![exec.get(chain).clone()]);
-                set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
-            }
-        }
+        out
+    };
+    match provider {
+        RpcProvider::Kao => all(kao_exec_urls(kao_server)),
+        RpcProvider::OneRpc => all(one_rpc_exec_urls()),
+        RpcProvider::Drpc => all(drpc_exec_urls(key)),
+        RpcProvider::Alchemy => all(alchemy_exec_urls(key)),
         RpcProvider::Custom => {
-            if !custom_url.is_empty() {
-                set_rpcs(Chain::Mainnet, vec![custom_url.to_string()]);
-            }
-            // Seed L2 with defaults for consensus.
-            for chain in Chain::ALL {
-                set_consensus_rpcs(chain, vec![consensus.get(chain).clone()]);
-            }
+            let mut out = PerChain::<Option<String>>::default();
+            out.set(
+                Chain::Mainnet,
+                (!custom_url.is_empty()).then(|| custom_url.to_string()),
+            );
             // L2 exec URLs default to each chain's built-in.
             for chain in [Chain::Base, Chain::Optimism] {
-                set_rpcs(chain, vec![chain.default_exec_url().to_string()]);
+                out.set(chain, Some(chain.default_exec_url().to_string()));
             }
+            out
         }
     }
 }

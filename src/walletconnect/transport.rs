@@ -129,7 +129,7 @@ pub fn route_for(
 ///   proxies aren't SOCKS at all);
 /// - no explicit port, a path, a query, or embedded credentials (Kao's tunnel is no-auth only, so a
 ///   proxy that wants a login could never be satisfied — refuse up front rather than fail later).
-fn installed_proxy_authority(proxy_url: &str) -> Result<String, RouteError> {
+pub(crate) fn installed_proxy_authority(proxy_url: &str) -> Result<String, RouteError> {
     let uri: http::Uri = proxy_url
         .parse()
         .map_err(|_| RouteError::ProxyUnparseable)?;
@@ -242,7 +242,7 @@ fn encode_connect_request(host: &url::Host<&str>, port: u16) -> io::Result<Vec<u
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "the relay host name must be 1–255 bytes to send through SOCKS5",
+                        "the host name must be 1–255 bytes to send through SOCKS5",
                     )
                 })?;
             request.push(SOCKS_ATYP_DOMAIN);
@@ -263,14 +263,19 @@ fn encode_connect_request(host: &url::Host<&str>, port: u16) -> io::Result<Vec<u
 }
 
 /// No-auth method only; strict replies; drains BND.ADDR/PORT for every ATYP. Any failure is final
-/// (callers never fall back to a direct dial).
+/// (callers never fall back to a direct dial). Shared with the post-quantum TLS probe
+/// (`crate::tls::probe`), which tunnels its handshakes the same way.
 ///
 /// `proxy` is the installed authority (`127.0.0.1:9050`, `[::1]:9050`, `proxy.lan:1080`); resolving
 /// the *proxy's* own name locally is expected. The reply is read with exact-length reads, so not one
 /// byte of the tunnelled stream (the TLS ServerHello) is consumed. Error text never names the proxy
 /// address (the settings trace treats it as identifying) or the relay URL. No timeout of its own:
 /// [`KaoConnector`] bounds the whole dial with [`Timeouts::connect_total`].
-async fn socks5h_connect(proxy: &str, host: url::Host<&str>, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn socks5h_connect(
+    proxy: &str,
+    host: url::Host<&str>,
+    port: u16,
+) -> io::Result<TcpStream> {
     // Encode first: a host the proxy can't be asked for never opens a socket.
     let request = encode_connect_request(&host, port)?;
     let mut stream = TcpStream::connect(proxy)
@@ -311,7 +316,7 @@ async fn socks5h_connect(proxy: &str, host: url::Host<&str>, port: u16) -> io::R
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
             format!(
-                "the SOCKS5 proxy couldn't reach the relay: {}",
+                "the SOCKS5 proxy couldn't reach the server: {}",
                 socks_reply_text(reply)
             ),
         ));
@@ -763,8 +768,9 @@ async fn open_socket(
     Ok(ws)
 }
 
-/// A direct TCP dial: a loopback relay, or a public one when no proxy is configured at all.
-async fn dial_direct(host: &url::Host<&str>, port: u16) -> io::Result<TcpStream> {
+/// A direct TCP dial: a loopback relay, or a public one when no proxy is configured at all. Also
+/// the direct leg of the post-quantum TLS probe (`crate::tls::probe`).
+pub(crate) async fn dial_direct(host: &url::Host<&str>, port: u16) -> io::Result<TcpStream> {
     let stream = match host {
         url::Host::Domain(name) => TcpStream::connect((*name, port)).await?,
         url::Host::Ipv4(ip) => TcpStream::connect(SocketAddr::from((*ip, port))).await?,

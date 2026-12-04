@@ -27,6 +27,8 @@
 //! both ring and aws-lc-rs are compiled in, and a default would silently re-point every client
 //! that consults it.
 //!
+//! [`probe`] checks what a given endpoint actually negotiates with these settings.
+//!
 //! Not covered: helios builds its own reqwest clients internally (consensus/checkpoint fetches),
 //! which stay classical until helios accepts a caller-supplied client.
 
@@ -36,6 +38,8 @@ use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tracing::error;
+
+pub(crate) mod probe;
 
 /// The aws-lc-rs provider with `X25519MLKEM768` first, then the classical defaults.
 ///
@@ -167,7 +171,7 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
 -----END CERTIFICATE-----";
 
     #[derive(Debug)]
-    struct AcceptAnyCert;
+    pub(super) struct AcceptAnyCert;
 
     impl ServerCertVerifier for AcceptAnyCert {
         fn verify_server_cert(
@@ -204,7 +208,9 @@ SKmWj7Pv74F1jNmaTTm50nE3DEHb9ueW4+ZqN4CnJlq5dsk3NXBrBBS4mUMO
     }
 
     /// A TLS 1.3 server that accepts only `groups`.
-    fn server(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> Arc<ServerConfig> {
+    pub(super) fn server(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> Arc<ServerConfig> {
         let provider = CryptoProvider {
             kx_groups: groups,
             ..aws_lc_rs::default_provider()

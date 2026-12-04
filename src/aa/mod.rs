@@ -29,6 +29,9 @@ pub mod bundler;
 pub mod entrypoint;
 pub mod userop;
 
+#[cfg(test)]
+mod tests_edge;
+
 use alloy::primitives::{B256, Bytes};
 
 pub use entrypoint::EntryPoint;

@@ -2501,6 +2501,10 @@ impl TxBuilderApp {
             .unwrap_or(0);
         self.args = vec![String::new(); n];
         self.value_input = "0".into();
+        // A resolved name belongs to the old method's argument slot. Keep it
+        // and a blank field in the new method can encode the old address.
+        self.names
+            .retain(|slot, _| !matches!(slot, NameSlot::Arg(_)));
     }
 
     fn reset_read_args(&mut self) {
@@ -2509,6 +2513,10 @@ impl TxBuilderApp {
             .map(|m| m.inputs.len())
             .unwrap_or(0);
         self.read_args = vec![String::new(); n];
+        // Same reason as `reset_args`: a resolved read argument must not leak
+        // into a different method's blank slot.
+        self.names
+            .retain(|slot, _| !matches!(slot, NameSlot::ReadArg(_)));
     }
 
     /// Drop everything the composers hold, on both tabs.
@@ -4623,7 +4631,6 @@ mod tests {
     /// method's resolved address — and the CTA lights up over a field the user
     /// can see is empty.
     #[test]
-    #[ignore = "known bug: switching methods leaves a resolved name for an argument slot, so a blank address field can encode the previous method's address"]
     fn switching_methods_does_not_reuse_a_resolved_argument_name() {
         let mut app = safe_app();
         let addr = address!("0x00000000000000000000000000000000C0FFEE00");

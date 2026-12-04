@@ -53,18 +53,23 @@ fn typing_a_pimlico_key_masks_it_and_saves_it() {
         );
     }
 
-    // A secure input draws bullets, never the key. The field's widget state
-    // still holds the clear value (that is what the pane saves).
+    // A secure input draws bullets, never the key — both in the rendered text
+    // and in the widget state the text selector reads.
     let drawn = texts(&pane);
     assert!(
         !drawn.iter().any(|line| line.contains(KEY)),
         "the clear key must not be drawn: {drawn:?}"
     );
+    let masked = "•".repeat(KEY.chars().count());
     {
         let mut ui = simulator(pane.view(theme()));
-        match ui.find(KEY) {
+        assert!(
+            ui.find(KEY).is_err(),
+            "the secure input must mask the key from text selection"
+        );
+        match ui.find(masked.as_str()) {
             Ok(iced_test::selector::Text::Input { .. }) => {}
-            other => panic!("the secure field should hold the key: {other:?}"),
+            other => panic!("the secure field should show one bullet per key character: {other:?}"),
         }
     }
 

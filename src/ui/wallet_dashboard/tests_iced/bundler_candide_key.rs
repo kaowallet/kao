@@ -77,12 +77,19 @@ fn assert_no_missing_key(pane: &BundlerPane, provider: &str) {
     );
 }
 
-/// The secure field of the picked provider holds `key` (the selector reads the
-/// input's value, never the pane's buffers).
+/// The secure field of the picked provider holds `key`: it renders one bullet
+/// per character and never exposes the clear key to text selection.
 fn assert_key_in_field(pane: &BundlerPane, key: &str) {
+    let masked = "•".repeat(key.chars().count());
     let mut ui = simulator(pane.view(theme()));
-    ui.find(key)
-        .unwrap_or_else(|error| panic!("the saved key should be in the field: {error}"));
+    assert!(
+        ui.find(key).is_err(),
+        "the saved key should not be readable in the clear"
+    );
+    match ui.find(masked.as_str()) {
+        Ok(iced_test::selector::Text::Input { .. }) => {}
+        other => panic!("the saved key should fill the secure field masked: {other:?}"),
+    }
 }
 
 /// An unchanged pane says Saved, and its button publishes nothing.

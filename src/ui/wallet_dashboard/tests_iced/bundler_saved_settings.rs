@@ -77,7 +77,7 @@ fn press_save(pane: &mut BundlerPane) -> BundlerSettings {
 }
 
 /// The field holds the key, so a save would keep it, but the pane draws it masked: one bullet
-/// per character, never the key itself. The text-input widget state is still the clear value.
+/// per character, never the key itself.
 fn assert_key_filled_but_masked(pane: &BundlerPane, key: &str) {
     let masked = "•".repeat(key.chars().count());
     let drawn = test_support::texts(pane.view(theme()));
@@ -87,14 +87,14 @@ fn assert_key_filled_but_masked(pane: &BundlerPane, key: &str) {
     );
 
     let mut ui = simulator(pane.view(theme()));
-    match ui.find(key) {
-        Ok(iced_test::selector::Text::Input { .. }) => {}
-        other => panic!("the API-key field should hold the saved key: {other:?}"),
-    }
     assert!(
-        ui.find(masked.as_str()).is_err(),
-        "the field state is the key, not the bullets"
+        ui.find(key).is_err(),
+        "the saved key must not appear in the widget tree in the clear"
     );
+    match ui.find(masked.as_str()) {
+        Ok(iced_test::selector::Text::Input { .. }) => {}
+        other => panic!("the API-key field should hold the masked saved key: {other:?}"),
+    }
 }
 
 /// Reopening saved Alchemy shows it picked, its key in the field, and nothing to save.

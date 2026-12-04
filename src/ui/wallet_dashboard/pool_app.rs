@@ -2800,6 +2800,89 @@ mod tests {
         );
     }
 
+    /// A pool app holding one spendable note of `balance` wei, already on the withdraw form.
+    fn app_ready_to_withdraw(pool: Address, balance: U256) -> PoolApp {
+        let mut app = PoolApp::new();
+        app.set_pools(Chain::Mainnet, vec![pool_info(pool)], vec![]);
+        let label = privacy_pools::Field::from(7u64);
+        app.set_state(
+            pool,
+            PoolState {
+                accounts: vec![privacy_pools::PoolAccount {
+                    label,
+                    deposit_index: 0,
+                    deposit: privacy_pools::Commitment::new(
+                        privacy_pools::u256_to_field(balance),
+                        label,
+                        privacy_pools::Field::from(11u64),
+                        privacy_pools::Field::from(22u64),
+                    ),
+                    children: vec![],
+                    ragequit: false,
+                }],
+                to_block: 0,
+            },
+        );
+        assert!(app.update(Message::OpenWithdraw(0, 0)).is_none());
+        app
+    }
+
+    /// The 25/50/75% chips ask for exactly their share of the note, not a rounded display value.
+    #[test]
+    fn percent_chips_produce_exact_shares_of_the_balance() {
+        let balance = U256::from(1_234_567_890_000_000_000u64);
+        let mut app = app_ready_to_withdraw(Address::repeat_byte(0x77), balance);
+
+        for pct in [25u8, 50, 75, 100] {
+            let expected = balance * U256::from(pct) / U256::from(100u8);
+            assert!(app.update(Message::WithdrawPercent(pct)).is_none());
+            let requested = parse_amount(&app.withdraw_amount, 18).unwrap_or_else(|| {
+                panic!(
+                    "{pct}% produced an unparseable amount {:?}",
+                    app.withdraw_amount
+                )
+            });
+            assert_eq!(
+                requested, expected,
+                "{pct}% chip asked for {requested} ({:?}), expected {expected}",
+                app.withdraw_amount
+            );
+        }
+    }
+
+    /// Every percentage chip on a full-precision balance parses back to an amount the note can
+    /// cover, and integer division only ever rounds each share down.
+    #[test]
+    fn every_percent_chip_stays_within_a_high_precision_balance() {
+        let balance = U256::from(9_876_543_210_987_654_321u64);
+        let mut app = app_ready_to_withdraw(Address::repeat_byte(0x77), balance);
+
+        for pct in [25u8, 50, 75, 100] {
+            assert!(app.update(Message::WithdrawPercent(pct)).is_none());
+            let requested = parse_amount(&app.withdraw_amount, 18).unwrap_or_else(|| {
+                panic!(
+                    "{pct}% produced an unparseable amount {:?}",
+                    app.withdraw_amount
+                )
+            });
+            assert!(
+                requested <= balance,
+                "{pct}% chip asked for {requested} ({:?}) above the spendable {balance}",
+                app.withdraw_amount
+            );
+            // The chip may floor a share, but it must never round above the requested percentage.
+            assert_eq!(
+                requested,
+                balance * U256::from(pct) / U256::from(100u8),
+                "{pct}% chip amount drifted from floor(balance * {pct} / 100)"
+            );
+            assert!(
+                requested * U256::from(100u8) <= balance * U256::from(pct),
+                "{pct}% chip asked for {requested}, above {pct}% of {balance}"
+            );
+        }
+    }
+
     /// While this session's seed load failed, Setup doesn't offer Create — it could write over an
     /// identity that is there but unread — but "Try again", which asks the coordinator to load
     /// again, and a restore from the user's own phrase: the way back from a row Kao can't read,

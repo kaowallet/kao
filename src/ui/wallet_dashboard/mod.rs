@@ -30,7 +30,6 @@ mod home;
 mod modal_chrome;
 mod names_app;
 mod nav;
-mod networks;
 mod pool_app;
 mod receive;
 mod safe_tx_detail;
@@ -402,8 +401,6 @@ pub enum Message {
     TxDetails(tx_details::Message),
     Tick,
     OpenNetworksSettings,
-    #[allow(dead_code)]
-    Networks(networks::Message),
     NetworkWizard(network_setup::Message),
     OpenSafesSettings,
     SafesSettings(safes_settings::Message),
@@ -7910,10 +7907,6 @@ impl WalletScreen {
             }
             Message::CancelRename => {
                 self.rename_draft = None;
-            }
-            Message::Networks(_child_msg) => {
-                // Legacy Networks pane — routing removed; wizard handles
-                // network configuration now.
             }
             Message::NetworkWizard(child_msg) => {
                 let SettingsPane::NetworkWizard(p) = &mut self.settings_pane else {

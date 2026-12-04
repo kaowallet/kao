@@ -7170,6 +7170,60 @@ mod tests {
         assert!(!app.read_busy, "a superseded query stops the spinner");
     }
 
+    /// The Read composer stores a resolution by argument *slot* too. Picking a
+    /// different read method blanks the fields but used to keep the old
+    /// method's `ReadArg` resolution, so a blank `account` box on `balanceOf`
+    /// could encode the address resolved for `allowance`'s `owner` — and
+    /// `Query` would issue an `eth_call` the user never typed.
+    #[test]
+    fn switching_read_methods_does_not_reuse_a_resolved_read_argument_name() {
+        let mut app = eoa_app();
+        app.update(Message::AddrChanged(usdc().to_string()));
+        app.update(Message::SetMode(Mode::Read));
+
+        // read_methods[1] is allowance(address owner, address spender).
+        app.update(Message::PickReadMethod(1));
+        app.update(Message::ReadArgChanged(0, "vitalik.eth".into()));
+        resolve(&mut app, NameSlot::ReadArg(0), "vitalik.eth", NAMED);
+        app.update(Message::ReadArgChanged(
+            1,
+            Address::repeat_byte(0x22).to_string(),
+        ));
+        assert!(app.read_valid(), "allowance is fully filled in");
+
+        // read_methods[0] is balanceOf(address): one blank address box.
+        app.update(Message::PickReadMethod(0));
+        assert_eq!(
+            app.read_args,
+            vec![String::new()],
+            "the new method's account field starts blank",
+        );
+        assert!(
+            app.name_state(NameSlot::ReadArg(0)).is_none(),
+            "the old method's resolution is retired with its field",
+        );
+        assert!(
+            !app.read_valid(),
+            "a blank account field must not inherit the previous method's resolved name",
+        );
+        assert!(
+            app.update(Message::Query).is_none(),
+            "no eth_call may encode the stale address from a field the user sees as empty",
+        );
+
+        // A freshly typed address, not the retired name, is what gets encoded.
+        let fresh = Address::repeat_byte(0x33);
+        app.update(Message::ReadArgChanged(0, fresh.to_string()));
+        let Some(Outcome::Read { data, .. }) = app.update(Message::Query) else {
+            panic!("expected a Read outcome");
+        };
+        assert_eq!(
+            &data[16..36],
+            fresh.as_slice(),
+            "the query encodes the address in the box, not the previous method's resolution",
+        );
+    }
+
     #[test]
     fn a_new_contract_retires_an_in_flight_query() {
         let mut app = eoa_app();

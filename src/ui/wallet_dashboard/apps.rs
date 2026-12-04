@@ -943,6 +943,8 @@ fn status_badge<'a>(t: KaoTheme, status: OrderStatus) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cow::api::QuoteParams;
+    use alloy::primitives::{U256, address};
 
     fn esc_event() -> keyboard::Event {
         keyboard::Event::KeyPressed {
@@ -1259,6 +1261,115 @@ mod tests {
             "stepping back is internal, no outcome bubbles up"
         );
         assert_eq!(pane.view, AppsView::Launcher);
+    }
+
+    /// A 1 WETH → USDC quote in the shape the coordinator hands back.
+    fn quote_response() -> QuoteResponse {
+        QuoteResponse {
+            quote: QuoteParams {
+                sell_token: address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                buy_token: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                receiver: None,
+                sell_amount: U256::from(1_000_000_000_000_000_000u64), // 1 WETH
+                buy_amount: U256::from(2_000_000_000u64),              // 2000 USDC
+                valid_to: 1_800_000_000,
+                app_data: "0x".into(),
+                fee_amount: U256::from(1_000_000_000_000_000u64),
+                kind: "sell".into(),
+                partially_fillable: true,
+            },
+            from: None,
+            expiration: None,
+            id: Some(7),
+            verified: Some(true),
+        }
+    }
+
+    /// The Apps pane embeds the same composer as the Swap modal, so the stale-
+    /// quote guard must hold on this path too: a response for the 1.0 draft
+    /// cannot unlock Place after the amount was edited to 0.5.
+    #[test]
+    fn stale_quote_after_editing_the_amount_is_rejected_in_the_apps_pane() {
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenSwapApp);
+        assert_eq!(pane.view, AppsView::Swap);
+
+        let sell = composer::SellPick {
+            symbol: "WETH".into(),
+            contract: Some(address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+            decimals: 18,
+            balance_raw: U256::from(2_000_000_000_000_000_000u64), // 2 WETH
+        };
+        let buy = composer::BuyPick {
+            symbol: "USDC".into(),
+            address: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            decimals: 6,
+        };
+        for msg in [
+            composer::Message::SelectSell(sell),
+            composer::Message::SelectBuy(buy),
+            composer::Message::SetAmount("1".into()),
+        ] {
+            assert!(
+                pane.update(Message::Composer(msg)).is_none(),
+                "local composer setup never bubbles an outcome"
+            );
+        }
+
+        let out = pane.update(Message::Composer(composer::Message::GetQuote));
+        let Some(Outcome::RequestQuote(draft)) = out else {
+            panic!("a valid draft must request a quote: {out:?}");
+        };
+        assert_eq!(draft.sell_amount, U256::from(1_000_000_000_000_000_000u64));
+        let stale_seq = draft.quote_seq;
+
+        // Amount entry stays live while "Getting quote…" is showing.
+        assert!(
+            pane.update(Message::Composer(composer::Message::SetAmount(
+                "0.5".into()
+            )))
+            .is_none()
+        );
+
+        // The response for the old 1.0 draft lands after that edit. It must not
+        // become the quote for the 0.5 draft.
+        pane.on_quote(stale_seq, Ok(quote_response()));
+        let shown = super::super::test_support::texts(pane.swap_view(theme(), &[], &[]));
+        assert!(
+            shown.iter().any(|s| s == "Get quote") && !shown.iter().any(|s| s == "Place order"),
+            "a stale quote must leave the Apps action row at Get quote: {shown:?}"
+        );
+        assert!(
+            pane.update(Message::Composer(composer::Message::Place))
+                .is_none(),
+            "Place must not pair the stale 1.0 quote with the edited 0.5 draft"
+        );
+
+        // Positive control: the edited draft can still be quoted, and only the
+        // response matching its own request unlocks Place.
+        let clicks =
+            super::super::test_support::click_text(pane.swap_view(theme(), &[], &[]), "Get quote");
+        assert!(
+            matches!(
+                clicks.as_slice(),
+                [Message::Composer(composer::Message::GetQuote)]
+            ),
+            "the Apps action row must publish GetQuote: {clicks:?}"
+        );
+        let out = pane.update(Message::Composer(composer::Message::GetQuote));
+        let Some(Outcome::RequestQuote(draft)) = out else {
+            panic!("the edited draft must request a fresh quote: {out:?}");
+        };
+        assert_ne!(
+            draft.quote_seq, stale_seq,
+            "the retry gets its own sequence"
+        );
+        pane.on_quote(draft.quote_seq, Ok(quote_response()));
+        let shown = super::super::test_support::texts(pane.swap_view(theme(), &[], &[]));
+        assert!(
+            shown.iter().any(|s| s == "Place order"),
+            "the matching quote must unlock Place in the Apps pane: {shown:?}"
+        );
     }
 
     fn revokes(n: u8) -> Vec<crate::txbuilder::QueuedCall> {

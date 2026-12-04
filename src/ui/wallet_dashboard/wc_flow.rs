@@ -521,7 +521,8 @@ fn eoa_kind(desc: &AccountDescriptor) -> Option<wc::EoaKind> {
         AccountDescriptor::Local { .. } => Some(wc::EoaKind::Local),
         AccountDescriptor::Ledger { .. } => Some(wc::EoaKind::Ledger),
         AccountDescriptor::Trezor { .. } => Some(wc::EoaKind::Trezor),
-        AccountDescriptor::ViewOnly { .. } => None,
+        // A security-key account is a contract: it has no EOA signature to give a dapp.
+        AccountDescriptor::ViewOnly { .. } | AccountDescriptor::SecurityKey { .. } => None,
     }
 }
 

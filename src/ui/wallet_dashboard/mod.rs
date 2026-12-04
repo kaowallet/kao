@@ -1973,7 +1973,10 @@ impl WalletScreen {
     /// is ever built for a signer that can't sign).
     fn build_eoa_context(&self) -> Result<SignerContext, String> {
         let desc = self.active_signer_descriptor();
-        if matches!(desc, AccountDescriptor::ViewOnly { .. }) {
+        if desc.is_security_key() {
+            return Err("a security-key account can't sign this yet".to_string());
+        }
+        if !desc.can_sign() {
             return Err("this account is watch-only and can't sign".to_string());
         }
         // The active EOA's address — exactly what `order_owner()` returned for the
@@ -11384,7 +11387,7 @@ fn signable_owners_of(
         .iter()
         .filter_map(|&idx| {
             let desc = accounts.get(idx as usize)?;
-            if matches!(desc, AccountDescriptor::ViewOnly { .. }) {
+            if !desc.can_sign() {
                 return None;
             }
             Some((account_address(desc)?, desc.clone()))

@@ -93,6 +93,7 @@ impl ContactsView {
                 AccountDescriptor::Ledger { .. } => "Ledger",
                 AccountDescriptor::Trezor { .. } => "Trezor",
                 AccountDescriptor::ViewOnly { .. } => "View only",
+                AccountDescriptor::SecurityKey { .. } => "Security key",
             };
             entries.push(PickerEntry {
                 name: acc.display_name(idx),
@@ -377,6 +378,12 @@ impl SendPane {
                 }
                 Some(AccountDescriptor::ViewOnly { .. }) => {
                     unsupported_owner_kinds.push("View only")
+                }
+                // A smart account, not an EOA: it can't produce an owner's
+                // ECDSA signature. Nothing links one as a Safe signer; this
+                // only keeps a hand-edited wallet from being offered to sign.
+                Some(AccountDescriptor::SecurityKey { .. }) => {
+                    unsupported_owner_kinds.push("Security key")
                 }
                 None => {}
             }

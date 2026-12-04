@@ -37,7 +37,10 @@ pub trait Account: std::fmt::Debug {
 }
 
 /// The account implementations a user can choose between.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Stored in the wallet file as postcard, which numbers variants by position: append new ones,
+/// never reorder or remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Implementation {
     /// ZeroDev Kernel v3.3.
     Kernel,

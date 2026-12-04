@@ -169,6 +169,33 @@ pub enum AccountDescriptor {
         name: Option<String>,
         address: [u8; 20],
     },
+    /// An ERC-4337 smart account owned by a FIDO2 security key (see
+    /// `crate::aa`). Not an EOA: it has no secp256k1 key, can't sign a
+    /// transaction or a message the way the variants above do, and can't own
+    /// a Safe. Everything written for EOAs treats it as it treats a view-only
+    /// account; sending goes through user operations instead.
+    ///
+    /// Appended last: accounts are stored as postcard, which numbers variants
+    /// by position.
+    SecurityKey {
+        name: Option<String>,
+        /// Which contract implementation the account is. Fixed at creation:
+        /// the same key has a different address under each.
+        implementation: crate::aa::account::Implementation,
+        /// Distinguishes several accounts on the same credential.
+        index: u32,
+        /// The credential's P-256 public key, big-endian coordinates.
+        public_key_x: [u8; 32],
+        public_key_y: [u8; 32],
+        /// The credential id the key returned at creation, needed to ask it
+        /// to sign.
+        credential_id: Vec<u8>,
+        /// The account's address as derived at creation. Stored rather than
+        /// re-derived so the address the user funded is the one shown, and a
+        /// derivation that ever disagrees with it is an error at signing
+        /// time (`security_key_account_of`) instead of a silent move.
+        address: [u8; 20],
+    },
 }
 
 impl AccountDescriptor {
@@ -180,7 +207,8 @@ impl AccountDescriptor {
             AccountDescriptor::Local { name, .. }
             | AccountDescriptor::Ledger { name, .. }
             | AccountDescriptor::Trezor { name, .. }
-            | AccountDescriptor::ViewOnly { name, .. } => name.as_deref(),
+            | AccountDescriptor::ViewOnly { name, .. }
+            | AccountDescriptor::SecurityKey { name, .. } => name.as_deref(),
         }
     }
 
@@ -200,7 +228,8 @@ impl AccountDescriptor {
             AccountDescriptor::Local { name, .. }
             | AccountDescriptor::Ledger { name, .. }
             | AccountDescriptor::Trezor { name, .. }
-            | AccountDescriptor::ViewOnly { name, .. } => name,
+            | AccountDescriptor::ViewOnly { name, .. }
+            | AccountDescriptor::SecurityKey { name, .. } => name,
         };
         *slot = cleaned;
     }
@@ -214,11 +243,23 @@ impl AccountDescriptor {
         }
     }
 
-    /// Whether this account holds (or reaches, via a device) a key that can
-    /// sign: `Local`, `Ledger` and `Trezor` do, `ViewOnly` never does. Only
-    /// these may be linked as a Safe signer.
+    /// Whether this account holds (or reaches, via a device) an EOA key that
+    /// can sign: `Local`, `Ledger` and `Trezor` do, `ViewOnly` never does.
+    /// Only these may be linked as a Safe signer. A `SecurityKey` account
+    /// signs user operations with a P-256 key, which is none of the things
+    /// callers of this mean, so it is `false` too.
     pub fn can_sign(&self) -> bool {
-        !matches!(self, AccountDescriptor::ViewOnly { .. })
+        matches!(
+            self,
+            AccountDescriptor::Local { .. }
+                | AccountDescriptor::Ledger { .. }
+                | AccountDescriptor::Trezor { .. }
+        )
+    }
+
+    /// Whether this is an ERC-4337 account owned by a security key.
+    pub fn is_security_key(&self) -> bool {
+        matches!(self, AccountDescriptor::SecurityKey { .. })
     }
 }
 
@@ -859,7 +900,8 @@ pub fn account_address(account: &AccountDescriptor) -> Option<Address> {
         }
         AccountDescriptor::Ledger { address, .. }
         | AccountDescriptor::Trezor { address, .. }
-        | AccountDescriptor::ViewOnly { address, .. } => Some(Address::from(*address)),
+        | AccountDescriptor::ViewOnly { address, .. }
+        | AccountDescriptor::SecurityKey { address, .. } => Some(Address::from(*address)),
     }
 }
 
@@ -1303,6 +1345,9 @@ pub async fn build_owner_signer(desc: &AccountDescriptor) -> Result<KaoSigner, S
         AccountDescriptor::ViewOnly { .. } => {
             Err("view-only account has no signing key".to_string())
         }
+        AccountDescriptor::SecurityKey { .. } => {
+            Err("a security-key account cannot sign as an owner".to_string())
+        }
     }
 }
 
@@ -1469,6 +1514,75 @@ pub fn local_account(signer: &PrivateKeySigner) -> AccountDescriptor {
     }
 }
 
+/// Build the descriptor of a new security-key account: `key` under
+/// `implementation`, with the address that implementation derives for it.
+#[allow(
+    dead_code,
+    reason = "called by the account-creation flow, which is not built yet"
+)]
+pub fn security_key_account(
+    implementation: crate::aa::account::Implementation,
+    index: u32,
+    key: crate::aa::zerodev::WebAuthnKey,
+) -> Result<AccountDescriptor, crate::aa::AaError> {
+    let account = implementation.account(key.clone(), alloy::primitives::U256::from(index))?;
+    Ok(AccountDescriptor::SecurityKey {
+        name: None,
+        implementation,
+        index,
+        public_key_x: key.x.to_be_bytes(),
+        public_key_y: key.y.to_be_bytes(),
+        credential_id: key.credential_id.to_vec(),
+        address: account.address().into_array(),
+    })
+}
+
+/// The ERC-4337 account behind a `SecurityKey` descriptor, or `None` for any
+/// other kind.
+///
+/// Fails if the address derived now differs from the one stored at creation.
+/// That can only mean the derivation changed since, and an operation built
+/// from it would be for a different account than the one the user sees and
+/// funded, so nothing may be signed.
+#[allow(
+    dead_code,
+    reason = "called by the user-operation send flow, which is not built yet"
+)]
+pub fn security_key_account_of(
+    desc: &AccountDescriptor,
+) -> Option<Result<Box<dyn crate::aa::account::Account>, crate::aa::AaError>> {
+    let AccountDescriptor::SecurityKey {
+        implementation,
+        index,
+        public_key_x,
+        public_key_y,
+        credential_id,
+        address,
+        ..
+    } = desc
+    else {
+        return None;
+    };
+    let key = crate::aa::zerodev::WebAuthnKey {
+        x: alloy::primitives::U256::from_be_bytes(*public_key_x),
+        y: alloy::primitives::U256::from_be_bytes(*public_key_y),
+        credential_id: credential_id.clone().into(),
+    };
+    Some(
+        implementation
+            .account(key, alloy::primitives::U256::from(*index))
+            .and_then(|account| {
+                if account.address() == Address::from(*address) {
+                    Ok(account)
+                } else {
+                    Err(crate::aa::AaError::Mismatch(
+                        "this account's stored address no longer matches its security key".into(),
+                    ))
+                }
+            }),
+    )
+}
+
 /// Convenience: build a `ViewOnly` account descriptor from an address.
 pub fn view_only_account(address: Address) -> AccountDescriptor {
     AccountDescriptor::ViewOnly {
@@ -1505,6 +1619,133 @@ pub fn account_short_address(account: &AccountDescriptor) -> String {
 mod tests {
     use super::*;
     use alloy::primitives::U256;
+
+    /// The key of the mainnet-fork runs in `crate::aa` (see `aa::zerodev::tests::fork_key`).
+    fn fork_webauthn_key() -> crate::aa::zerodev::WebAuthnKey {
+        use alloy::primitives::{bytes, uint};
+        crate::aa::zerodev::WebAuthnKey {
+            x: uint!(0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256),
+            y: uint!(0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256),
+            credential_id: bytes!(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            ),
+        }
+    }
+
+    /// A security-key descriptor carries the address its implementation derives: the ones the
+    /// fork runs deployed to.
+    #[test]
+    fn security_key_account_stores_the_implementations_address() {
+        use crate::aa::account::Implementation;
+        use alloy::primitives::address;
+        for (implementation, want) in [
+            (
+                Implementation::Kernel,
+                address!("0x5fD897f9C689885D3e21b812Dda1BcE23f41Ebf3"),
+            ),
+            (
+                Implementation::Nexus,
+                address!("0xD85cd3198598ddaADD34d3c78F0D18a7C3B072C2"),
+            ),
+        ] {
+            let desc = security_key_account(implementation, 0, fork_webauthn_key()).unwrap();
+            assert_eq!(account_address(&desc), Some(want));
+            let account = security_key_account_of(&desc).unwrap().unwrap();
+            assert_eq!(account.address(), want);
+            assert_eq!(account.implementation(), implementation);
+            assert_eq!(account.key(), &fork_webauthn_key());
+        }
+        // Another index is another account on the same key.
+        let zero = security_key_account(Implementation::Kernel, 0, fork_webauthn_key()).unwrap();
+        let one = security_key_account(Implementation::Kernel, 1, fork_webauthn_key()).unwrap();
+        assert_ne!(account_address(&zero), account_address(&one));
+    }
+
+    /// Any stored field that no longer derives the stored address stops the account from being
+    /// used, rather than quietly becoming a different account.
+    #[test]
+    fn security_key_account_refuses_a_stored_address_it_cannot_derive() {
+        use crate::aa::account::Implementation;
+        let good = security_key_account(Implementation::Kernel, 0, fork_webauthn_key()).unwrap();
+        let edits: [fn(&mut AccountDescriptor); 5] = [
+            |d| {
+                if let AccountDescriptor::SecurityKey { address, .. } = d {
+                    address[19] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { index, .. } = d {
+                    *index += 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { implementation, .. } = d {
+                    *implementation = Implementation::Nexus;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { public_key_x, .. } = d {
+                    public_key_x[31] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { credential_id, .. } = d {
+                    credential_id.push(0);
+                }
+            },
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert!(
+                matches!(
+                    security_key_account_of(&bad),
+                    Some(Err(crate::aa::AaError::Mismatch(_)))
+                ),
+                "edit {i}"
+            );
+        }
+        assert!(security_key_account_of(&view_only_account(Address::ZERO)).is_none());
+    }
+
+    /// A security-key account is not an EOA signer anywhere EOA signers are asked for.
+    #[tokio::test]
+    async fn security_key_account_is_not_an_eoa_signer() {
+        let mut desc = security_key_account(
+            crate::aa::account::Implementation::Nexus,
+            0,
+            fork_webauthn_key(),
+        )
+        .unwrap();
+        assert!(!desc.can_sign());
+        assert!(desc.is_security_key());
+        assert!(build_owner_signer(&desc).await.is_err());
+        assert_eq!(desc.display_name(2), "Account 3");
+        desc.set_name(Some("  Key  ".into()));
+        assert_eq!(desc.name(), Some("Key"));
+    }
+
+    /// Accounts are stored as postcard, which writes a variant as its position. The existing
+    /// kinds must keep theirs, and the new one must be the next.
+    #[test]
+    fn account_variant_numbers_are_stable_on_disk() {
+        let first_byte = |d: &AccountDescriptor| postcard::to_stdvec(d).unwrap()[0];
+        assert_eq!(
+            first_byte(&AccountDescriptor::Local {
+                name: None,
+                key_bytes: SecretKeyBytes::new([1; 32]),
+            }),
+            0
+        );
+        assert_eq!(first_byte(&view_only_account(Address::ZERO)), 3);
+        let key =
+            |implementation| security_key_account(implementation, 0, fork_webauthn_key()).unwrap();
+        let kernel = postcard::to_stdvec(&key(crate::aa::account::Implementation::Kernel)).unwrap();
+        let nexus = postcard::to_stdvec(&key(crate::aa::account::Implementation::Nexus)).unwrap();
+        // variant 4, name None (0), then the implementation's own number.
+        assert_eq!(kernel[..3], [4, 0, 0]);
+        assert_eq!(nexus[..3], [4, 0, 1]);
+    }
 
     /// Which EIP-712 failures leave a personal-message signature of the same hash as a silent
     /// fallback (nothing was shown), which mean the device showed the prompt and refused it, and

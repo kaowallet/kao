@@ -91,6 +91,7 @@ enum Kind {
     Ledger,
     Trezor,
     ViewOnly,
+    SecurityKey,
 }
 
 impl Kind {
@@ -100,6 +101,7 @@ impl Kind {
             AccountDescriptor::Ledger { .. } => Kind::Ledger,
             AccountDescriptor::Trezor { .. } => Kind::Trezor,
             AccountDescriptor::ViewOnly { .. } => Kind::ViewOnly,
+            AccountDescriptor::SecurityKey { .. } => Kind::SecurityKey,
         }
     }
 
@@ -109,6 +111,7 @@ impl Kind {
             Kind::Ledger => "Ledger",
             Kind::Trezor => "Trezor",
             Kind::ViewOnly => "View only",
+            Kind::SecurityKey => "Security key",
         }
     }
 
@@ -136,6 +139,14 @@ impl Kind {
             ),
             Kind::ViewOnly => (
                 "Kao only watches this address — you can add it again any time.",
+                "Remove",
+            ),
+            // The credential survives on the key, but Kao holds the only
+            // record of which account it belongs to and has no way yet to
+            // read that back from the key. Say so rather than promise a
+            // re-add that doesn't exist.
+            Kind::SecurityKey => (
+                "The credential stays on your security key, but Kao can't yet add                  this account back from it. Removing it while it holds funds can                  leave them out of reach.",
                 "Remove",
             ),
         }
@@ -893,6 +904,10 @@ mod tests {
         }
         let (watch_says, _) = Kind::ViewOnly.removal_terms();
         assert!(watch_says.contains("add it again"));
+        // No re-add exists for a security-key account, so none is promised.
+        let (key_says, _) = Kind::SecurityKey.removal_terms();
+        assert!(key_says.contains("can't yet add"));
+        assert!(!key_says.contains("any time"));
     }
 
     #[test]

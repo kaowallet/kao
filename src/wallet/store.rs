@@ -2179,6 +2179,51 @@ mod tests {
         assert_eq!(mode, 0o600, "expected 0o600, got 0o{mode:o}");
     }
 
+    /// A security-key account survives a save and load with every field intact, beside the
+    /// kinds that were there before it.
+    #[test]
+    fn security_key_account_round_trips() {
+        use alloy::primitives::{bytes, uint};
+        let key = crate::aa::zerodev::WebAuthnKey {
+            x: uint!(0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256),
+            y: uint!(0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256),
+            credential_id: bytes!("000102030405060708090a0b0c0d0e0f"),
+        };
+        let mut account =
+            crate::wallet::security_key_account(crate::aa::account::Implementation::Nexus, 7, key)
+                .unwrap();
+        account.set_name(Some("YubiKey".into()));
+        let mut desc = WalletDescriptor::single(AccountDescriptor::Local {
+            name: None,
+            key_bytes: crate::wallet::SecretKeyBytes::new([0x42; 32]),
+        });
+        desc.accounts.push(account.clone());
+        desc.active_index = 1;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        save_to(&path, &desc, &pw("pw")).unwrap();
+        let loaded = load_from(&path, &pw("pw")).unwrap();
+
+        assert_eq!(loaded.accounts.len(), 2);
+        assert_eq!(loaded.active_index, 1);
+        assert!(matches!(
+            loaded.accounts[0],
+            AccountDescriptor::Local { .. }
+        ));
+        assert_eq!(
+            postcard::to_stdvec(&loaded.accounts[1]).unwrap(),
+            postcard::to_stdvec(&account).unwrap()
+        );
+        let restored = crate::wallet::security_key_account_of(&loaded.accounts[1])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Some(restored.address()),
+            crate::wallet::account_address(&account)
+        );
+    }
+
     #[test]
     fn load_returns_not_found_for_missing_file() {
         // Loading a nonexistent wallet file must surface `WalletError::NotFound`

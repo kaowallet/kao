@@ -1070,7 +1070,8 @@ impl App {
             }
             AccountDescriptor::Ledger { address, .. }
             | AccountDescriptor::Trezor { address, .. }
-            | AccountDescriptor::ViewOnly { address, .. } => {
+            | AccountDescriptor::ViewOnly { address, .. }
+            | AccountDescriptor::SecurityKey { address, .. } => {
                 let addr = alloy::primitives::Address::from(address);
                 self.enter_dashboard(KaoSigner::ViewOnly(addr), initial_nav)
             }
@@ -1616,7 +1617,7 @@ impl App {
                                 account_idx: idx as u32,
                                 address: addr,
                                 label: acc.display_name(idx),
-                                view_only: matches!(acc, AccountDescriptor::ViewOnly { .. }),
+                                view_only: !acc.can_sign(),
                             }
                         })
                     })

@@ -2080,4 +2080,194 @@ mod tests {
         assert!(p.loaded_detail().is_none());
         assert_eq!(p.error.as_deref(), Some("offline"));
     }
+
+    #[test]
+    fn busy_blocks_action_presses_until_the_result_lands() {
+        let state = SafeTxState::AwaitingConfirmations {
+            have: 1,
+            required: 2,
+        };
+        let mut p = pane(vec![owner(0x22)], true, state);
+        p.set_detail(Ok(detail(state, vec![owner(0x11)])));
+        assert_eq!(p.action_availability(), (true, false, true));
+
+        p.mark_busy();
+        assert!(
+            p.update(Message::Confirm).1.is_none(),
+            "a second Confirm must not queue another signature while one is in flight",
+        );
+        assert!(
+            p.update(Message::Reject).1.is_none(),
+            "Reject must stay disabled while an action is in flight",
+        );
+
+        // Clearing busy makes the same press actionable again.
+        p.set_action_result(Ok("Confirmed".to_string()));
+        assert!(matches!(
+            p.update(Message::Confirm).1,
+            Some(Outcome::Confirm)
+        ));
+
+        // Execute has its own guard: ready to execute, local payer, busy.
+        let ready = SafeTxState::AwaitingExecution {
+            required: 2,
+            is_next: true,
+        };
+        let mut exec = pane(vec![owner(0x11)], true, ready);
+        exec.set_detail(Ok(detail(ready, vec![owner(0x11), owner(0x22)])));
+        assert_eq!(exec.action_availability(), (false, true, true));
+        exec.mark_busy();
+        assert!(
+            exec.update(Message::Execute).1.is_none(),
+            "a double-tap must not broadcast a second execTransaction",
+        );
+        exec.set_action_result(Err("rpc lost".to_string()));
+        assert!(matches!(
+            exec.update(Message::Execute).1,
+            Some(Outcome::Execute)
+        ));
+    }
+
+    #[test]
+    fn an_already_signed_owner_can_reject_but_has_nothing_to_confirm() {
+        let state = SafeTxState::AwaitingConfirmations {
+            have: 1,
+            required: 2,
+        };
+        let mut p = pane(vec![owner(0x11)], true, state);
+        p.set_detail(Ok(detail(state, vec![owner(0x11)])));
+
+        assert!(p.unsigned_signable().is_empty());
+        assert_eq!(p.signable_owner(), Some(owner(0x11)));
+        assert_eq!(
+            p.action_availability(),
+            (false, false, true),
+            "Confirm needs an unsigned signable owner; Reject only needs a signer",
+        );
+        assert!(p.update(Message::Confirm).1.is_none());
+        assert!(matches!(p.update(Message::Reject).1, Some(Outcome::Reject)));
+    }
+
+    #[test]
+    fn sim_retry_rows_follow_landed_stale_results_and_exec_applicability() {
+        let state = SafeTxState::AwaitingConfirmations {
+            have: 1,
+            required: 2,
+        };
+        let mut p = pane(vec![owner(0x11)], true, state);
+        assert!(!p.sims_retryable(), "no detail means nothing has run");
+
+        p.set_detail(Ok(detail(state, vec![owner(0x11)])));
+        assert!(!p.sims_retryable(), "results still in flight");
+
+        assert!(!p.set_inner_sim(ok_sim()));
+        assert!(
+            !p.sims_retryable(),
+            "a verified success is the one result not worth re-running",
+        );
+
+        assert!(p.set_inner_sim(unverified_ok_sim()));
+        assert!(
+            p.sims_retryable(),
+            "an unverified success warrants a verified re-run",
+        );
+
+        p.set_inner_sim(revert_sim());
+        assert!(
+            p.sims_retryable(),
+            "a revert may be stale state, so it stays retryable",
+        );
+
+        p.set_inner_sim(SimulationResult::unavailable());
+        assert!(
+            p.sims_retryable(),
+            "an unavailable sim has no result to trust, so it stays retryable",
+        );
+
+        // Delegatecall skips the inner sim; a stored result must not
+        // resurrect the retry row for a preview that cannot be shown.
+        let mut delegatecall = detail(state, vec![owner(0x11)]);
+        delegatecall.tx.operation = 1;
+        let mut d = pane(vec![owner(0x11)], true, state);
+        d.set_detail(Ok(delegatecall));
+        d.set_inner_sim(revert_sim());
+        assert!(!d.sims_retryable());
+
+        // The exec-time row only applies next-up with a local gas payer.
+        let ready = SafeTxState::AwaitingExecution {
+            required: 2,
+            is_next: true,
+        };
+        let mut exec = pane(vec![owner(0x11)], true, ready);
+        exec.set_detail(Ok(detail(ready, vec![owner(0x11), owner(0x22)])));
+        assert!(exec.exec_sim_applicable());
+        assert!(!exec.sims_retryable(), "exec result still in flight");
+        exec.set_exec_sim(revert_sim());
+        assert!(exec.sims_retryable());
+
+        let queued = SafeTxState::AwaitingExecution {
+            required: 2,
+            is_next: false,
+        };
+        let mut blocked = pane(vec![owner(0x11)], true, queued);
+        blocked.set_detail(Ok(detail(queued, vec![owner(0x11), owner(0x22)])));
+        assert!(!blocked.exec_sim_applicable());
+        blocked.set_exec_sim(revert_sim());
+        assert!(
+            !blocked.sims_retryable(),
+            "no exec row is shown for a non-next tx, so there is nothing to retry",
+        );
+
+        let mut watch_only = pane(vec![owner(0x11)], false, ready);
+        watch_only.set_detail(Ok(detail(ready, vec![owner(0x11), owner(0x22)])));
+        assert!(
+            !watch_only.exec_sim_applicable(),
+            "without a local gas payer there is no exec preflight",
+        );
+    }
+
+    #[test]
+    fn loading_and_error_rows_hide_actions_until_detail_lands() {
+        use crate::ui::kao_theme::ThemeKind;
+        use iced_test::simulator;
+
+        let state = SafeTxState::AwaitingConfirmations {
+            have: 1,
+            required: 2,
+        };
+        let mut p = pane(vec![owner(0x11), owner(0x22)], true, state);
+        let theme = KaoTheme::for_kind(ThemeKind::Petal);
+
+        {
+            let mut ui = simulator(p.view(theme, &[], 1.0));
+            assert!(ui.find("Loading signatures…").is_ok());
+            assert!(ui.find("Waiting for transaction detail…").is_ok());
+            for action in ["Confirm", "Execute", "Reject"] {
+                assert!(
+                    ui.find(action).is_err(),
+                    "no {action} button before the detail is loaded",
+                );
+            }
+        }
+
+        p.set_detail(Err("offline".to_string()));
+        {
+            let mut ui = simulator(p.view(theme, &[], 1.0));
+            assert!(ui.find("offline").is_ok());
+            assert!(ui.find("Loading signatures…").is_err());
+            assert!(ui.find("Confirm").is_err());
+            assert!(ui.find("Reject").is_err());
+        }
+
+        p.set_detail(Ok(detail(state, vec![owner(0x11)])));
+        {
+            let mut ui = simulator(p.view(theme, &[], 1.0));
+            assert!(ui.find("OWNERS (1 of 2)").is_ok());
+            assert!(ui.find("0x1111…1111 (you)").is_ok());
+            assert!(ui.find("0x2222…2222 (you)").is_ok());
+            assert!(ui.find("Confirm").is_ok());
+            assert!(ui.find("Reject").is_ok());
+            assert!(ui.find("Execute").is_err());
+        }
+    }
 }

@@ -3459,4 +3459,177 @@ mod tests {
             .to_lowercase();
         assert!(all.contains("095ea7b3") && all.contains("badbad"), "{all}");
     }
+
+    /// Once a review has broadcast, there is nothing left to confirm: Confirm is
+    /// inert, the button says so, and the only remaining action is to close the
+    /// window (not "Cancel", which would claim a transaction can be recalled).
+    #[test]
+    fn broadcast_latch_disables_confirm_and_only_offers_close() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint);
+        let mut r = ready(cow_cancel());
+        r.broadcast = Some(B256::repeat_byte(0xBE));
+        // Even fully armed and unblocked, the latch wins.
+        r.armed_at = Some(Instant::now() - ARMING_DELAY - Duration::from_secs(1));
+        assert!(!confirm_enabled(&r, Instant::now()));
+
+        let texts = super::super::test_support::texts(view(t, &r, 1.0));
+        assert!(texts.iter().any(|s| s == "Already broadcast"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Close"), "{texts:?}");
+        assert!(!texts.iter().any(|s| s == "Confirm & sign"), "{texts:?}");
+        assert!(!texts.iter().any(|s| s == "Cancel"), "{texts:?}");
+
+        let published =
+            super::super::test_support::click_text(view(t, &r, 1.0), "Already broadcast");
+        assert!(
+            !published.iter().any(|m| matches!(m, Message::Confirm)),
+            "a second Confirm would sign and broadcast the stale batch again"
+        );
+        let published = super::super::test_support::click_text(view(t, &r, 1.0), "Close");
+        assert!(
+            published.iter().any(|m| matches!(m, Message::Cancel)),
+            "Close must dismiss the overlay"
+        );
+    }
+
+    /// A step-level block (e.g. a Send with too little ETH for gas) disables
+    /// Confirm while the secondary action that signs nothing ("Re-check") stays
+    /// live — but still waits for prepare and the arming window like Confirm.
+    #[test]
+    fn secondary_unblocked_survives_a_confirm_block_but_not_prepare_or_arming() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint);
+        let mut r = ready(cow_cancel());
+        r.confirm_disabled = true;
+        r.confirm_label = Some("Need ETH for gas".into());
+        r.secondary_label = Some("Re-check".into());
+        r.secondary_unblocked = true;
+        let now = Instant::now();
+        assert!(!confirm_enabled(&r, now));
+        assert!(secondary_enabled(&r, now));
+
+        let texts = super::super::test_support::texts(view(t, &r, 1.0));
+        assert!(texts.iter().any(|s| s == "Need ETH for gas"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Re-check"), "{texts:?}");
+        assert!(!texts.iter().any(|s| s == "Confirm & sign"), "{texts:?}");
+        let published = super::super::test_support::click_text(view(t, &r, 1.0), "Re-check");
+        assert!(
+            published.iter().any(|m| matches!(m, Message::Secondary)),
+            "the unblocked retry must remain clickable"
+        );
+
+        // The exemption is only from `confirm_disabled`: a normal secondary dies
+        // with Confirm on that block, and even an unblocked one waits for legs.
+        r.secondary_unblocked = false;
+        assert!(!secondary_enabled(&r, now));
+        let published = super::super::test_support::click_text(view(t, &r, 1.0), "Re-check");
+        assert!(!published.iter().any(|m| matches!(m, Message::Secondary)));
+
+        r.secondary_unblocked = true;
+        r.legs_loading = true;
+        assert!(!secondary_enabled(&r, now));
+        r.legs_loading = false;
+        r.armed_at = Some(now);
+        assert!(!secondary_enabled(&r, now), "arming gates Secondary too");
+        assert!(secondary_enabled(&r, now + ARMING_DELAY));
+    }
+
+    fn safe_exec_review(inner_to: Address, operation: u8) -> SafeExecReview {
+        let d = Eip712Digests::from_parts(B256::repeat_byte(0xB1), B256::repeat_byte(0xB2));
+        SafeExecReview {
+            safe: Address::repeat_byte(0x5A),
+            nonce: 3,
+            threshold: 2,
+            owner_count: 3,
+            safe_tx_hash: d.digest,
+            eip712: d,
+            inner: Box::new(ReviewLeg {
+                to: inner_to,
+                ..leg_with(Bytes::new())
+            }),
+            operation,
+            guard: None,
+            onchain_nonce: 3,
+            preflight: None,
+            executor: None,
+        }
+    }
+
+    fn safe_exec_text(inner_to: Address, operation: u8) -> String {
+        rendered(
+            &SignStep::SafeExec(safe_exec_review(inner_to, operation)),
+            false,
+        )
+        .join("\n")
+    }
+
+    /// The Safe operation byte leads the warning: a delegatecall to a canonical
+    /// MultiSend library is named as the expected shape, any other delegatecall
+    /// target is called out as unknown code, and a byte that isn't CALL or
+    /// DELEGATECALL is malformed rather than silently rendered as a call.
+    #[test]
+    fn safe_operation_warnings_distinguish_canonical_unknown_and_malformed() {
+        use crate::txbuilder::multisend::MULTISEND_CALL_ONLY_1_3_0;
+
+        let canonical = safe_exec_text(MULTISEND_CALL_ONLY_1_3_0, 1);
+        assert!(canonical.contains("1 (delegatecall)"), "{canonical}");
+        assert!(canonical.contains("⚠ DELEGATECALL"), "{canonical}");
+        assert!(
+            canonical.contains("canonical Safe MultiSendCallOnly 1.3.0 library"),
+            "{canonical}"
+        );
+
+        let unknown = safe_exec_text(Address::repeat_byte(0x77), 1);
+        assert!(unknown.contains("⚠ DELEGATECALL"), "{unknown}");
+        assert!(
+            unknown.contains("NOT a canonical Safe MultiSend library"),
+            "{unknown}"
+        );
+
+        let malformed = safe_exec_text(Address::repeat_byte(0x77), 2);
+        assert!(malformed.contains("2 (unknown)"), "{malformed}");
+        assert!(malformed.contains("⚠ MALFORMED OPERATION"), "{malformed}");
+        assert!(
+            malformed.contains("neither CALL (0) nor DELEGATECALL (1)"),
+            "{malformed}"
+        );
+    }
+
+    /// A failed signing attempt can leave the review up for a retry. It must
+    /// clear the in-flight ceremony, keep the error visible, and (when asked)
+    /// re-arm Confirm so a click already travelling can't land on the now-live
+    /// button. `rearm = false` preserves the existing arming state instead.
+    #[test]
+    fn back_to_review_clears_signing_and_rearms_confirm() {
+        let mut r = ready(cow_cancel());
+        r.signing_since = Some(Instant::now());
+        r.signing_progress = Some(SigningKind::Eip7702Revoke);
+        assert_eq!(r.phase(), "signing");
+
+        r.back_to_review("broadcast failed".into(), true);
+        assert_eq!(r.phase(), "confirm");
+        assert_eq!(r.error.as_deref(), Some("broadcast failed"));
+        assert!(r.signing_since.is_none());
+        assert!(r.signing_progress.is_none());
+        let now = Instant::now();
+        assert!(
+            !r.confirm_ready(now),
+            "the rearm window is measured from now"
+        );
+        assert!(
+            r.arming(now),
+            "Confirm must be inert for a fresh ARMING_DELAY"
+        );
+        assert!(!confirm_enabled(&r, now));
+        assert!(confirm_enabled(&r, now + ARMING_DELAY));
+
+        // Not re-arming keeps the previous deadline: if it already elapsed,
+        // Confirm is live again immediately.
+        let old = now - ARMING_DELAY - Duration::from_secs(1);
+        r.armed_at = Some(old);
+        r.signing_since = Some(now);
+        r.back_to_review("still failing".into(), false);
+        assert_eq!(r.armed_at, Some(old));
+        assert_eq!(r.error.as_deref(), Some("still failing"));
+        assert!(r.confirm_ready(Instant::now()));
+        assert!(!r.arming(Instant::now()));
+    }
 }

@@ -22129,4 +22129,136 @@ mod tests {
             assert_eq!(book.iter().next().expect("saved contact").name, "Bob");
         }
     }
+
+    // ── Coordinator state across nav / modal transitions ───────────────────
+
+    fn escape_key() -> iced::keyboard::Event {
+        iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn leaving_settings_resets_the_open_category_to_root() {
+        let mut s = screen_with_key();
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        let _ = s.update(Message::OpenAppearanceSettings);
+        assert_eq!(s.settings_pane.name(), "Appearance");
+
+        let _ = s.update(Message::SelectNav(Nav::Home));
+        assert_eq!(
+            s.settings_pane.name(),
+            "Root",
+            "leaving Settings must drop the deep pane",
+        );
+
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        assert_eq!(
+            s.settings_pane.name(),
+            "Root",
+            "coming back must land on the Settings root, not the abandoned category",
+        );
+    }
+
+    #[test]
+    fn leaving_the_contacts_form_abandons_the_parked_send_draft() {
+        let mut s = screen_with_key();
+        let recipient = addr(0x77);
+        let _ = s.update(Message::OpenSend);
+        let _ = s.update(Message::Send(send::Message::SetTo(format!(
+            "{recipient:#x}"
+        ))));
+        let _ = s.update(Message::OpenContactsPaneWith {
+            address: recipient,
+            ens: None,
+        });
+        assert_eq!(s.nav, Nav::Settings);
+        assert!(s.send_contact_return.is_some(), "Send draft is parked");
+        assert!(matches!(s.modal, Modal::None));
+
+        // Another nav tab is a final answer: the parked draft is dropped, so it
+        // can't reappear long after the user left the form.
+        let _ = s.update(Message::SelectNav(Nav::Home));
+        assert!(s.send_contact_return.is_none());
+        assert!(matches!(s.modal, Modal::None));
+
+        // Reopening Contacts from Settings is now an ordinary visit; Back must
+        // close to the root instead of resurrecting the abandoned Send modal.
+        let _ = s.update(Message::SelectNav(Nav::Settings));
+        let _ = s.update(Message::OpenContactsSettings);
+        assert_eq!(s.settings_pane.name(), "Contacts");
+        let (_, outcome) = s.update(Message::Contacts(contacts_settings::Message::Back));
+        assert!(outcome.is_none());
+        assert_eq!(s.settings_pane.name(), "Root");
+        assert_eq!(s.nav, Nav::Settings);
+        assert!(
+            matches!(s.modal, Modal::None),
+            "no stale Send modal may reappear",
+        );
+    }
+
+    #[test]
+    fn escaping_a_send_review_keeps_the_send_draft_open() {
+        let mut s = screen_with_key();
+        s.portfolio = vec![token("ETH", Chain::Mainnet)];
+        s.portfolio[0].balance_raw = U256::from(10u128.pow(18));
+        let recipient = addr(0x77);
+
+        let _ = s.update(Message::OpenSend);
+        let _ = s.update(Message::Send(send::Message::SetTo(format!(
+            "{recipient:#x}"
+        ))));
+        let _ = s.update(Message::Send(send::Message::SetAmount("0.25".into())));
+        let _ = s.update(Message::Send(send::Message::Step(1)));
+        let _ = s.update(Message::Send(send::Message::Step(2)));
+        assert!(
+            s.sign_review
+                .as_ref()
+                .is_some_and(|r| matches!(r.action, sign_review::SignAction::Send { .. })),
+            "Step(2) must open the send review over the draft",
+        );
+
+        let _ = s.update(Message::SignReview(sign_review::Message::Key(escape_key())));
+        assert!(s.sign_review.is_none(), "Esc cancels the overlay");
+
+        let Modal::Send(p) = &s.modal else {
+            panic!("the Send draft underneath the review must stay open");
+        };
+        assert_eq!(p.test_step(), 1, "the draft stays on the amount step");
+        assert_eq!(p.test_recipient(), Some(recipient));
+        assert_eq!(p.amount_str(), "0.25");
+    }
+
+    #[test]
+    fn a_modal_opened_during_a_close_animation_survives_the_stale_tick() {
+        let mut s = screen_with_key();
+        let _ = s.update(Message::OpenSend);
+        assert!(matches!(s.modal, Modal::Send(_)));
+
+        // Start the Send close, then open Receive before it settles. Opening a
+        // fresh modal restarts the chrome transition rather than inheriting the
+        // old close.
+        let _ = s.update(Message::Send(send::Message::Close));
+        assert!(
+            matches!(s.modal, Modal::Send(_)),
+            "a chrome-driven close animates out before the modal slot clears",
+        );
+        let _ = s.update(Message::OpenReceive);
+        assert!(matches!(s.modal, Modal::Receive(_)));
+
+        // The old close's deadline passes; its settling tick must not clear the
+        // modal that replaced it.
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = s.update(Message::Tick);
+        assert!(
+            matches!(s.modal, Modal::Receive(_)),
+            "a stale close-settle tick must not close the replacement modal",
+        );
+    }
 }

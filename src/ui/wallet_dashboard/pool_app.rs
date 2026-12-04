@@ -2493,6 +2493,311 @@ fn parse_amount(s: &str, decimals: u8) -> Option<U256> {
 mod tests {
     use super::*;
 
+    fn pool_info(pool: Address) -> PoolInfo {
+        PoolInfo {
+            chain: Chain::Mainnet,
+            entrypoint: Address::repeat_byte(0x11),
+            asset: Address::ZERO,
+            pool,
+            scope: privacy_pools::Field::from(1u64),
+            symbol: "ETH".into(),
+            decimals: 18,
+            is_native: true,
+            min_deposit: U256::from(1_000_000_000_000_000u64),
+            vetting_fee_bps: U256::ZERO,
+            max_relay_fee_bps: U256::from(100u64),
+            anonymity_set: 0,
+            verified: true,
+        }
+    }
+
+    /// The overview distinguishes "still discovering" (skeleton) from "discovered nothing"
+    /// (empty hint), and a pane with no identity stays on Setup instead of showing pool chrome.
+    #[test]
+    fn empty_overview_distinguishes_loading_from_no_pools() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void);
+        let mut app = PoolApp::new();
+
+        // No identity yet: Setup prompts for one and shows no overview content.
+        assert!(!app.has_identity);
+        assert_eq!(app.view, View::Setup);
+        let texts = super::super::test_support::texts(app.setup_view(t));
+        assert!(texts.iter().any(|s| s == "Create identity"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|s| s == "No pools found on this chain."),
+            "{texts:?}"
+        );
+
+        // A loaded identity lands on the overview: empty, but not "loading".
+        app.set_identity(true);
+        assert_eq!(app.view, View::Overview);
+        let texts = super::super::test_support::texts(app.overview_view(t));
+        assert!(
+            texts.iter().any(|s| s == "No pools found on this chain."),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|s| s.starts_with("Loading pools from 0xbow")),
+            "{texts:?}"
+        );
+
+        // A sync in flight with no pools yet swaps the empty hint for the skeleton.
+        app.set_syncing(true);
+        assert!(app.is_loading_pools());
+        let texts = super::super::test_support::texts(app.overview_view(t));
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.starts_with("Loading pools from 0xbow")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|s| s == "No pools found on this chain."),
+            "{texts:?}"
+        );
+
+        // Discovery landing ends the skeleton even while the sync is still finishing.
+        app.set_pools(
+            Chain::Mainnet,
+            vec![pool_info(Address::repeat_byte(0x77))],
+            vec![],
+        );
+        app.set_syncing(false);
+        assert!(!app.is_loading_pools());
+        let texts = super::super::test_support::texts(app.overview_view(t));
+        assert!(
+            !texts
+                .iter()
+                .any(|s| s.starts_with("Loading pools from 0xbow")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "ETH"), "{texts:?}");
+
+        // Leaving the app is its own outcome (the Apps coordinator owns the launcher).
+        assert!(matches!(app.update(Message::ExitApp), Some(Outcome::Close)));
+    }
+
+    /// A deposit review that can't parse a usable amount says so in the pane-wide error banner;
+    /// the next keystroke clears it, and a real amount bubbles the base-unit deposit.
+    #[test]
+    fn invalid_deposit_amount_sets_a_banner_that_the_next_input_clears() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void);
+        let mut app = PoolApp::new();
+        app.set_pools(
+            Chain::Mainnet,
+            vec![pool_info(Address::repeat_byte(0x77))],
+            vec![],
+        );
+        assert!(app.update(Message::OpenDeposit(0)).is_none());
+        assert_eq!(app.view, View::Deposit);
+
+        // Empty amount: Review can't build a deposit, so it reports why.
+        assert!(app.update(Message::DepositReview).is_none());
+        assert_eq!(app.error(), Some("Enter a valid amount"));
+        // The banner lives on the pane-level `view`, below the deposit form.
+        let texts = super::super::test_support::texts(app.view(t, &[], ContactsView::default()));
+        assert!(
+            texts.iter().any(|s| s == "Enter a valid amount"),
+            "{texts:?}"
+        );
+
+        // Zero parses but is not a deposit — and typing has cleared the old banner first.
+        assert!(app.update(Message::DepositAmount("0".into())).is_none());
+        assert!(app.error().is_none());
+        assert!(app.update(Message::DepositReview).is_none());
+        assert_eq!(app.error(), Some("Enter a valid amount"));
+
+        // A real amount bubbles the parsed base-unit value for the coordinator to clear-sign.
+        assert!(app.update(Message::DepositAmount("0.5".into())).is_none());
+        match app.update(Message::DepositReview) {
+            Some(Outcome::Deposit { info, amount }) => {
+                assert_eq!(info.pool, Address::repeat_byte(0x77));
+                assert_eq!(amount, U256::from(500_000_000_000_000_000u64));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(app.error().is_none());
+
+        // Back from the deposit form returns to the overview.
+        assert!(app.update(Message::Back).is_none());
+        assert_eq!(app.view, View::Overview);
+    }
+
+    /// "Get quote" and "Confirm & prove" stay gated on a usable recipient, a non-empty amount,
+    /// and (for confirm) a quote already in hand; once those hold they bubble the request.
+    #[test]
+    fn withdraw_quote_and_confirm_stay_gated_until_ready() {
+        let mut app = PoolApp::new();
+        let pool = Address::repeat_byte(0x77);
+        app.set_pools(Chain::Mainnet, vec![pool_info(pool)], vec![]);
+        assert!(app.update(Message::OpenWithdraw(0, 0)).is_none());
+        assert_eq!(app.view, View::Withdraw);
+
+        // Amount alone isn't enough — there's no recipient yet.
+        assert!(app.update(Message::WithdrawAmount("0.25".into())).is_none());
+        assert!(!app.can_get_quote());
+        assert!(app.update(Message::WithdrawGetQuote).is_none());
+        assert_eq!(app.error(), Some("Enter a valid recipient address or name"));
+
+        // The zero address is a burn hole, not a recipient — still gated.
+        assert!(
+            app.update(Message::WithdrawTarget(Address::ZERO.to_checksum(None)))
+                .is_none()
+        );
+        assert!(!app.can_get_quote());
+
+        // A valid typed address unlocks the quote, carrying target + base-unit amount.
+        let target = Address::from([0x11; 20]);
+        assert!(
+            app.update(Message::WithdrawTarget(target.to_checksum(None)))
+                .is_none()
+        );
+        assert!(app.can_get_quote());
+        match app.update(Message::WithdrawGetQuote) {
+            Some(Outcome::Quote(req)) => {
+                assert_eq!(req.info.pool, pool);
+                assert_eq!(req.account, 0);
+                assert_eq!(req.target, target);
+                assert_eq!(req.amount, U256::from(250_000_000_000_000_000u64));
+                assert!(
+                    req.relayer.as_deref().is_some_and(|u| !u.is_empty()),
+                    "{req:?}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(app.error().is_none());
+
+        // Confirm can't submit before the quote has landed, and Back returns to the form.
+        assert!(app.update(Message::WithdrawConfirm).is_none());
+        assert_eq!(app.view, View::Withdraw);
+
+        // A quote opens Review; Back from Review returns to Withdraw, then Confirm submits it.
+        app.set_quote(QuoteResponse {
+            base_fee_bps: "0".into(),
+            fee_bps: "10".into(),
+            fee_commitment: serde_json::Value::Null,
+        });
+        assert_eq!(app.view, View::Review);
+        assert!(app.update(Message::Back).is_none());
+        assert_eq!(app.view, View::Withdraw);
+        app.set_quote(QuoteResponse {
+            base_fee_bps: "0".into(),
+            fee_bps: "10".into(),
+            fee_commitment: serde_json::Value::Null,
+        });
+        match app.update(Message::WithdrawConfirm) {
+            Some(Outcome::Submit { req, quote }) => {
+                assert_eq!(req.target, target);
+                assert_eq!(req.amount, U256::from(250_000_000_000_000_000u64));
+                assert_eq!(quote.fee_bps, "10");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    /// The proving screen names the operation; a broadcast then shows the durable success copy,
+    /// whose hash/explorer buttons copy the right text and whose Back acts like Done (re-sync).
+    #[test]
+    fn proving_copy_and_success_actions_wire_through() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void);
+        let mut app = PoolApp::new();
+        app.set_identity(true);
+
+        app.set_proving("Proving the exit…");
+        assert_eq!(app.view, View::Proving);
+        let texts = super::super::test_support::texts(app.proving_view(t));
+        assert!(
+            texts.iter().any(|s| s == "Generating the ZK proof"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "Proving the exit…"), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("elapsed")), "{texts:?}");
+
+        let hash = "0xabc123def456abc123def456abc123def456abc123def456abc123def456abcd";
+        match app.set_submitted(PoolTxKind::Withdrawal, Some(hash.into())) {
+            Some(Outcome::Sync(Chain::Mainnet)) => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(app.view, View::Success);
+        assert!(app.proving_started.is_none());
+        let texts = super::super::test_support::texts(app.success_view(t));
+        assert!(
+            texts.iter().any(|s| s == "Withdrawal submitted"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s == &format!("TX: {}", shorten(hash))),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "Copy hash"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Copy explorer link"), "{texts:?}");
+
+        match app.update(Message::CopyTxHash) {
+            Some(Outcome::CopyText(copied)) => assert_eq!(copied, hash),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match app.update(Message::CopyExplorer) {
+            Some(Outcome::CopyText(copied)) => assert_eq!(
+                copied,
+                format!("{}/tx/{hash}", Chain::Mainnet.default_blockscout_url())
+            ),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // Esc/Back on the success screen dismisses it like Done and re-syncs the overview.
+        match app.update(Message::Back) {
+            Some(Outcome::Sync(Chain::Mainnet)) => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(app.view, View::Overview);
+        assert!(app.submitted.is_none());
+    }
+
+    /// A "100%" chip must not round the amount *above* the spendable balance: the proof would
+    /// be built for more value than the note holds. The chip formats through the 4–6 decimal
+    /// display formatter, so a full balance with more precision parses back larger.
+    #[test]
+    #[ignore = "known bug: percent chips render the amount with 4–6 display decimals, so 100% can parse back above the spendable balance"]
+    fn hundred_percent_chip_never_exceeds_the_spendable_balance() {
+        let mut app = PoolApp::new();
+        let pool = Address::repeat_byte(0x77);
+        app.set_pools(Chain::Mainnet, vec![pool_info(pool)], vec![]);
+
+        // 1.23456789 ETH: the display formatter renders this as "1.2346".
+        let balance = U256::from(1_234_567_890_000_000_000u64);
+        let label = privacy_pools::Field::from(7u64);
+        app.set_state(
+            pool,
+            PoolState {
+                accounts: vec![privacy_pools::PoolAccount {
+                    label,
+                    deposit_index: 0,
+                    deposit: privacy_pools::Commitment::new(
+                        privacy_pools::Field::from(1_234_567_890_000_000_000u64),
+                        label,
+                        privacy_pools::Field::from(11u64),
+                        privacy_pools::Field::from(22u64),
+                    ),
+                    children: vec![],
+                    ragequit: false,
+                }],
+                to_block: 0,
+            },
+        );
+
+        assert!(app.update(Message::OpenWithdraw(0, 0)).is_none());
+        assert!(app.update(Message::WithdrawPercent(100)).is_none());
+        let requested = parse_amount(&app.withdraw_amount, 18).expect("a parseable amount");
+        assert!(
+            requested <= balance,
+            "100% chip asked for {requested} ({:?}) above the spendable {balance}",
+            app.withdraw_amount
+        );
+    }
+
     /// While this session's seed load failed, Setup doesn't offer Create — it could write over an
     /// identity that is there but unread — but "Try again", which asks the coordinator to load
     /// again, and a restore from the user's own phrase: the way back from a row Kao can't read,

@@ -1200,4 +1200,132 @@ mod tests {
         assert_eq!(expiry_label(86_400 * 3, 0), "Expires in 3 days");
         assert_eq!(expiry_label(u64::from(u32::MAX) * 100, 0), "Never expires");
     }
+
+    /// "Select all" covers exactly the rows on screen, a row toggles both
+    /// ways, and "Clear" leaves Revoke inert again.
+    #[test]
+    fn select_all_and_clear_follow_the_rows() {
+        let mut a = app();
+        a.scan_mut().rows = Some(vec![row(OTHER), row(OWNER)]);
+        a.phase = Phase::Done;
+
+        a.update(Message::SelectAll);
+        let expected: HashSet<Candidate> = [row(OTHER).key(), row(OWNER).key()].into();
+        assert_eq!(a.scan().unwrap().selected, expected);
+
+        a.update(Message::Toggle(row(OTHER).key()));
+        assert_eq!(a.scan().unwrap().selected.len(), 1, "toggle removes");
+        a.update(Message::Toggle(row(OTHER).key()));
+        assert_eq!(a.scan().unwrap().selected.len(), 2, "toggle adds back");
+
+        a.update(Message::SelectNone);
+        assert!(a.scan().unwrap().selected.is_empty());
+        assert!(
+            a.update(Message::Revoke).is_none(),
+            "nothing selected, nothing to revoke"
+        );
+    }
+
+    /// A row clicked just before a re-verify replaced the list can leave a key
+    /// selected that no longer has a row. Revoke must hand over only the
+    /// selected keys still on screen, never the ghost.
+    #[test]
+    fn revoke_ignores_a_selection_with_no_row() {
+        let mut a = app();
+        a.scan_mut().rows = Some(vec![row(OWNER)]);
+        a.phase = Phase::Done;
+        a.update(Message::Toggle(FOUND));
+        assert_eq!(a.scan().unwrap().selected.len(), 1);
+        assert!(
+            a.update(Message::Revoke).is_none(),
+            "a key with no row cannot be revoked"
+        );
+
+        a.update(Message::Toggle(row(OWNER).key()));
+        match a.update(Message::Revoke) {
+            Some(Outcome::Revoke { calls, .. }) => {
+                assert_eq!(calls.len(), 1, "only the row still on screen");
+                assert_eq!(calls[0].to, TOKEN);
+                assert_eq!(calls[0].decoded_args[0].value, OWNER.to_checksum(None));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A verification truncated at [`approvals::MAX_CANDIDATES`] says how many
+    /// pairs it skipped, appended to whatever the scan already warned — here
+    /// the notice from stopping early.
+    #[test]
+    fn a_truncated_verification_appends_to_the_notice() {
+        let mut a = app();
+        let Some(Outcome::Head { seq, .. }) = a.on_open() else {
+            panic!()
+        };
+        let Some(Outcome::Logs { from, to, .. }) = a.on_head(seq, Ok(300_000)) else {
+            panic!()
+        };
+        a.on_logs(seq, from, to, Ok(vec![FOUND]));
+        let Some(Outcome::Verify { seq, .. }) = a.update(Message::Stop) else {
+            panic!()
+        };
+        a.on_verified(
+            seq,
+            Ok(Verified {
+                checked: approvals::MAX_CANDIDATES,
+                approvals: vec![row(OTHER)],
+                skipped: 7,
+            }),
+        );
+
+        let s = a.scan().unwrap();
+        assert_eq!(s.rows.as_ref().unwrap().len(), 1);
+        let notice = s.notice.as_deref().unwrap();
+        assert!(notice.contains("Stopped at block"), "{notice}");
+        assert!(notice.contains("7 more candidate pairs"), "{notice}");
+        assert!(
+            notice.contains(&approvals::MAX_CANDIDATES.to_string()),
+            "{notice}"
+        );
+    }
+
+    /// The empty result state says so; a failed verification shows its error
+    /// and keeps the cached rows behind it; Rescan clears the error; and the
+    /// Apps button asks the coordinator to close.
+    #[test]
+    fn empty_and_failed_states_render_and_back_closes() {
+        use crate::ui::kao_theme::ThemeKind;
+        use crate::ui::wallet_dashboard::test_support::{click_text, texts};
+
+        let theme = KaoTheme::for_kind(ThemeKind::Void);
+
+        let mut a = app();
+        a.scan_mut().rows = Some(Vec::new());
+        a.phase = Phase::Done;
+        let shown = texts(a.view(theme));
+        assert!(
+            shown.iter().any(|s| s == "No live approvals found"),
+            "{shown:?}"
+        );
+        let published = click_text(a.view(theme), "← Apps");
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert!(matches!(published[0], Message::Back));
+        assert!(matches!(a.update(Message::Back), Some(Outcome::Close)));
+
+        let mut b = app();
+        b.scan_mut().rows = Some(vec![row(OTHER)]);
+        b.phase = Phase::Verifying;
+        b.on_verified(b.seq, Err("RPC is down".into()));
+        let shown = texts(b.view(theme));
+        let all = shown.join("\n");
+        assert!(
+            all.contains("Couldn't check the approvals: RPC is down"),
+            "{shown:?}"
+        );
+        assert!(
+            all.contains("1 LIVE"),
+            "cached rows stay visible: {shown:?}"
+        );
+        assert!(b.update(Message::Scan).is_some(), "Rescan starts again");
+        assert!(b.error.is_none(), "and clears the old error");
+    }
 }

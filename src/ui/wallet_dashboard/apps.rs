@@ -946,6 +946,281 @@ mod tests {
         }
     }
 
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint)
+    }
+
+    fn has(texts: &[String], needle: &str) -> bool {
+        texts.iter().any(|s| s == needle)
+    }
+
+    /// The launcher only offers apps the active identity can reach: Swap and
+    /// Names disappear independently, everything else stays. If an unreachable
+    /// app's view was already open, the pane falls back to the launcher.
+    #[test]
+    fn launcher_offers_only_reachable_apps_and_falls_back_when_blocked() {
+        let pane = AppsPane::new(Address::ZERO);
+        let all_cards = [
+            "Swap",
+            "Names",
+            "Privacy Pools",
+            "Transaction Builder",
+            "Approvals",
+            "WalletConnect",
+        ];
+
+        let texts = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        for card in all_cards {
+            assert!(has(&texts, card), "missing {card:?}: {texts:?}");
+        }
+        assert!(
+            has(
+                &texts,
+                "On-chain apps — swaps, names, privacy, approvals, transactions and dapps"
+            ),
+            "{texts:?}"
+        );
+
+        // A Safe that can reach neither app: only the unconditional cards stay.
+        let texts = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(!has(&texts, "Swap"), "{texts:?}");
+        assert!(!has(&texts, "Names"), "{texts:?}");
+        for card in [
+            "Privacy Pools",
+            "Transaction Builder",
+            "Approvals",
+            "WalletConnect",
+        ] {
+            assert!(has(&texts, card), "missing {card:?}: {texts:?}");
+        }
+        assert!(
+            has(
+                &texts,
+                "On-chain apps — privacy, approvals, transactions and dapps"
+            ),
+            "{texts:?}"
+        );
+
+        // Each gate is independent, and the subtitle never mentions a card
+        // that isn't below it.
+        let names_only = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&names_only, "Names"), "{names_only:?}");
+        assert!(!has(&names_only, "Swap"), "{names_only:?}");
+        assert!(
+            has(
+                &names_only,
+                "On-chain apps — names, privacy, approvals, transactions and dapps"
+            ),
+            "{names_only:?}"
+        );
+
+        let swap_only = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&swap_only, "Swap"), "{swap_only:?}");
+        assert!(!has(&swap_only, "Names"), "{swap_only:?}");
+        assert!(
+            has(
+                &swap_only,
+                "On-chain apps — swaps, privacy, approvals, transactions and dapps"
+            ),
+            "{swap_only:?}"
+        );
+
+        // Landing on Swap before the identity loses it falls back to the
+        // launcher rather than showing a half-usable composer.
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenSwapApp);
+        assert_eq!(pane.view, AppsView::Swap);
+        let blocked = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            false,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&blocked, "Apps"), "{blocked:?}");
+        assert!(!has(&blocked, "YOUR ORDERS"), "{blocked:?}");
+
+        // With no orders, the Swap app says so and still offers Fetch.
+        let empty = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&empty, "YOUR ORDERS"), "{empty:?}");
+        assert!(
+            has(
+                &empty,
+                "No orders yet — place a swap above, or tap Fetch to load your history."
+            ),
+            "{empty:?}"
+        );
+
+        // The same fallback applies to Names for a non-Mainnet Safe.
+        pane.update(Message::BackHome);
+        pane.update(Message::OpenNamesApp);
+        assert_eq!(pane.view, AppsView::Names);
+        let blocked = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            false,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&blocked, "Apps"), "{blocked:?}");
+        assert!(!has(&blocked, "YOUR NAMES"), "{blocked:?}");
+
+        let available = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&available, "YOUR NAMES"), "{available:?}");
+    }
+
+    /// Every card in the launcher publishes the message that opens *that* app
+    /// (not merely a neighbouring card), and the first-open load kicks off.
+    #[test]
+    fn launcher_cards_open_the_matching_app() {
+        let cases = [
+            ("Swap", AppsView::Swap),
+            ("Names", AppsView::Names),
+            ("Privacy Pools", AppsView::PrivacyPools),
+            ("Transaction Builder", AppsView::TxBuilder),
+            ("Approvals", AppsView::Approvals),
+            ("WalletConnect", AppsView::WalletConnect),
+        ];
+
+        for (card, expected) in cases {
+            let mut pane = AppsPane::new(Address::ZERO);
+            let published = super::super::test_support::click_text(
+                pane.launcher_view(theme(), &[], true, true),
+                card,
+            );
+            assert_eq!(
+                published.len(),
+                1,
+                "clicking {card:?} should publish exactly one message: {published:?}"
+            );
+            let out = pane.update(published.into_iter().next().unwrap());
+            assert_eq!(
+                pane.view, expected,
+                "clicking {card:?} opened the wrong app"
+            );
+            match expected {
+                AppsView::Names => assert!(
+                    matches!(out, Some(Outcome::Name(names_app::Outcome::ReverseScan))),
+                    "opening Names should start the reverse scan: {out:?}"
+                ),
+                AppsView::PrivacyPools => assert!(
+                    matches!(out, Some(Outcome::Pool(pool_app::Outcome::Sync(_)))),
+                    "opening Privacy Pools should sync its identity: {out:?}"
+                ),
+                AppsView::Approvals => assert!(
+                    matches!(
+                        out,
+                        Some(Outcome::Approvals(approvals_app::Outcome::Head { .. }))
+                    ),
+                    "opening Approvals should read the chain head: {out:?}"
+                ),
+                _ => assert!(
+                    out.is_none(),
+                    "opening {card:?} should be handled inside the pane: {out:?}"
+                ),
+            }
+        }
+    }
+
+    /// Each sub-app's own back/close path returns to the launcher in-pane, so
+    /// the dashboard never sees a Close outcome (Names has only Esc).
+    #[test]
+    fn sub_app_back_or_close_returns_to_the_launcher() {
+        let mut pane = AppsPane::new(Address::ZERO);
+
+        pane.update(Message::OpenTxBuilderApp);
+        assert_eq!(pane.view, AppsView::TxBuilder);
+        assert!(
+            pane.update(Message::TxBuilder(tx_builder::Message::Close))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenPrivacyPoolsApp);
+        assert_eq!(pane.view, AppsView::PrivacyPools);
+        assert!(
+            pane.update(Message::Pool(pool_app::Message::ExitApp))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenApprovalsApp);
+        assert_eq!(pane.view, AppsView::Approvals);
+        assert!(
+            pane.update(Message::Approvals(approvals_app::Message::Back))
+                .is_none()
+        );
+        assert_eq!(pane.view, AppsView::Launcher);
+
+        pane.update(Message::OpenNamesApp);
+        assert_eq!(pane.view, AppsView::Names);
+        assert!(pane.update(Message::Key(esc_event())).is_none());
+        assert_eq!(pane.view, AppsView::Launcher);
+    }
+
+    /// Known bug: unlike Swap, Privacy Pools, the Builder, Approvals and
+    /// WalletConnect, the Names home draws no "← Apps" link. A pointer-only
+    /// user is trapped until they press Esc.
+    #[test]
+    #[ignore = "known bug: Names app draws no visible back control; only Esc works"]
+    fn names_app_has_a_visible_way_back_to_apps() {
+        let mut pane = AppsPane::new(Address::ZERO);
+        pane.update(Message::OpenNamesApp);
+        let texts = super::super::test_support::texts(pane.view(
+            theme(),
+            &[],
+            &[],
+            true,
+            true,
+            super::super::send::ContactsView::default(),
+        ));
+        assert!(has(&texts, "← Apps"), "{texts:?}");
+    }
+
     #[test]
     fn esc_steps_back_from_swap_app_to_launcher() {
         let mut pane = AppsPane::new(Address::ZERO);

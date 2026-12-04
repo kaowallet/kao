@@ -2732,6 +2732,36 @@ mod tests {
     }
 
     #[test]
+    fn back_from_open_add_signer_preserves_review_edits() {
+        let mut s = reviewing(
+            vec![acct(0, owner_a()), acct(1, owner_b())],
+            three_chain_hits(vec![owner_a(), owner_b()]),
+        );
+        let _ = s.update(Message::NameInput("Vault".into()));
+        let _ = s.update(Message::ChainIncludeToggled(Chain::Base));
+        let _ = s.update(Message::ChainFocused(Chain::Optimism));
+        let _ = s.update(Message::SignerToggled(1));
+        let _ = s.update(Message::AddSignerToggled);
+        let _ = s.update(Message::AdvancedToggled);
+
+        // The first Back only folds the add-signer section away.
+        let (_task, outcome) = s.update(Message::BackPressed);
+        assert!(outcome.is_none());
+        let r = review(&s);
+        assert!(!r.add_signer_open);
+        assert_eq!(r.name, "Vault");
+        assert_eq!(r.excluded, vec![Chain::Base]);
+        assert_eq!(r.focused, Chain::Optimism);
+        assert_eq!(r.selected, BTreeSet::from([0u32]));
+        assert!(r.advanced, "Advanced is not the section Back collapses");
+
+        // The second Back leaves Review, keeping the searched address.
+        let (_task, outcome) = s.update(Message::BackPressed);
+        assert!(outcome.is_none());
+        assert_eq!(find(&s).input, format!("{:?}", safe_addr()));
+    }
+
+    #[test]
     fn existing_safes_are_flagged_per_chain() {
         let s = screen(Vec::new()).with_existing_safes(vec![saved(8453, None, vec![])]);
         let is_saved = |address, chain| saved_entry(&s.existing_safes, address, chain).is_some();
@@ -3141,6 +3171,36 @@ mod tests {
     }
 
     #[test]
+    fn confirm_preserves_each_chains_own_threshold_and_owners() {
+        // Owner sets and thresholds can diverge across chains; each
+        // descriptor must describe the chain it belongs to, not the
+        // focused chain.
+        let mut s = reviewing(
+            vec![acct(0, owner_a()), acct(1, owner_b())],
+            vec![
+                hit_with(Chain::Mainnet, vec![owner_a()], 1),
+                hit_with(Chain::Base, vec![owner_a(), owner_b()], 2),
+            ],
+        );
+        let (primary, siblings) = confirm(&mut s);
+        assert_eq!(primary.chain_id, Chain::Mainnet.chain_id());
+        assert_eq!(primary.threshold, 1);
+        assert_eq!(primary.owners, vec![<[u8; 20]>::from(owner_a())]);
+        assert_eq!(primary.linked_signer_indices, vec![0]);
+
+        assert_eq!(siblings.len(), 1);
+        let base = &siblings[0];
+        assert_eq!(base.chain_id, Chain::Base.chain_id());
+        assert_eq!(base.threshold, 2);
+        assert_eq!(
+            base.owners,
+            vec![<[u8; 20]>::from(owner_a()), <[u8; 20]>::from(owner_b()),]
+        );
+        // Account 1 only owns Base, so it must not be linked on Mainnet.
+        assert_eq!(base.linked_signer_indices, vec![0, 1]);
+    }
+
+    #[test]
     fn unrecognized_impl_keeps_its_trust() {
         let mut s = reviewing(
             Vec::new(),
@@ -3324,6 +3384,18 @@ mod tests {
         review_mut(&mut s).selected.insert(0);
         let (primary, _) = confirm(&mut s);
         assert_eq!(primary.linked_signer_indices, vec![1]);
+    }
+
+    #[test]
+    fn unknown_signer_index_is_ignored() {
+        let mut s = reviewing(
+            vec![acct(0, owner_a())],
+            vec![canonical_hit(Chain::Mainnet, vec![owner_a()])],
+        );
+        // Only an account in the snapshot can be ticked — the UI never
+        // renders a row for an unknown index, this is the backstop.
+        let _ = s.update(Message::SignerToggled(99));
+        assert_eq!(review(&s).selected, BTreeSet::from([0u32]));
     }
 
     // ── Add-signer sub-flow ──────────────────────────────────────────
@@ -3584,6 +3656,44 @@ mod tests {
         );
         // Section stays open so the user can retry.
         assert!(r.add_signer_open);
+    }
+
+    #[test]
+    fn signer_import_error_can_retry_and_duplicate_apply_links_once() {
+        let mut s = reviewing(
+            Vec::new(),
+            vec![canonical_hit(Chain::Mainnet, vec![owner_a(), owner_b()])],
+        );
+        let _ = s.update(Message::AddSignerToggled);
+        let (_task, outcome) = s.update(Message::SignerMethodPicked(SignerMethod::PrivateKey));
+        assert!(matches!(outcome, Some(Outcome::RequestAddSigner { .. })));
+
+        s.apply_signer_import_error("Imported address is not an owner.".into());
+        // The section stays open, so a retry can pick another method
+        // without reopening it.
+        assert!(review(&s).add_signer_open);
+        let (_task, outcome) = s.update(Message::SignerMethodPicked(SignerMethod::SeedPhrase));
+        let Some(Outcome::RequestAddSigner {
+            method,
+            allowed_owners,
+        }) = outcome
+        else {
+            panic!("expected RequestAddSigner, got {outcome:?}");
+        };
+        assert_eq!(method, SignerMethod::SeedPhrase);
+        assert_eq!(allowed_owners, vec![owner_a(), owner_b()]);
+        assert_eq!(s.phase.name(), "AwaitingSigner");
+
+        s.apply_added_signer(acct(7, owner_b()));
+        let snapshot_len = s.existing.len();
+        // A parent retry must not duplicate the account in the snapshot.
+        s.apply_added_signer(acct(7, owner_b()));
+        assert_eq!(s.existing.len(), snapshot_len);
+        let r = review(&s);
+        assert!(r.signer_error.is_none());
+        assert!(!r.add_signer_open);
+        let (primary, _) = confirm(&mut s);
+        assert_eq!(primary.linked_signer_indices, vec![7]);
     }
 
     // ── Views ────────────────────────────────────────────────────────

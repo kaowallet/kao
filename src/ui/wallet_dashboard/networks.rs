@@ -344,3 +344,218 @@ fn is_https_url(s: &str) -> bool {
     }
     matches!(url::Url::parse(s), Ok(url) if url.scheme() == "https")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::MockFetcher;
+    use crate::ui::kao_theme::ThemeKind;
+    use iced_test::simulator;
+
+    fn theme() -> KaoTheme {
+        KaoTheme::for_kind(ThemeKind::Void)
+    }
+
+    fn pane() -> NetworksPane {
+        NetworksPane::new(Arc::new(MockFetcher::new()))
+    }
+
+    /// Click the Save button as drawn, returning everything it publishes. An
+    /// invalid or in-flight draft renders the button inert, so this is how the
+    /// tests observe the view's validation gate.
+    fn save_clicks(pane: &NetworksPane) -> Vec<Message> {
+        let mut ui = simulator(pane.view(theme()));
+        ui.click("Save").expect("the Save button is drawn");
+        ui.into_messages().collect()
+    }
+
+    /// Both sections list every built-in chain exactly once per section, and
+    /// each row starts from a usable HTTPS URL — including the L2 fallbacks the
+    /// constructor resolves when no override exists.
+    #[test]
+    fn every_chain_has_an_exec_and_consensus_row_seeded_from_the_draft() {
+        let pane = pane();
+        let texts = super::super::test_support::texts(pane.view(theme()));
+
+        for section in ["Execution RPC", "Consensus RPC", "Checkpoint", "Save"] {
+            assert!(
+                texts.iter().any(|s| s == section),
+                "missing {section:?}: {texts:?}"
+            );
+        }
+
+        for chain in Chain::ALL {
+            let label = chain.label();
+            assert_eq!(
+                texts.iter().filter(|s| s.as_str() == label).count(),
+                2,
+                "{label} needs one exec and one consensus row: {texts:?}"
+            );
+            for (kind, seed) in [
+                ("exec", pane.draft.exec.get(chain)),
+                ("consensus", pane.draft.consensus.get(chain)),
+            ] {
+                assert!(
+                    is_https_url(seed),
+                    "{label}'s {kind} row should seed a usable HTTPS URL, got {seed:?}"
+                );
+            }
+        }
+    }
+
+    /// A plain-HTTP row anywhere disables Save, blank L2 rows are allowed to
+    /// fall back, Mainnet may not be blanked, and the checkpoint must be a
+    /// parseable 32-byte hash before Save becomes pressable again.
+    #[test]
+    fn save_is_gated_on_https_rows_and_a_parseable_checkpoint() {
+        let mut pane = pane();
+        assert!(
+            matches!(save_clicks(&pane).as_slice(), [Message::Save]),
+            "the seeded defaults should save as-is"
+        );
+
+        let _ = pane.update(Message::ExecChanged(
+            Chain::Mainnet,
+            "http://insecure.example".into(),
+        ));
+        assert!(
+            save_clicks(&pane).is_empty(),
+            "plain-HTTP execution RPC must disable Save"
+        );
+
+        let _ = pane.update(Message::ExecChanged(
+            Chain::Mainnet,
+            "https://mainnet.example".into(),
+        ));
+        let _ = pane.update(Message::ConsensusChanged(
+            Chain::Optimism,
+            "http://insecure.example".into(),
+        ));
+        assert!(
+            save_clicks(&pane).is_empty(),
+            "plain-HTTP consensus RPC must disable Save"
+        );
+
+        let _ = pane.update(Message::ConsensusChanged(
+            Chain::Optimism,
+            String::new().into(),
+        ));
+        let _ = pane.update(Message::ExecChanged(Chain::Base, String::new().into()));
+        assert!(
+            matches!(save_clicks(&pane).as_slice(), [Message::Save]),
+            "blank L2 rows should fall back, not block Save"
+        );
+
+        let _ = pane.update(Message::ExecChanged(Chain::Mainnet, String::new().into()));
+        assert!(
+            save_clicks(&pane).is_empty(),
+            "Mainnet is mandatory and must not be blank"
+        );
+
+        let _ = pane.update(Message::ExecChanged(
+            Chain::Mainnet,
+            "https://mainnet.example".into(),
+        ));
+        let _ = pane.update(Message::CheckpointChanged("0x1234".into()));
+        assert!(
+            save_clicks(&pane).is_empty(),
+            "a short checkpoint must disable Save"
+        );
+
+        let _ = pane.update(Message::CheckpointChanged(format!("0x{}", "ab".repeat(32))));
+        assert!(
+            matches!(save_clicks(&pane).as_slice(), [Message::Save]),
+            "a 32-byte checkpoint should re-enable Save"
+        );
+    }
+
+    /// The pure validation rule behind the gate: every non-blank row must be
+    /// HTTPS, only L2 rows may be blank, and whitespace-only inputs count as
+    /// blank.
+    #[test]
+    fn draft_validation_rejects_http_rows_and_blank_mainnet() {
+        let mut draft = Draft::default();
+        assert!(!draft_valid(&draft), "blank Mainnet must not validate");
+
+        for chain in Chain::ALL {
+            draft.exec.set(chain, chain.default_exec_url().to_string());
+            draft
+                .consensus
+                .set(chain, chain.default_consensus_url().to_string());
+        }
+        assert!(draft_valid(&draft), "all-HTTPS defaults must validate");
+
+        for chain in Chain::ALL {
+            let exec = draft.exec.get(chain).clone();
+            draft
+                .exec
+                .set(chain, format!("http://{}", chain.label().to_lowercase()));
+            assert!(
+                !draft_valid(&draft),
+                "plain-HTTP exec must not validate for {chain:?}"
+            );
+            draft.exec.set(chain, exec);
+
+            let consensus = draft.consensus.get(chain).clone();
+            draft
+                .consensus
+                .set(chain, format!("http://{}", chain.label().to_lowercase()));
+            assert!(
+                !draft_valid(&draft),
+                "plain-HTTP consensus must not validate for {chain:?}"
+            );
+            draft.consensus.set(chain, consensus);
+        }
+
+        draft.exec.set(Chain::Base, "   ".into());
+        draft.consensus.set(Chain::Optimism, String::new());
+        assert!(
+            draft_valid(&draft),
+            "whitespace-only L2 rows count as blank and fall back"
+        );
+
+        draft.exec.set(Chain::Mainnet, String::new());
+        assert!(!draft_valid(&draft), "Mainnet cannot fall back");
+
+        draft.exec.set(
+            Chain::Mainnet,
+            Chain::Mainnet.default_exec_url().to_string(),
+        );
+        draft.checkpoint_override = format!("0x{}", "cd".repeat(32));
+        assert!(draft_valid(&draft), "a full 32-byte override is valid");
+        draft.checkpoint_override = "0xnothex".into();
+        assert!(!draft_valid(&draft), "a malformed override is rejected");
+        draft.checkpoint_override = "   ".into();
+        assert!(
+            draft_valid(&draft),
+            "a whitespace-only checkpoint means auto"
+        );
+    }
+
+    /// Back closes the pane, and so does the post-invalidate `Saved` message.
+    /// While the invalidation round-trip is in flight, Save is drawn but inert.
+    #[test]
+    fn back_and_saved_close_the_pane_while_saving_disables_save() {
+        let mut pane = pane();
+        let messages = {
+            let mut ui = simulator(pane.view(theme()));
+            ui.click("← Back").expect("the Back button is drawn");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Back]),
+            "Back should publish exactly Back: {messages:?}"
+        );
+        let (_, outcome) = pane.update(Message::Back);
+        assert!(matches!(outcome, Some(Outcome::Closed)));
+
+        pane.saving = true;
+        assert!(
+            save_clicks(&pane).is_empty(),
+            "Save must be inert while invalidation is in flight"
+        );
+        let (_, outcome) = pane.update(Message::Saved);
+        assert!(!pane.saving, "Saved must clear the in-flight flag");
+        assert!(matches!(outcome, Some(Outcome::Closed)));
+    }
+}

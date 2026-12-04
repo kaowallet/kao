@@ -615,16 +615,20 @@ pub enum Message {
         seq: u64,
         result: Result<Vec<SearchHit>, String>,
     },
-    /// Names app: an ENS re-quote (after a duration change) finished. `years`
-    /// round-trips so the pane can drop a result the user has since superseded.
+    /// Names app: an ENS re-quote (after a duration change) finished. `label`
+    /// and `years` round-trip so the pane can drop a result the user has since
+    /// superseded, even when a different name shares the same term.
     NameQuoted {
         owner: Address,
+        label: String,
         years: u32,
         result: Result<crate::names::manage::RegisterQuote, String>,
     },
-    /// A CoW quote returned (or errored). Routed back to the host's composer.
+    /// A CoW quote returned (or errored). Routed back to the host's composer
+    /// along with the request sequence so a stale result cannot be applied.
     CowQuote {
         host: CowHost,
+        seq: u64,
         result: Result<crate::cow::api::QuoteResponse, String>,
     },
     /// A tracked order's status poll returned. Errors (incl. indexer-lag 404s)
@@ -6722,20 +6726,21 @@ impl WalletScreen {
             }
             Message::NameQuoted {
                 owner,
+                label,
                 years,
                 result,
             } => {
                 if owner == self.order_owner() {
-                    self.apps.names_pane().on_quote(years, result);
+                    self.apps.names_pane().on_quote(&label, years, result);
                 }
             }
-            Message::CowQuote { host, result } => match host {
+            Message::CowQuote { host, seq, result } => match host {
                 CowHost::Modal => {
                     if let Modal::Swap(p) = &mut self.modal {
-                        p.on_quote(result);
+                        p.on_quote(seq, result);
                     }
                 }
-                CowHost::Apps => self.apps.on_quote(result),
+                CowHost::Apps => self.apps.on_quote(seq, result),
             },
             Message::PoolsDiscovered { chain, result } => {
                 let pools = match result {
@@ -12274,12 +12279,14 @@ fn spawn_name_quote(
     years: u32,
 ) -> Task<Message> {
     let duration = crate::names::registrar::ens_duration_secs(years);
+    let quoted_label = label.clone();
     Task::perform(
         async move {
             crate::names::manage::register_quote(&*network, namespace, &label, duration).await
         },
         move |result| Message::NameQuoted {
             owner,
+            label: quoted_label,
             years,
             result,
         },
@@ -12484,10 +12491,11 @@ fn spawn_name_set_recipient(
 /// Fetch a quote (the first network call — only ever from an explicit click).
 fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address) -> Task<Message> {
     let chain = draft.chain;
+    let seq = draft.quote_seq;
     let req = cow_quote_request(&draft, user);
     Task::perform(
         async move { crate::cow::api::get_quote(chain, &req).await },
-        move |result| Message::CowQuote { host, result },
+        move |result| Message::CowQuote { host, seq, result },
     )
 }
 
@@ -15695,6 +15703,7 @@ mod tests {
             buy_symbol: "DAI".into(),
             sell_decimals: 6,
             buy_decimals: 18,
+            quote_seq: 0,
         }
     }
 

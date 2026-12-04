@@ -280,8 +280,9 @@ impl AppsPane {
         &mut self.names
     }
 
-    pub fn on_quote(&mut self, result: Result<QuoteResponse, String>) {
-        self.composer.update(composer::Message::QuoteResult(result));
+    pub fn on_quote(&mut self, seq: u64, result: Result<QuoteResponse, String>) {
+        self.composer
+            .update(composer::Message::QuoteResult { seq, result });
     }
 
     /// Placement succeeded — clear the composer but stay on the Swap app, where
@@ -352,7 +353,16 @@ impl AppsPane {
                 }
                 other => other.map(Outcome::Approvals),
             },
-            Message::Names(child) => self.names.update(child).map(Outcome::Name),
+            Message::Names(child) => {
+                // On the Names home, "← Apps" leaves the whole app. The
+                // register/manage panels keep using Back to return home first.
+                if matches!(&child, names_app::Message::Back) && self.names.is_home() {
+                    self.view = AppsView::Launcher;
+                    None
+                } else {
+                    self.names.update(child).map(Outcome::Name)
+                }
+            }
             Message::TxBuilder(child) => match self.tx_builder.update(child) {
                 // The "← Apps" link steps back to the launcher rather than
                 // bubbling to the dashboard.
@@ -1202,23 +1212,38 @@ mod tests {
         assert_eq!(pane.view, AppsView::Launcher);
     }
 
-    /// Known bug: unlike Swap, Privacy Pools, the Builder, Approvals and
-    /// WalletConnect, the Names home draws no "← Apps" link. A pointer-only
-    /// user is trapped until they press Esc.
+    /// The Names home draws the same "← Apps" link as the other sub-apps, so
+    /// a pointer-only user can leave it.
     #[test]
-    #[ignore = "known bug: Names app draws no visible back control; only Esc works"]
     fn names_app_has_a_visible_way_back_to_apps() {
         let mut pane = AppsPane::new(Address::ZERO);
         pane.update(Message::OpenNamesApp);
-        let texts = super::super::test_support::texts(pane.view(
-            theme(),
-            &[],
-            &[],
-            true,
-            true,
-            super::super::send::ContactsView::default(),
-        ));
-        assert!(has(&texts, "← Apps"), "{texts:?}");
+
+        let messages = {
+            let mut ui = iced_test::simulator(pane.view(
+                theme(),
+                &[],
+                &[],
+                true,
+                true,
+                super::super::send::ContactsView::default(),
+            ));
+            ui.click("← Apps")
+                .expect("the Names home should draw a back link");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::Names(names_app::Message::Back)]
+            ),
+            "the link should ask Names to go back: {messages:?}"
+        );
+
+        for message in messages {
+            let _ = pane.update(message);
+        }
+        assert_eq!(pane.view, AppsView::Launcher);
     }
 
     #[test]

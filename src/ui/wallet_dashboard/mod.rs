@@ -2400,6 +2400,12 @@ impl WalletScreen {
         // than the one that signs. Deposits/ragequits are refused in Safe mode
         // upstream, and watch-only is unrepresentable, so a non-signing account
         // can't open a pool review.
+        //
+        // A security-key smart account is that account too: the same calls ride
+        // in one operation its key signs.
+        if self.active_safe.is_none() && self.active_is_security_key() {
+            return self.open_pool_user_op_review(sign);
+        }
         let from = match self.build_eoa_context() {
             Ok(ctx) => ctx.display_from(),
             Err(msg) => {
@@ -2422,6 +2428,108 @@ impl WalletScreen {
         spawn_pool_prepare(self.network.clone(), seq, from, sign, local_names)
     }
 
+    /// A pool deposit or ragequit from a security-key smart account, as one
+    /// operation. An ERC-20 deposit's approval and the deposit go in together
+    /// and land or fail together, where an EOA sends two transactions. The
+    /// calldata is the same final bytes, so the smart account is the depositor
+    /// and the only one who can ragequit.
+    fn open_pool_user_op_review(&mut self, sign: sign_review::PoolSign) -> Task<Message> {
+        use crate::aa::erc7579::Call;
+        let (title, subtitle, note) = pool_review_labels(&sign);
+        let (chain, calls, note) = match &sign {
+            sign_review::PoolSign::Deposit {
+                chain,
+                to,
+                value,
+                calldata,
+                approve,
+                ..
+            } => {
+                let mut calls = Vec::new();
+                if let Some((token, data)) = approve {
+                    calls.push(Call {
+                        to: *token,
+                        value: U256::ZERO,
+                        data: data.clone(),
+                    });
+                }
+                calls.push(Call {
+                    to: *to,
+                    value: *value,
+                    data: calldata.clone(),
+                });
+                let note = if approve.is_some() {
+                    "One operation: the ERC-20 approval and the deposit, together or not at \
+                     all. The deposit is public; withdrawals are private."
+                } else {
+                    "The deposit is public; withdrawals are private."
+                };
+                (*chain, calls, Some(note.to_string()))
+            }
+            sign_review::PoolSign::Ragequit {
+                chain,
+                pool,
+                calldata,
+                ..
+            } => (
+                *chain,
+                vec![Call {
+                    to: *pool,
+                    value: U256::ZERO,
+                    data: calldata.clone(),
+                }],
+                note,
+            ),
+        };
+        self.open_user_op_review_for(
+            chain.into(),
+            self.address,
+            calls,
+            title,
+            subtitle,
+            note,
+            sign_review::UserOpOrigin::Pool(sign),
+        )
+    }
+
+    /// The user confirmed the reviewed deposit: commit its index so a later
+    /// deposit advances past it even before the re-scan lands. (Ragequits carry
+    /// no deposit index; a failed broadcast at worst leaves a one-index gap,
+    /// which note recovery tolerates.)
+    fn commit_pool_deposit_index(&mut self, sign: &sign_review::PoolSign) {
+        if matches!(sign, sign_review::PoolSign::Deposit { .. })
+            && let Some((pool, index)) = self.pending_pool_deposit.take()
+        {
+            let next = self.pool_session_deposits.entry(pool).or_insert(0);
+            *next = (*next).max(index + 1);
+            // Remember which pool this deposit is for; `PoolSubmitted` reads it
+            // back to animate that exact card until the deposit confirms.
+            self.pool_deposit_in_flight = Some(pool);
+        }
+    }
+
+    /// Hand a security-key operation's pool result to the same handler an EOA's
+    /// broadcast reports to. It reads `signer: None` as a relayed withdrawal's
+    /// proof ending, which this isn't: that flag is put back.
+    fn report_pool_user_op(
+        &mut self,
+        sign: &sign_review::PoolSign,
+        result: Result<TxHash, String>,
+    ) -> Task<Message> {
+        let kind = match sign {
+            sign_review::PoolSign::Deposit { .. } => pool_app::PoolTxKind::Deposit,
+            sign_review::PoolSign::Ragequit { .. } => pool_app::PoolTxKind::Ragequit,
+        };
+        let proving = self.pool_proof_in_flight;
+        let (task, _) = self.update_inner(Message::PoolSubmitted {
+            result: result.map(|h| Some(h.to_string())),
+            signer: None,
+            kind,
+        });
+        self.pool_proof_in_flight = proving;
+        task
+    }
+
     /// User confirmed a pool EOA tx — park the signer and broadcast.
     fn dispatch_pool_sign(&mut self, sign: sign_review::PoolSign) -> Task<Message> {
         if self.is_signing_busy() {
@@ -2434,19 +2542,7 @@ impl WalletScreen {
             ));
             return Task::none();
         }
-        // The user confirmed — commit the reviewed deposit's index so a
-        // subsequent deposit advances past it even before the re-scan lands.
-        // (Ragequits carry no deposit index; a failed broadcast at worst leaves a
-        // one-index gap, which note recovery tolerates.)
-        if matches!(sign, sign_review::PoolSign::Deposit { .. })
-            && let Some((pool, index)) = self.pending_pool_deposit.take()
-        {
-            let next = self.pool_session_deposits.entry(pool).or_insert(0);
-            *next = (*next).max(index + 1);
-            // Remember which pool this deposit is for; `PoolSubmitted` reads it
-            // back to animate that exact card until the deposit confirms.
-            self.pool_deposit_in_flight = Some(pool);
-        }
+        self.commit_pool_deposit_index(&sign);
         // Keep the review overlay up in its "waiting for a signature" phase for
         // the duration of the sign + broadcast; `PoolSubmitted` clears it once
         // the task resolves (success, rejected tx, or error).
@@ -2701,7 +2797,7 @@ impl WalletScreen {
             crate::aa::bundler::Bundler::new(url, prepared.entry_point, prepared.chain_id);
         // Serializes signing: the Send pane's own busy flag for a send, the
         // shared in-flight flag (cleared when the result lands) for the rest.
-        match origin {
+        match &origin {
             sign_review::UserOpOrigin::Send => {
                 if let Modal::Send(p) = &mut self.modal {
                     p.mark_busy();
@@ -2709,6 +2805,10 @@ impl WalletScreen {
             }
             sign_review::UserOpOrigin::TxBuilder | sign_review::UserOpOrigin::Name(_) => {
                 self.order_op_in_flight = true
+            }
+            sign_review::UserOpOrigin::Pool(sign) => {
+                self.commit_pool_deposit_index(sign);
+                self.order_op_in_flight = true;
             }
         }
         let pin: secrecy::SecretString = match self.sign_review.as_mut() {
@@ -6187,7 +6287,11 @@ impl WalletScreen {
                                     sign_review::UserOpOrigin::Name(sign) if sent => {
                                         self.fail_name_pane(&sign, e)
                                     }
+                                    sign_review::UserOpOrigin::Pool(sign) if sent => {
+                                        return (self.report_pool_user_op(&sign, Err(e)), None);
+                                    }
                                     sign_review::UserOpOrigin::Name(_)
+                                    | sign_review::UserOpOrigin::Pool(_)
                                     | sign_review::UserOpOrigin::TxBuilder => {}
                                 }
                                 return (Task::none(), None);
@@ -6209,6 +6313,9 @@ impl WalletScreen {
                             sign_review::UserOpOrigin::TxBuilder => {
                                 self.apps.txbuilder_pane().on_executed(hash);
                                 tasks.push(self.drain_txbuilder_delegation_probe());
+                            }
+                            sign_review::UserOpOrigin::Pool(sign) => {
+                                tasks.push(self.report_pool_user_op(&sign, Ok(hash)));
                             }
                             sign_review::UserOpOrigin::Name(sign) => {
                                 let pane = self.apps.names_pane();
@@ -20069,6 +20176,81 @@ mod tests {
         });
         let (is_error, text) = late.apps.names_pane().manage_notice().cloned().unwrap();
         assert!(is_error && text.contains("may still be included"), "{text}");
+    }
+
+    /// A pool deposit from a security-key account is one operation: the approval
+    /// and the deposit together, with the deposit-index bookkeeping an EOA gets.
+    #[tokio::test]
+    async fn a_security_key_pool_deposit_runs_as_one_operation() {
+        let pool = addr(0xB0);
+        let deposit = || sign_review::PoolSign::Deposit {
+            chain: Chain::Mainnet,
+            symbol: "USDC".into(),
+            to: addr(0xE0),
+            value: U256::ZERO,
+            calldata: Bytes::from(vec![0xde, 0xad]),
+            approve: Some((addr(0xA0), Bytes::from(vec![0x09, 0x5e]))),
+        };
+        let open = || {
+            let mut s = screen_with_security_key();
+            s.pending_pool_deposit = Some((pool, 3));
+            let _ = s.open_pool_review(deposit());
+            s
+        };
+
+        let mut s = open();
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::Pool(sign_review::PoolSign::Deposit { .. }),
+                ..
+            }
+        ));
+        let note = review.note.as_deref().unwrap();
+        assert!(note.contains("One operation"), "{note}");
+        assert!(!note.contains("Two transactions"), "{note}");
+
+        // Confirm's bookkeeping: the next deposit goes past this index.
+        s.commit_pool_deposit_index(&deposit());
+        assert_eq!(s.pool_session_deposits.get(&pool), Some(&4));
+        assert_eq!(s.pool_deposit_in_flight, Some(pool));
+        assert!(s.pending_pool_deposit.is_none());
+
+        // Inclusion closes the review; a proof running elsewhere isn't called off.
+        s.order_op_in_flight = true;
+        s.pool_proof_in_flight = true;
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_none());
+        assert!(!s.order_op_in_flight);
+        assert!(s.pool_proof_in_flight);
+        assert!(s.pool_deposit_in_flight.is_none());
+        assert!(s.apps.pool_pane().error().is_none());
+
+        // A wrong PIN stays on the review; the pane hears nothing.
+        let mut early = open();
+        let _ = early.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("wrong security key PIN".into()),
+        });
+        assert!(early.sign_review.as_ref().unwrap().error.is_some());
+        assert!(early.apps.pool_pane().error().is_none());
+
+        // Once the bundler has it, the pane keeps the reason.
+        let mut late = open();
+        late.sign_review.as_mut().unwrap().broadcast = Some(B256::repeat_byte(0x55));
+        let _ = late.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("may still be included".into()),
+        });
+        assert_eq!(late.apps.pool_pane().error(), Some("may still be included"));
     }
 
     /// The pane is told which name write finished, not just that one did.

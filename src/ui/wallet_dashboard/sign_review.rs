@@ -721,6 +721,8 @@ pub enum UserOpOrigin {
     TxBuilder,
     /// A name-registry write from the Names app.
     Name(NameSign),
+    /// A Privacy Pools deposit or ragequit.
+    Pool(PoolSign),
 }
 
 /// A prepared Privacy Pools EOA transaction to sign. A deposit carries an

@@ -956,13 +956,29 @@ fn form_body<'a>(t: KaoTheme, form: &'a Form) -> Element<'a, Message> {
         field_label(t, "ACCOUNT CONTRACT"),
         vspace(6),
         choices,
+    ]
+    .width(Length::Fill);
+    // What the chosen contract can't do, said where it can still be changed: the address
+    // comes from the contract, so the choice is for the life of the account.
+    if let Some((heading, detail)) = form.implementation.limitation() {
+        body = body.push(vspace(8)).push(tinted(
+            column![
+                text(heading).size(12).color(t.text).font(black()),
+                text(detail).size(12).color(t.sub),
+            ]
+            .spacing(3),
+            with_alpha(amber, 0.08),
+            with_alpha(amber, 0.45),
+            Padding::from([11, 13]),
+        ));
+    }
+    let mut body = body.push(column![
         vspace(16),
         field_label(t, "SECURITY KEY PIN"),
         vspace(6),
         pin_input,
         vspace(6),
-    ]
-    .width(Length::Fill);
+    ]);
     // Right under the field it is about, above the attempts it has just cost.
     if let Some(error) = &form.error {
         body = body

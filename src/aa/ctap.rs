@@ -217,7 +217,8 @@ fn listing_error(text: &str) -> AaError {
     }
 }
 
-/// Have the key sign an operation hash with the credential behind `key`. It asks for a touch.
+/// Have the key sign a hash (an operation's, or a message's challenge) with the credential
+/// behind `key`. It asks for a touch.
 ///
 /// The result is checked before it is returned: the assertion's flags and client data against
 /// what the validator requires, and the signature itself against `key`. A wrong PIN, a different

@@ -11,6 +11,10 @@
 //! - Calls go through ERC-7579 `execute` ([`super::erc7579`]).
 //! - The operation's nonce names the validator ([`NexusAccount::nonce_key`]); the signature is
 //!   then that validator's own format.
+//! - A message signature (ERC-1271) is `validator address ‖ validator signature`. Nexus hands
+//!   the validator the dapp's digest **as it is** and leaves binding it to the account to the
+//!   validator, which this one doesn't do. See [`NexusAccount::message_challenge`] for what
+//!   that allows, and why Kao therefore signs no messages from a Nexus account.
 //!
 //! Nexus also has a *default validator* built into the implementation, Biconomy's K1 (secp256k1)
 //! validator, used when the nonce names no validator. This account never initializes it, so it
@@ -144,6 +148,33 @@ impl NexusAccount {
         let constructor_args = (IMPLEMENTATION, Bytes::from(initialize)).abi_encode_params();
         let init_code_hash = keccak256([&PROXY_CREATION_CODE[..], &constructor_args].concat());
         FACTORY.create2(self.salt(), init_code_hash)
+    }
+
+    /// What the key signs for a message digest: the digest itself.
+    ///
+    /// Nexus passes `isValidSignature`'s hash to the validator untouched, expecting the
+    /// validator to tie it to the account (ERC-7739). ZeroDev's `WebAuthnValidator` checks the
+    /// assertion against exactly the hash it is given, so nothing in the signed data names the
+    /// account or the chain. On a mainnet fork one signature was accepted by two Nexus accounts
+    /// installed with the same key (indices 0 and 1). A message signature from a Nexus account
+    /// is therefore good for *every* Nexus account that key owns, at any index and on every
+    /// chain, wherever the message itself doesn't say which account it is for. That includes
+    /// accounts never deployed: ERC-6492 lets anyone attach another index's deployment.
+    ///
+    /// For that reason Kao signs no messages from a Nexus account
+    /// ([`super::account::Implementation::signs_messages`]). This and
+    /// [`Self::message_signature`] record what the contract accepts; [`super::message::sign`]
+    /// never asks a key for it.
+    pub fn message_challenge(&self, digest: B256, _chain_id: u64) -> B256 {
+        digest
+    }
+
+    /// `isValidSignature`'s `signature`: the validator's address, then its own signature. The
+    /// validator must be named: a zero address would select the built-in default (K1) one.
+    pub fn message_signature(&self, validator_signature: &[u8]) -> Bytes {
+        [WEBAUTHN_VALIDATOR.as_slice(), validator_signature]
+            .concat()
+            .into()
     }
 
     /// The nonce key naming the validator, for `EntryPoint.getNonce(sender, key)`.

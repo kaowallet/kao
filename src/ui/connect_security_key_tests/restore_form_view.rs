@@ -63,6 +63,34 @@ fn stored(name: &str, key: WebAuthnKey) -> StoredCredential {
     }
 }
 
+/// The contract can't be changed once the account exists, so what Nexus can't do is said
+/// while the choice is still open, and only for the contract it is true of.
+#[test]
+fn choosing_nexus_warns_that_it_cant_sign_messages() {
+    let (warning, detail) = Implementation::Nexus
+        .limitation()
+        .expect("Nexus has a limitation to state");
+    assert!(warning.contains("can't sign messages"));
+    assert!(detail.contains("Kernel") && detail.contains("can't be changed"));
+
+    let mut s = at_form("123456");
+    assert_eq!(form(&s).implementation, Implementation::Kernel);
+    assert!(
+        simulator(s.view()).find(warning).is_err(),
+        "Kernel is the default and has nothing to warn about"
+    );
+
+    s.update(Message::Choose(Implementation::Nexus));
+    assert!(
+        simulator(s.view()).find(warning).is_ok(),
+        "the warning shows as soon as Nexus is chosen"
+    );
+    assert!(simulator(s.view()).find(detail).is_ok());
+
+    s.update(Message::Choose(Implementation::Kernel));
+    assert!(simulator(s.view()).find(warning).is_err());
+}
+
 #[test]
 fn the_add_back_link_is_on_the_form_and_emits_only_find_existing() {
     let mut s = at_form("123456");

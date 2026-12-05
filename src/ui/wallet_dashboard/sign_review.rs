@@ -649,6 +649,32 @@ pub enum WcSignPlan {
         data_hash: B256,
         pin: B256,
     },
+    /// A message from a security-key smart account: reviewed as an EOA's would be, answered
+    /// with a signature the account's contract checks (ERC-1271, wrapped per ERC-6492 while
+    /// the account is undeployed).
+    KeyMessage {
+        from: Address,
+        chain_id: u64,
+        source: KeyMessageSource,
+        /// What the dapp will pass to `isValidSignature`: the message's EIP-191 hash, or the
+        /// typed data's EIP-712 digest.
+        digest: B256,
+        /// What the key signs for `digest` (`Account::message_challenge`), fixed at open.
+        challenge: B256,
+    },
+}
+
+/// What a dapp asked a security-key account to sign, with the pin the EOA plans carry: the
+/// message bytes hash to the plan's `digest`, and the typed data to `pin`.
+#[derive(Debug, Clone)]
+pub enum KeyMessageSource {
+    Personal {
+        message: Bytes,
+    },
+    Typed {
+        typed: Arc<alloy::dyn_abi::TypedData>,
+        pin: Eip712Digests,
+    },
 }
 
 /// What the coordinator runs when the user confirms. Holds the fully-prepared
@@ -847,8 +873,9 @@ pub enum SigningKind {
         owners: Vec<SigningOwner>,
         hash_mode: bool,
     },
-    /// A security key is being asked to sign an operation: it blinks and waits
-    /// for a touch. It shows nothing, so the review above is all there is.
+    /// A security key is being asked to sign an operation or a message: it
+    /// blinks and waits for a touch. It shows nothing, so the review above is
+    /// all there is.
     SecurityKey,
     /// The operation is with the bundler; waiting for the block that includes
     /// it. Its hash is not a transaction hash and no explorer will find it.
@@ -1128,7 +1155,7 @@ impl SignReview {
             self.action,
             SignAction::UserOp { .. }
                 | SignAction::WalletConnect {
-                    plan: WcSignPlan::UserOp { .. },
+                    plan: WcSignPlan::UserOp { .. } | WcSignPlan::KeyMessage { .. },
                     ..
                 }
         )
@@ -1590,7 +1617,7 @@ fn waiting_card<'a>(
             col = col.push(Space::new().height(4));
             col = col.push(
                 text(
-                    "Touch your security key when it blinks. It shows nothing itself: what you approve is the operation above.",
+                    "Touch your security key when it blinks. It shows nothing itself: what you approve is what is shown above.",
                 )
                 .size(12)
                 .color(t.sub)

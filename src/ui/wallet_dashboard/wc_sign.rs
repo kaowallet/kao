@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use alloy::primitives::Signature;
 
 use super::sign_review::{
-    MessageReview, SignStep, SigningOwner, TypedDataReview, WcOriginCard, WcSafeMessageInner,
-    WcSafeMessageReview, WcTxFeesReview,
+    KeyMessageSource, MessageReview, SignStep, SigningOwner, TypedDataReview, WcOriginCard,
+    WcSafeMessageInner, WcSafeMessageReview, WcTxFeesReview,
 };
 use super::*;
 use crate::chain::NetworkId;
@@ -909,6 +909,163 @@ async fn send_user_op(
         rt.with_book(|b| b.push_notice(text, true, wc::now_secs()));
     }
     Ok(SignOutcome::Tx(receipt.transaction_hash))
+}
+
+/// What a security-key account's message ceremony signs, as the review pinned it
+/// (`WcSignPlan::KeyMessage`).
+pub(super) struct KeyMessageJob {
+    pub from: Address,
+    pub chain_id: u64,
+    pub source: KeyMessageSource,
+    /// What the dapp will pass to `isValidSignature`.
+    pub digest: B256,
+    /// What the key signs for it.
+    pub challenge: B256,
+}
+
+/// The security key's part of [`sign_key_message`]: `(account, digest, chain id, deployed)` to
+/// the signature to answer with. Blocks on the key's touch.
+type KeyMessageSigner = Box<
+    dyn FnOnce(
+            &dyn crate::aa::account::Account,
+            B256,
+            u64,
+            bool,
+        ) -> Result<Bytes, crate::aa::AaError>
+        + Send,
+>;
+
+/// A dapp's `personal_sign` or typed data, signed by a security-key smart account: the key
+/// signs the account's challenge for the reviewed digest, and the answer is the signature the
+/// account's contract accepts for it (ERC-1271), wrapped with the account's deployment while it
+/// has no code (ERC-6492).
+///
+/// Nothing leaves before the chain itself has accepted the signature for this account.
+pub(super) fn spawn_sign_key_message(
+    network: Arc<dyn BalanceFetcher>,
+    rt: WcRuntime,
+    key: WcKey,
+    account: Box<dyn crate::aa::account::Account>,
+    job: KeyMessageJob,
+    pin: secrecy::SecretString,
+) -> Task<Message> {
+    let live = rt.before_send_guard(key.clone());
+    let tag = SignTag::WalletConnect {
+        key: key.clone(),
+        kind: WcSignKind::KeyMessage,
+    };
+    Task::perform(
+        async move {
+            let provider = match wc::network_id_for(job.chain_id) {
+                Some(net) => provider_for(&network, net).await,
+                None => None,
+            };
+            let result = match provider {
+                Some(provider) => {
+                    let ask_key: KeyMessageSigner =
+                        Box::new(move |account, digest, chain_id, deployed| {
+                            crate::aa::message::sign(account, digest, chain_id, deployed, &pin)
+                        });
+                    sign_key_message(&provider, account, job, &live, ask_key).await
+                }
+                None => Err(Failure::retry("no execution RPCs configured")),
+            };
+            settle(&rt, &key, result)
+        },
+        move |result| Message::Signed {
+            tag,
+            signer: None,
+            result,
+        },
+    )
+}
+
+async fn sign_key_message<P: alloy::providers::Provider<alloy::network::Ethereum>>(
+    provider: &P,
+    account: Box<dyn crate::aa::account::Account>,
+    job: KeyMessageJob,
+    live: &BeforeSend,
+    ask_key: KeyMessageSigner,
+) -> Result<SignOutcome, Failure> {
+    use crate::aa::message::{self, Unverified};
+    let KeyMessageJob {
+        from,
+        chain_id,
+        source,
+        digest,
+        challenge,
+    } = job;
+    // Reviewed == signed: what the dapp sent still hashes to the digest the review showed, for
+    // the account it showed, and the key is asked for exactly the challenge pinned for it. All
+    // checked before the key is woken.
+    let derived = match &source {
+        KeyMessageSource::Personal { message } => wc::message::eip191_hash(message),
+        KeyMessageSource::Typed { typed, pin } => {
+            let digests =
+                wc::typed::digests_of(typed).map_err(|refusal| Failure::stale(refusal.detail))?;
+            if digests != *pin {
+                warn!("wc: typed data differs from the reviewed digests");
+                return Err(Failure::stale(
+                    "the typed data differs from what you reviewed — refusing to sign",
+                ));
+            }
+            digests.digest
+        }
+    };
+    if derived != digest {
+        warn!("wc: a smart-account message differs from the reviewed digest");
+        return Err(Failure::stale(
+            "the message differs from the one you reviewed — refusing to sign",
+        ));
+    }
+    if account.address() != from {
+        warn!(expected = %short_address(from), "wc: the security-key account is not the reviewed one");
+        return Err(Failure::stale(
+            "the active account is not the one you reviewed — refusing to sign",
+        ));
+    }
+    if account.message_challenge(digest, chain_id) != challenge {
+        warn!("wc: the account's challenge for a message differs from the reviewed one");
+        return Err(Failure::stale(
+            "what the security key would sign differs from what you reviewed — refusing to sign",
+        ));
+    }
+    // A request that already died must not prompt the key.
+    still_live(live)?;
+    // An account without code can only be vouched for together with its deployment.
+    let deployed = message::is_deployed(provider, from)
+        .await
+        .map_err(|e| Failure::retry(format!("couldn't read the account's code: {e}")))?;
+    let signature =
+        tokio::task::spawn_blocking(move || ask_key(account.as_ref(), digest, chain_id, deployed))
+            .await
+            .map_err(|_| Failure::retry("signing with the security key stopped unexpectedly"))?
+            .map_err(|e| Failure::retry(e.to_string()))?;
+    // The chain must accept it for this account before a dapp ever sees it, by the check a
+    // dapp runs. An answer of "no" would be the same on a retry; a check that couldn't be run
+    // says nothing.
+    message::verify(provider, from, digest, &signature)
+        .await
+        .map_err(|e| match e {
+            Unverified::Rejected => {
+                warn!("wc: the account's contract rejected a message signature");
+                Failure::stale(
+                    "the account's contract didn't accept this signature (the ERC-1271 check \
+                     failed), so nothing was sent to the dapp",
+                )
+            }
+            Unverified::Unreachable(detail) => {
+                warn!(error = %detail, "wc: couldn't run the on-chain check for a smart-account message");
+                Failure::retry(format!(
+                    "couldn't check the signature against the account, so nothing was sent to \
+                     the dapp: {detail}"
+                ))
+            }
+        })?;
+    // The touch can take a while; a signature for a request that stopped being wanted is
+    // discarded here, never sent.
+    still_live(live)?;
+    Ok(SignOutcome::Signature(signature))
 }
 
 /// The wall in front of every EOA signature for a dapp request: once a transaction signed for it
@@ -5665,5 +5822,250 @@ mod tests {
         );
         eth_sign[64] = 0;
         assert!(assert_owner_blob(&eth_sign, message_hash, &[local_addr(0x31)]).is_err());
+    }
+
+    // ── a security-key smart account's message ────────────────────────────────
+
+    fn key_account() -> Box<dyn crate::aa::account::Account> {
+        crate::aa::account::Implementation::Kernel
+            .account(
+                crate::aa::zerodev::WebAuthnKey {
+                    x: alloy::primitives::uint!(
+                        0x384021fff395fe87b15487ef911b88b6b4dd6a8017dbd72e472077d98df5b175_U256
+                    ),
+                    y: alloy::primitives::uint!(
+                        0x1e4b82c87d4a7e7aee9c72bb6d728a8ce228fa0c5fe2808777558f657996cada_U256
+                    ),
+                    credential_id: alloy::primitives::bytes!("000102030405060708090a0b0c0d0e0f"),
+                },
+                U256::ZERO,
+            )
+            .unwrap()
+    }
+
+    const KEY_MESSAGE: &[u8] = b"Sign in to app.example";
+
+    fn key_personal_job() -> KeyMessageJob {
+        let account = key_account();
+        let digest = eip191_hash_message(KEY_MESSAGE);
+        KeyMessageJob {
+            from: account.address(),
+            chain_id: 1,
+            source: KeyMessageSource::Personal {
+                message: Bytes::from_static(KEY_MESSAGE),
+            },
+            digest,
+            challenge: account.message_challenge(digest, 1),
+        }
+    }
+
+    fn key_typed_job() -> KeyMessageJob {
+        let account = key_account();
+        let pin = mail_digests();
+        KeyMessageJob {
+            from: account.address(),
+            chain_id: 1,
+            source: KeyMessageSource::Typed {
+                typed: Arc::new(mail()),
+                pin,
+            },
+            digest: pin.digest,
+            challenge: account.message_challenge(pin.digest, 1),
+        }
+    }
+
+    /// What the stand-in key was asked: `(digest, chain id, deployed)`, once per prompt.
+    type KeyAsks = Arc<Mutex<Vec<(B256, u64, bool)>>>;
+
+    /// A security key that answers `signed` and records what it was asked.
+    fn stand_in_key(signed: Result<Bytes, crate::aa::AaError>) -> (KeyMessageSigner, KeyAsks) {
+        let asks = KeyAsks::default();
+        let seen = asks.clone();
+        let ask: KeyMessageSigner = Box::new(move |_, digest, chain_id, deployed| {
+            seen.lock().unwrap().push((digest, chain_id, deployed));
+            signed
+        });
+        (ask, asks)
+    }
+
+    /// A node holding `code` at the account and answering the signature check with `verdict`.
+    fn account_node(code: &'static str, verdict: Result<&'static str, &'static str>) -> RpcAnswer {
+        Arc::new(move |method, _| match method {
+            "eth_getCode" => Ok(json!(code)),
+            "eth_call" => verdict.map(|v| json!(v)).map_err(str::to_string),
+            "eth_chainId" => Ok(json!("0x1")),
+            other => Err(format!("unexpected {other}")),
+        })
+    }
+
+    async fn run_key_message(
+        node: RpcAnswer,
+        job: KeyMessageJob,
+        live: &BeforeSend,
+        signed: Result<Bytes, crate::aa::AaError>,
+    ) -> (Result<SignOutcome, Failure>, KeyAsks, RpcLog) {
+        let (url, log) = rpc_node(node).await;
+        let provider = crate::net::provider_for_url(url.parse().unwrap());
+        let (ask, asks) = stand_in_key(signed);
+        let result = sign_key_message(&provider, key_account(), job, live, ask).await;
+        (result, asks, log)
+    }
+
+    fn key_sig() -> Bytes {
+        Bytes::from(vec![0x6a; 481])
+    }
+
+    /// The order of the ceremony: liveness, the account's code, the key, the chain's verdict,
+    /// liveness. An account without code has the key asked for the wrapped form.
+    #[tokio::test]
+    async fn a_key_message_is_answered_once_the_chain_accepts_it() {
+        for (job, code, deployed) in [
+            (key_personal_job(), "0x", false),
+            (key_personal_job(), "0x6001", true),
+            (key_typed_job(), "0x6001", true),
+        ] {
+            let digest = job.digest;
+            let from = job.from;
+            let (live, lives) = guard(usize::MAX);
+            let (result, asks, log) =
+                run_key_message(account_node(code, Ok("0x01")), job, &live, Ok(key_sig())).await;
+            match result {
+                Ok(SignOutcome::Signature(sig)) => assert_eq!(sig, key_sig()),
+                other => panic!("a signature, got {other:?}"),
+            }
+            assert_eq!(*asks.lock().unwrap(), vec![(digest, 1, deployed)]);
+            assert_eq!(methods(&log), ["eth_getCode", "eth_call"]);
+            assert_eq!(lives.load(Ordering::SeqCst), 2);
+            // The code read is the account's; the check is a deployless call about it.
+            let calls = log.lock().unwrap();
+            assert_eq!(
+                calls[0].1[0].as_str().map(str::to_lowercase),
+                Some(format!("{from:#x}"))
+            );
+            assert!(calls[1].1[0].get("to").is_none_or(Value::is_null));
+        }
+    }
+
+    /// Reviewed == signed: anything that moved since the review is refused as stale, before the
+    /// node or the key hears of it.
+    #[tokio::test]
+    async fn a_key_message_that_differs_from_the_review_never_reaches_the_key() {
+        let other_bytes = KeyMessageJob {
+            source: KeyMessageSource::Personal {
+                message: Bytes::from_static(b"Sign in to evil.example"),
+            },
+            ..key_personal_job()
+        };
+        let other_typed_pin = KeyMessageJob {
+            source: KeyMessageSource::Typed {
+                typed: Arc::new(mail()),
+                pin: Eip712Digests::from_parts(B256::repeat_byte(1), B256::repeat_byte(2)),
+            },
+            ..key_typed_job()
+        };
+        let other_digest = KeyMessageJob {
+            digest: B256::repeat_byte(0x42),
+            ..key_typed_job()
+        };
+        let other_account = KeyMessageJob {
+            from: addr(0x99),
+            ..key_personal_job()
+        };
+        let other_challenge = KeyMessageJob {
+            // The bare digest: what a Nexus account's key signs, not this Kernel account's.
+            challenge: key_personal_job().digest,
+            ..key_personal_job()
+        };
+        let other_chain = KeyMessageJob {
+            chain_id: 10,
+            ..key_personal_job()
+        };
+        for (name, job) in [
+            ("message bytes", other_bytes),
+            ("typed pin", other_typed_pin),
+            ("digest", other_digest),
+            ("account", other_account),
+            ("challenge", other_challenge),
+            ("chain", other_chain),
+        ] {
+            let (live, lives) = guard(usize::MAX);
+            let (result, asks, log) =
+                run_key_message(account_node("0x", Ok("0x01")), job, &live, Ok(key_sig())).await;
+            let failure = result.expect_err(name);
+            assert!(failure.stale, "{name}: {}", failure.text);
+            assert!(asks.lock().unwrap().is_empty(), "{name}");
+            assert!(methods(&log).is_empty(), "{name}");
+            assert_eq!(lives.load(Ordering::SeqCst), 0, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_message_nobody_waits_for_is_neither_signed_nor_sent() {
+        // Dead before the key: nothing is read, nobody is prompted.
+        let (live, _) = guard(0);
+        let (result, asks, log) = run_key_message(
+            account_node("0x", Ok("0x01")),
+            key_personal_job(),
+            &live,
+            Ok(key_sig()),
+        )
+        .await;
+        let failure = result.expect_err("dead");
+        assert_eq!(failure.text, STILL_WANTED_REFUSAL);
+        assert!(!failure.stale);
+        assert!(asks.lock().unwrap().is_empty() && methods(&log).is_empty());
+
+        // Died during the touch: the signature exists and is dropped.
+        let (live, _) = guard(1);
+        let (result, asks, _) = run_key_message(
+            account_node("0x", Ok("0x01")),
+            key_personal_job(),
+            &live,
+            Ok(key_sig()),
+        )
+        .await;
+        assert_eq!(result.expect_err("dead").text, STILL_WANTED_REFUSAL);
+        assert_eq!(asks.lock().unwrap().len(), 1);
+    }
+
+    /// A signature the chain doesn't accept for the account never leaves: "no" is final, a
+    /// check that couldn't run can be tried again, and so can a key that didn't sign.
+    #[tokio::test]
+    async fn a_key_message_the_chain_does_not_vouch_for_is_not_sent() {
+        let (result, _, _) = run_key_message(
+            account_node("0x6001", Ok("0x00")),
+            key_personal_job(),
+            &alive(),
+            Ok(key_sig()),
+        )
+        .await;
+        let rejected = result.expect_err("rejected");
+        assert!(rejected.stale);
+        assert!(rejected.text.contains("ERC-1271"), "{}", rejected.text);
+
+        for verdict in [Err("execution reverted"), Ok("0x")] {
+            let (result, _, _) = run_key_message(
+                account_node("0x6001", verdict),
+                key_personal_job(),
+                &alive(),
+                Ok(key_sig()),
+            )
+            .await;
+            let unreachable = result.expect_err("unreachable");
+            assert!(!unreachable.stale, "{verdict:?}");
+            assert!(unreachable.text.contains("couldn't check"), "{verdict:?}");
+        }
+
+        let (result, _, log) = run_key_message(
+            account_node("0x6001", Ok("0x01")),
+            key_personal_job(),
+            &alive(),
+            Err(crate::aa::AaError::Signer("wrong PIN".into())),
+        )
+        .await;
+        let refused = result.expect_err("the key refused");
+        assert_eq!(refused.text, "wrong PIN");
+        assert!(!refused.stale);
+        assert_eq!(methods(&log), ["eth_getCode"], "nothing to check");
     }
 }

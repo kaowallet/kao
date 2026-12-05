@@ -10,6 +10,10 @@
 //! - Calls go through ERC-7579 `execute` ([`super::erc7579`]).
 //! - The operation's nonce key tells Kernel which validator to use ([`KernelAccount::nonce_key`]);
 //!   the signature is then that validator's own format ([`KernelAccount::signature`]).
+//! - A message signature (ERC-1271) is `0x00 ‖ validator signature`, the zero byte meaning the
+//!   root validator. Kernel does not hand the validator the dapp's digest but its own EIP-712
+//!   wrapping of it, `Kernel(bytes32 hash)` under the account's domain
+//!   ([`KernelAccount::message_challenge`]), so a signature is good for one account on one chain.
 //!
 //! Addresses are deterministic deployments, identical on every chain. They and every layout here
 //! were checked against the deployed contracts: bytecode compared on mainnet, Base and Optimism,
@@ -23,7 +27,7 @@
 use alloy::primitives::aliases::U192;
 use alloy::primitives::{Address, B256, Bytes, FixedBytes, U256, address, b256, keccak256};
 use alloy::sol;
-use alloy::sol_types::SolCall;
+use alloy::sol_types::{SolCall, SolValue, eip712_domain};
 
 use super::erc7579::{Call, encode_execute};
 use super::userop::Factory;
@@ -65,6 +69,13 @@ pub const INIT_CODE_HASH: B256 =
     b256!("0xc452397f1e7518f8cea0566ac057e243bb1643f6298aba8eec8cdee78ee3b3dd");
 /// Kernel `ValidationType` for a validator module, the first byte of a root validator id.
 const VALIDATION_TYPE_VALIDATOR: u8 = 0x01;
+/// Kernel `ValidationType` for "whatever the root validator is", the first byte of a message
+/// signature.
+const VALIDATION_TYPE_ROOT: u8 = 0x00;
+/// `keccak256("Kernel(bytes32 hash)")`: the struct Kernel wraps a message digest in before its
+/// validator sees it.
+const WRAPPER_TYPE_HASH: B256 =
+    b256!("0x1547321c374afde8a591d972a084b071c594c275e36724931ff96c25f2999c83");
 
 /// A Kernel v3.3 account rooted in one [`WebAuthnKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +151,34 @@ impl KernelAccount {
         let mut key = [0u8; 24];
         key[2..22].copy_from_slice(WEBAUTHN_VALIDATOR.as_slice());
         U192::from_be_bytes(key)
+    }
+
+    /// What the key signs for a message digest: `Kernel(bytes32 hash)` under the account's
+    /// EIP-712 domain (`Kernel`, `0.3.3`, the chain, the account), as `isValidSignature`
+    /// computes it before asking the validator.
+    pub fn message_challenge(&self, digest: B256, chain_id: u64) -> B256 {
+        let domain = eip712_domain! {
+            name: "Kernel",
+            version: "0.3.3",
+            chain_id: chain_id,
+            verifying_contract: self.address(),
+        };
+        let struct_hash = keccak256((WRAPPER_TYPE_HASH, digest).abi_encode());
+        keccak256(
+            [
+                &[0x19, 0x01][..],
+                domain.separator().as_slice(),
+                struct_hash.as_slice(),
+            ]
+            .concat(),
+        )
+    }
+
+    /// `isValidSignature`'s `signature`: the root-validator byte, then the validator's own.
+    pub fn message_signature(&self, validator_signature: &[u8]) -> Bytes {
+        [&[VALIDATION_TYPE_ROOT][..], validator_signature]
+            .concat()
+            .into()
     }
 
     /// `call_data` for an operation making `calls`.
@@ -252,6 +291,11 @@ mod tests {
                 Err(AaError::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn wrapper_type_hash_is_the_kernel_struct() {
+        assert_eq!(WRAPPER_TYPE_HASH, keccak256("Kernel(bytes32 hash)"));
     }
 
     /// The key `getNonce` was called with on the fork, and the nonce it returned for the

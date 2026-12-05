@@ -616,13 +616,21 @@ fn caveats(caps: &IdentityCaps, req: &Requested<'_>, opt: &Requested<'_>) -> Vec
             "Kao can't sign typed data with a Trezor — those requests will be refused.".to_string(),
         ),
         IdentityKind::Eoa(EoaCaps {
-            kind: EoaKind::SecurityKey,
+            kind: EoaKind::SecurityKey { messages: signs },
             ..
         }) => {
-            if messages {
+            if messages && *signs {
                 out.push(
-                    "This account can't sign messages yet — sign-in and typed-data requests \
-                     will be refused. Transactions work."
+                    "Messages are signed as a smart account (ERC-1271), and carry the \
+                     account's deployment until its first transaction (ERC-6492). A dapp that \
+                     only accepts ordinary wallet signatures will reject them."
+                        .to_string(),
+                );
+            }
+            if messages && !*signs {
+                out.push(
+                    "This account can't sign messages — sign-in and typed-data requests will \
+                     be refused. Transactions work."
                         .to_string(),
                 );
             }
@@ -1221,6 +1229,54 @@ mod tests {
         chains.sort_unstable();
         assert_eq!(chains, vec![1, 42161, 43114]);
         assert_eq!(g.namespaces.len(), 1);
+    }
+
+    /// A security-key account whose contract binds a message signature to the account signs
+    /// messages as a smart account; one whose contract doesn't refuses them, and the card says
+    /// which before the dapp is connected.
+    #[test]
+    fn security_key_card_says_how_messages_are_answered() {
+        let method = |plan: &ProposalPlan, name: &str| {
+            plan.methods
+                .iter()
+                .find(|l| l.name == name)
+                .map(|l| l.support)
+        };
+        let binds = eoa(EoaKind::SecurityKey { messages: true }, &[1]);
+        let signing = plan(&modern(&["eip155:1"]), &binds);
+        assert!(
+            signing.caveats.iter().any(|c| c.contains("ERC-1271")),
+            "{:?}",
+            signing.caveats
+        );
+        assert!(!signing.caveats.iter().any(|c| c.contains("can't sign")));
+        assert_ne!(
+            method(&signing, "personal_sign"),
+            Some(MethodSupport::CapabilityRefused)
+        );
+
+        let unbound = eoa(EoaKind::SecurityKey { messages: false }, &[1]);
+        let refusing = plan(&modern(&["eip155:1"]), &unbound);
+        assert!(
+            refusing
+                .caveats
+                .iter()
+                .any(|c| c.contains("can't sign messages")),
+            "{:?}",
+            refusing.caveats
+        );
+        assert!(!refusing.caveats.iter().any(|c| c.contains("ERC-1271")));
+        for name in ["personal_sign", "eth_signTypedData_v4"] {
+            assert_eq!(
+                method(&refusing, name),
+                Some(MethodSupport::CapabilityRefused),
+                "{name}"
+            );
+        }
+        assert_ne!(
+            method(&refusing, "eth_sendTransaction"),
+            Some(MethodSupport::CapabilityRefused)
+        );
     }
 
     #[test]

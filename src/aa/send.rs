@@ -206,20 +206,23 @@ pub fn sign(
             "the operation no longer matches the hash that was reviewed".into(),
         ));
     }
-    let mut devices = ctap::devices();
-    let device = match devices.len() {
-        0 => return Err(AaError::Signer("plug in your security key".into())),
-        1 => devices.remove(0),
-        _ => {
-            return Err(AaError::Signer(
-                "more than one security key is plugged in; leave only this account's key".into(),
-            ));
-        }
-    };
-    let assertion = ctap::sign(&device, account.key(), hash, pin)?;
+    let assertion = ctap::sign(&only_device()?, account.key(), hash, pin)?;
     let mut op = prepared.op.clone();
     op.signature = zerodev::signature(&assertion, hash, prepared.chain_id)?;
     Ok(op)
+}
+
+/// The one security key plugged in. Exactly one, so there is never a question of which one is
+/// blinking.
+pub(super) fn only_device() -> Result<ctap::Device, AaError> {
+    let mut devices = ctap::devices();
+    match devices.len() {
+        0 => Err(AaError::Signer("plug in your security key".into())),
+        1 => Ok(devices.remove(0)),
+        _ => Err(AaError::Signer(
+            "more than one security key is plugged in; leave only this account's key".into(),
+        )),
+    }
 }
 
 /// Send a signed operation to the bundler. Returns its hash.

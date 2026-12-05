@@ -308,6 +308,8 @@ pub enum WcSignKind {
     /// A security-key smart account's operation, answered with the hash of the transaction
     /// that included it.
     UserOp,
+    /// A security-key smart account's message signature (ERC-1271 / ERC-6492).
+    KeyMessage,
     SafeExecute,
     SafePropose,
     SafeMessage,

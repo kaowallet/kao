@@ -11,9 +11,12 @@
 //! Everything else is shared by the implementations here and so is not on the trait: calls are
 //! ERC-7579 ([`super::erc7579`]) and signatures are the security-key validator's
 //! ([`super::zerodev`]).
+//!
+//! Message signatures (ERC-1271, [`super::message`]) are the exception: each contract hands the
+//! validator a different hash and frames its signature differently, so both are on the trait.
 
 use alloy::primitives::aliases::U192;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, Bytes, U256};
 
 use super::kernel::{self, KernelAccount};
 use super::nexus::{self, NexusAccount};
@@ -34,6 +37,12 @@ pub trait Account: std::fmt::Debug + Send + Sync {
     fn nonce_key(&self) -> U192;
     /// The security key the account belongs to.
     fn key(&self) -> &WebAuthnKey;
+    /// What the key signs so that the account's `isValidSignature(digest, …)` accepts on
+    /// `chain_id`: the hash the contract hands its validator, which is not always `digest`.
+    fn message_challenge(&self, digest: B256, chain_id: u64) -> B256;
+    /// The `signature` argument of `isValidSignature`: the validator's own signature, framed
+    /// the way this contract picks a validator.
+    fn message_signature(&self, validator_signature: &[u8]) -> Bytes;
 }
 
 /// The account implementations a user can choose between.
@@ -74,6 +83,35 @@ impl Implementation {
         }
     }
 
+    /// Whether Kao signs messages (ERC-1271) from an account under this implementation.
+    ///
+    /// Both contracts can produce one ([`super::message`]). Only Kernel ties it to the account:
+    /// it has the key sign the digest wrapped under the account's own EIP-712 domain. Nexus has
+    /// the key sign the bare digest, so its signature is good for every Nexus account the same
+    /// key owns, at any index and on any chain, deployed or not (see
+    /// [`super::nexus::NexusAccount::message_challenge`]). Rather than rest on Kao never making
+    /// a second such account, a Nexus account signs no messages at all.
+    pub const fn signs_messages(self) -> bool {
+        match self {
+            Self::Kernel => true,
+            Self::Nexus => false,
+        }
+    }
+
+    /// What choosing this implementation costs, as a heading and a sentence or two, for the
+    /// screen where the choice is made. `None` when there is nothing to warn about.
+    pub const fn limitation(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Kernel => None,
+            Self::Nexus => Some((
+                "A Nexus account can't sign messages",
+                "Signing in to a dapp, permits and other typed data will be refused. \
+                 Transactions work. Choose Kernel if you need those: the contract can't be \
+                 changed later.",
+            )),
+        }
+    }
+
     /// The account `key` owns under this implementation. `index` distinguishes several accounts
     /// on the same key; `0` is the first.
     pub fn account(self, key: WebAuthnKey, index: U256) -> Result<Box<dyn Account>, AaError> {
@@ -103,6 +141,12 @@ impl Account for KernelAccount {
     fn key(&self) -> &WebAuthnKey {
         KernelAccount::key(self)
     }
+    fn message_challenge(&self, digest: B256, chain_id: u64) -> B256 {
+        KernelAccount::message_challenge(self, digest, chain_id)
+    }
+    fn message_signature(&self, validator_signature: &[u8]) -> Bytes {
+        KernelAccount::message_signature(self, validator_signature)
+    }
 }
 
 impl Account for NexusAccount {
@@ -123,6 +167,12 @@ impl Account for NexusAccount {
     }
     fn key(&self) -> &WebAuthnKey {
         NexusAccount::key(self)
+    }
+    fn message_challenge(&self, digest: B256, chain_id: u64) -> B256 {
+        NexusAccount::message_challenge(self, digest, chain_id)
+    }
+    fn message_signature(&self, validator_signature: &[u8]) -> Bytes {
+        NexusAccount::message_signature(self, validator_signature)
     }
 }
 
@@ -165,6 +215,21 @@ mod tests {
             Implementation::Kernel.label(),
             Implementation::Nexus.label()
         );
+    }
+
+    /// The mainnet fork accepted one Nexus account's message signature on a second Nexus
+    /// account of the same key; Kernel refused the same replay.
+    #[test]
+    fn only_the_contract_that_binds_a_message_signature_signs_messages() {
+        assert!(Implementation::Kernel.signs_messages());
+        assert!(!Implementation::Nexus.signs_messages());
+        // Whoever can't is told so where the choice is made.
+        for implementation in Implementation::ALL {
+            assert_eq!(
+                implementation.limitation().is_none(),
+                implementation.signs_messages()
+            );
+        }
     }
 
     #[test]

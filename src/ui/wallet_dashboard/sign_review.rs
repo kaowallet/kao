@@ -713,12 +713,14 @@ pub enum SignAction {
 
 /// Which part of the wallet asked for a smart account's operation: where its
 /// result is reported once it is in a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum UserOpOrigin {
     /// The Send pane.
     Send,
     /// The Transaction Builder: one call, or several made atomically.
     TxBuilder,
+    /// A name-registry write from the Names app.
+    Name(NameSign),
 }
 
 /// A prepared Privacy Pools EOA transaction to sign. A deposit carries an

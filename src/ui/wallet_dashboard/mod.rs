@@ -2597,6 +2597,30 @@ impl WalletScreen {
         note: Option<String>,
         origin: sign_review::UserOpOrigin,
     ) -> Task<Message> {
+        self.open_user_op_review_from(
+            net,
+            from,
+            Box::pin(async move { Ok(calls) }),
+            title,
+            subtitle,
+            note,
+            origin,
+        )
+    }
+
+    /// [`Self::open_user_op_review_for`] for calls that take a read to build (a
+    /// name registrar's price): `calls` runs inside the prepare task.
+    #[allow(clippy::too_many_arguments)]
+    fn open_user_op_review_from(
+        &mut self,
+        net: crate::chain::NetworkId,
+        from: Address,
+        calls: UserOpCalls,
+        title: String,
+        subtitle: Option<String>,
+        note: Option<String>,
+        origin: sign_review::UserOpOrigin,
+    ) -> Task<Message> {
         if self.sign_review.is_some() {
             return Task::none();
         }
@@ -2620,7 +2644,7 @@ impl WalletScreen {
         ));
         let desc = self.active_signer_descriptor();
         let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
-        spawn_user_op_prepare(
+        spawn_user_op_prepare_from(
             self.network.clone(),
             seq,
             desc,
@@ -2646,7 +2670,7 @@ impl WalletScreen {
             warn!("user operation: confirm dropped — not prepared yet");
             return Task::none();
         };
-        let (account_index, prepared, origin) = (*account_index, prepared.clone(), *origin);
+        let (account_index, prepared, origin) = (*account_index, prepared.clone(), origin.clone());
         if review.confirm_disabled || review.key_pin.expose().is_empty() {
             return Task::none();
         }
@@ -2683,7 +2707,9 @@ impl WalletScreen {
                     p.mark_busy();
                 }
             }
-            sign_review::UserOpOrigin::TxBuilder => self.order_op_in_flight = true,
+            sign_review::UserOpOrigin::TxBuilder | sign_review::UserOpOrigin::Name(_) => {
+                self.order_op_in_flight = true
+            }
         }
         let pin: secrecy::SecretString = match self.sign_review.as_mut() {
             Some(r) => {
@@ -4395,6 +4421,12 @@ impl WalletScreen {
         // overlay, no error, no spinner, nothing to read. `fail_name_pane`
         // routes the reason to the pane handler for this specific write, which
         // is where the user is looking.
+        //
+        // A security-key smart account has no signer context: the same registrar
+        // call rides in an operation its key signs, through the operation review.
+        if self.active_safe.is_none() && self.active_is_security_key() {
+            return self.open_name_user_op_review(sign, from);
+        }
         match self.build_signer_context(SafeNeed::Name) {
             Ok(ctx) if ctx.display_from() == from => {}
             Ok(ctx) => {
@@ -4430,6 +4462,46 @@ impl WalletScreen {
         ));
         let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
         spawn_name_prepare(self.network.clone(), seq, from, sign, local_names)
+    }
+
+    /// A name write from a security-key smart account. The registrar call is
+    /// built inside the prepare (it reads the price), wrapped in one operation,
+    /// and that operation is what the review shows and the key signs — unlike the
+    /// EOA path, nothing is rebuilt between review and signature. Every registry
+    /// lives on mainnet.
+    fn open_name_user_op_review(
+        &mut self,
+        sign: sign_review::NameSign,
+        from: Address,
+    ) -> Task<Message> {
+        if from != self.address {
+            self.fail_name_pane(
+                &sign,
+                "This name write is addressed to a different account than the one that would \
+                 sign it. Switch accounts and try again."
+                    .into(),
+            );
+            return Task::none();
+        }
+        let (title, subtitle, note) = name_review_labels(&sign);
+        // Every note but the commit's is about a hardware wallet's blind-signing
+        // prompt; the operation review says the security key's version itself.
+        let note = note.filter(|_| matches!(sign, sign_review::NameSign::Commit(_)));
+        let network = self.network.clone();
+        let call_sign = sign.clone();
+        let calls: UserOpCalls = Box::pin(async move {
+            let (to, value, data, _) = build_name_call(network.as_ref(), &call_sign).await?;
+            Ok(vec![crate::aa::erc7579::Call { to, value, data }])
+        });
+        self.open_user_op_review_from(
+            crate::chain::NetworkId::Builtin(Chain::Mainnet),
+            from,
+            calls,
+            title,
+            subtitle,
+            note,
+            sign_review::UserOpOrigin::Name(sign),
+        )
     }
 
     /// Open the review overlay for a CoW order and spawn the task that decodes its
@@ -6082,7 +6154,7 @@ impl WalletScreen {
                             Err(e) => warn!(error = %e, "user operation failed"),
                         }
                         let origin = self.sign_review.as_ref().and_then(|r| match &r.action {
-                            sign_review::SignAction::UserOp { origin, .. } => Some(*origin),
+                            sign_review::SignAction::UserOp { origin, .. } => Some(origin.clone()),
                             _ => None,
                         });
                         let Some(origin) = origin else {
@@ -6095,15 +6167,28 @@ impl WalletScreen {
                                 // The review stays up with the reason. Whether
                                 // Confirm is live again is the `broadcast` latch's
                                 // call: set once the bundler has the operation.
+                                let mut sent = false;
                                 if let Some(r) = self.sign_review.as_mut() {
                                     r.signing_since = None;
                                     r.signing_progress = None;
                                     r.error = Some(e.clone());
+                                    sent = r.broadcast.is_some();
                                 }
-                                if origin == sign_review::UserOpOrigin::Send
-                                    && let Modal::Send(p) = &mut self.modal
-                                {
-                                    let _ = p.update(send::Message::BroadcastDone(Err(e)));
+                                match origin {
+                                    sign_review::UserOpOrigin::Send => {
+                                        if let Modal::Send(p) = &mut self.modal {
+                                            let _ = p.update(send::Message::BroadcastDone(Err(e)));
+                                        }
+                                    }
+                                    // Once the bundler has it, the review can only
+                                    // be closed: the pane keeps the reason. Before
+                                    // that Confirm is live again and the pane was
+                                    // never told anything started.
+                                    sign_review::UserOpOrigin::Name(sign) if sent => {
+                                        self.fail_name_pane(&sign, e)
+                                    }
+                                    sign_review::UserOpOrigin::Name(_)
+                                    | sign_review::UserOpOrigin::TxBuilder => {}
                                 }
                                 return (Task::none(), None);
                             }
@@ -6124,6 +6209,27 @@ impl WalletScreen {
                             sign_review::UserOpOrigin::TxBuilder => {
                                 self.apps.txbuilder_pane().on_executed(hash);
                                 tasks.push(self.drain_txbuilder_delegation_probe());
+                            }
+                            sign_review::UserOpOrigin::Name(sign) => {
+                                let pane = self.apps.names_pane();
+                                match sign {
+                                    sign_review::NameSign::Commit(plan) => pane.on_commit(Ok(plan)),
+                                    sign_review::NameSign::Register(_)
+                                    | sign_review::NameSign::RegisterXns { .. } => {
+                                        pane.on_register(Ok(()))
+                                    }
+                                    sign_review::NameSign::Renew {
+                                        namespace, label, ..
+                                    } => pane.on_renew(Ok(format!("{label}{}", namespace.tld()))),
+                                    sign_review::NameSign::SetRecipient {
+                                        namespace,
+                                        label,
+                                        ..
+                                    } => pane.on_set_recipient(Ok(format!(
+                                        "{label}{}",
+                                        namespace.tld()
+                                    ))),
+                                }
                             }
                         }
                         if self.history_loaded {
@@ -11209,9 +11315,35 @@ fn spawn_user_op_prepare(
     calls: Vec<crate::aa::erc7579::Call>,
     local_names: std::collections::HashMap<Address, String>,
 ) -> Task<Message> {
+    spawn_user_op_prepare_from(
+        network,
+        seq,
+        desc,
+        net,
+        from,
+        Box::pin(async move { Ok(calls) }),
+        local_names,
+    )
+}
+
+/// The calls an operation will carry, when working them out takes a read.
+type UserOpCalls = std::pin::Pin<
+    Box<dyn Future<Output = Result<Vec<crate::aa::erc7579::Call>, String>> + Send + 'static>,
+>;
+
+fn spawn_user_op_prepare_from(
+    network: Arc<dyn BalanceFetcher>,
+    seq: u64,
+    desc: AccountDescriptor,
+    net: crate::chain::NetworkId,
+    from: Address,
+    calls: UserOpCalls,
+    local_names: std::collections::HashMap<Address, String>,
+) -> Task<Message> {
     Task::perform(
         async move {
             let steps = async {
+                let calls = calls.await?;
                 let account = crate::wallet::security_key_account_of(&desc)
                     .ok_or("the active account is not a security-key account")?
                     .map_err(|e| e.to_string())?;
@@ -19871,6 +20003,108 @@ mod tests {
         assert!(done.sign_review.is_none());
         assert!(!done.order_op_in_flight);
         assert!(done.apps.txbuilder_pane().error_text().is_none());
+    }
+
+    /// A name write from a security-key account opens the operation review (not
+    /// the EOA one, which has no signer for it) and reports back to the Names pane.
+    #[tokio::test]
+    async fn a_security_key_name_write_runs_as_an_operation() {
+        use crate::names::registrar::Namespace;
+        let open = || {
+            let mut s = screen_with_security_key();
+            let _ = s.handle_name_outcome(names_app::Outcome::SetRecipient {
+                namespace: Namespace::Ens,
+                label: "kao".into(),
+                recipient: addr(0xC1),
+            });
+            s
+        };
+
+        let s = open();
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                prepared: None,
+                origin: sign_review::UserOpOrigin::Name(sign_review::NameSign::SetRecipient { .. }),
+                ..
+            }
+        ));
+        let note = review.note.as_deref().unwrap_or_default();
+        assert!(note.contains("security key"), "{note}");
+        assert!(!note.contains("hardware wallet"), "{note}");
+
+        // Inclusion closes the review and the pane says what changed.
+        let mut done = open();
+        done.order_op_in_flight = true;
+        let _ = done.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(done.sign_review.is_none());
+        assert!(!done.order_op_in_flight);
+        let (is_error, text) = done.apps.names_pane().manage_notice().cloned().unwrap();
+        assert!(!is_error && text.contains("kao.eth"), "{text}");
+
+        // A failure before the bundler has it (a wrong PIN) stays on the review:
+        // the pane was never told anything started.
+        let mut early = open();
+        let _ = early.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("wrong security key PIN".into()),
+        });
+        assert!(early.sign_review.as_ref().unwrap().error.is_some());
+        assert!(early.apps.names_pane().manage_notice().is_none());
+
+        // After it, the review can only be closed, so the pane keeps the reason.
+        let mut late = open();
+        late.sign_review.as_mut().unwrap().broadcast = Some(B256::repeat_byte(0x55));
+        let _ = late.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("may still be included".into()),
+        });
+        let (is_error, text) = late.apps.names_pane().manage_notice().cloned().unwrap();
+        assert!(is_error && text.contains("may still be included"), "{text}");
+    }
+
+    /// The pane is told which name write finished, not just that one did.
+    #[tokio::test]
+    async fn a_security_key_commit_hands_the_pane_its_plan() {
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        let plan = RegisterPlan {
+            namespace: crate::names::registrar::Namespace::Ens,
+            label: "kao".into(),
+            owner: me,
+            duration_secs: crate::names::registrar::ens_duration_secs(1),
+            secret: B256::repeat_byte(0x01),
+        };
+        let _ = s.open_name_review(sign_review::NameSign::Commit(plan), me);
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::Name(sign_review::NameSign::Commit(_)),
+                ..
+            }
+        ));
+        // The commit's own note survives beside the key's.
+        assert!(review.note.as_deref().unwrap().contains("blinded hash"));
+
+        // Addressed to anyone else, nothing opens.
+        let mut other = screen_with_security_key();
+        let _ = other.open_name_review(
+            sign_review::NameSign::RegisterXns {
+                namespace: "kao".into(),
+                label: "me".into(),
+            },
+            addr(0xEE),
+        );
+        assert!(other.sign_review.is_none());
     }
 
     #[test]

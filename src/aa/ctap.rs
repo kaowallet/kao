@@ -66,8 +66,48 @@ impl Device {
     }
 }
 
+/// Give the system's HID layer a thread that lives as long as the process. Only macOS needs
+/// it; elsewhere this does nothing.
+///
+/// hidapi keeps one HID manager for the whole process, created on first use and scheduled on
+/// the run loop of whichever thread that was. IOKit goes on using that run loop without
+/// keeping it alive: every device the manager later discovers is scheduled onto it. Kao's HID
+/// work runs on the blocking pool, whose threads exit after a few idle seconds. Once the thread
+/// of the first scan was gone, the next enumeration that met a device new to the manager wrote
+/// to a freed run loop, and macOS killed the app with a trap inside IOKit (`trace trap`), which
+/// is not a panic and so nothing [`guarded`] can catch. Having a parked thread make that first
+/// use keeps the run loop valid for good.
+///
+/// Every entry point here calls it, so the order of calls doesn't matter. It is also called at
+/// startup, because the Ledger stack links the same hidapi code and shares the manager: a
+/// Ledger connected first would otherwise tie it to one of its own short-lived threads.
+pub fn anchor_hid() {
+    #[cfg(target_os = "macos")]
+    {
+        static ANCHORED: std::sync::Once = std::sync::Once::new();
+        ANCHORED.call_once(|| {
+            let (done, wait) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("hid-anchor".into())
+                .spawn(move || {
+                    // Listing keys is the library's lightest call that initializes hidapi.
+                    let _ = guarded(ctap_hid_fido2::get_fidokey_devices);
+                    let _ = done.send(());
+                    loop {
+                        std::thread::park();
+                    }
+                });
+            // Nobody may reach hidapi before the anchor has: wait for it.
+            if spawned.is_ok() {
+                let _ = wait.recv();
+            }
+        });
+    }
+}
+
 /// The FIDO security keys plugged in right now.
 pub fn devices() -> Vec<Device> {
+    anchor_hid();
     guarded(ctap_hid_fido2::get_fidokey_devices)
         .unwrap_or_default()
         .into_iter()
@@ -262,6 +302,7 @@ pub fn sign(
 }
 
 fn open(device: &Device) -> Result<FidoKeyHid, AaError> {
+    anchor_hid();
     // The library can print a touch prompt and debug traces to stdout; Kao shows its own.
     let cfg = LibCfg {
         enable_log: false,

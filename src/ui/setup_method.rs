@@ -170,7 +170,7 @@ impl SetupMethodScreen {
             t.a1,
             "4",
             "Hardware Wallet",
-            "Connect a Ledger or Trezor device",
+            "Connect a Ledger, Trezor or security key",
             Message::ConnectHardwareWallet,
         );
         let watch_card = method_card(

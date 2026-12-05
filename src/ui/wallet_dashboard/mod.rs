@@ -305,6 +305,9 @@ pub enum WcSignKind {
     Personal,
     Typed,
     EoaTx,
+    /// A security-key smart account's operation, answered with the hash of the transaction
+    /// that included it.
+    UserOp,
     SafeExecute,
     SafePropose,
     SafeMessage,
@@ -7076,6 +7079,10 @@ impl WalletScreen {
                         // the anti-clickjack arming window.
                         if review.is_walletconnect() {
                             self.wc_on_prepared();
+                            focus_pin |= self
+                                .sign_review
+                                .as_ref()
+                                .is_some_and(|r| r.needs_pin() && !r.confirm_disabled);
                         }
                         // Whoever would send and pay for a Safe execution is
                         // named before Confirm, in both flows that execute one.

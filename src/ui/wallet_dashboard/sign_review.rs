@@ -611,6 +611,15 @@ pub enum WcSignPlan {
         /// set, Confirm only ever sends these exact bytes again: nothing is quoted or signed anew.
         unconfirmed: Option<UnconfirmedTx>,
     },
+    /// A dapp transaction from a security-key smart account, carried by an ERC-4337 operation.
+    UserOp {
+        from: Address,
+        /// The dapp's call. Kept to prepare again; what is signed is `prepared`.
+        call: crate::aa::erc7579::Call,
+        /// The operation the review shows, pinned when its prepare lands. Confirm signs exactly
+        /// this one.
+        prepared: Option<crate::aa::send::Prepared>,
+    },
     SafeTx {
         req: super::tx_builder::SafeBatchRequest,
         can_execute: bool,
@@ -1093,7 +1102,14 @@ impl SignReview {
 
     /// Whether Confirm needs the security key's PIN typed first.
     pub fn needs_pin(&self) -> bool {
-        matches!(self.action, SignAction::UserOp { .. })
+        matches!(
+            self.action,
+            SignAction::UserOp { .. }
+                | SignAction::WalletConnect {
+                    plan: WcSignPlan::UserOp { .. },
+                    ..
+                }
+        )
     }
 
     /// Whether Confirm / Secondary may act at `now`: always, unless the review

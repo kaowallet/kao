@@ -132,7 +132,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          # libfuse2 for the AppImage; libudev-dev is hidapi's Linux backend,
+          # libfuse2 for the AppImage; libudev-dev is for hidapi's linux-native backend (libudev-sys),
           # pulled in by ctap-hid-fido2 for security-key signing.
           sudo apt-get install -y libfuse2 libudev-dev pkg-config
 

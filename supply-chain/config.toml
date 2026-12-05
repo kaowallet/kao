@@ -1054,10 +1054,6 @@ criteria = "safe-to-deploy"
 version = "0.8.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.ctap-hid-fido2]]
-version = "3.6.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.ctor]]
 version = "0.10.1"
 criteria = "safe-to-deploy"
@@ -1615,6 +1611,10 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.hermit-abi]]
+version = "0.3.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.hermit-abi]]
 version = "0.5.3"
 criteria = "safe-to-deploy"
 
@@ -1890,6 +1890,10 @@ criteria = "safe-to-deploy"
 version = "2.4.10"
 criteria = "safe-to-deploy"
 
+[[exemptions.io-lifetimes]]
+version = "1.0.11"
+criteria = "safe-to-deploy"
+
 [[exemptions.ipconfig]]
 version = "0.3.4"
 criteria = "safe-to-deploy"
@@ -2156,6 +2160,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.libsecp256k1-gen-genmult]]
 version = "0.3.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.libudev-sys]]
+version = "0.1.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.libusb1-sys]]
@@ -3892,6 +3900,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.ucd-trie]]
 version = "0.1.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.udev]]
+version = "0.9.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.uds_windows]]

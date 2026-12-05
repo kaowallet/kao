@@ -136,6 +136,77 @@ pub fn create_credential(
     )
 }
 
+/// A Kao credential found on a key: enough to rebuild the account it owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCredential {
+    pub key: WebAuthnKey,
+    /// The name stored beside it at creation (see [`create_credential`]). Device-supplied
+    /// text: a hint for display, never an input to anything that is signed.
+    pub name: String,
+}
+
+/// The Kao credentials stored on the key, so an account removed from Kao (or a wallet file that
+/// was lost) can be rebuilt from the key alone. Needs the PIN but no touch, and signs nothing.
+///
+/// Empty when the key holds none. Fails on a key without FIDO2 credential management, which
+/// can sign for an account but can't list them.
+pub fn stored_credentials(
+    device: &Device,
+    pin: &SecretString,
+) -> Result<Vec<StoredCredential>, AaError> {
+    let fido = open(device)?;
+    let listing_error = |text: String| {
+        if text.contains("CTAP1_ERR_INVALID_COMMAND") || text.contains("CTAP2_ERR_UNSUPPORTED") {
+            AaError::Unsupported(
+                "this security key can't list the accounts stored on it (it has no FIDO2 \
+                 credential management)"
+                    .into(),
+            )
+        } else {
+            device_error(&text)
+        }
+    };
+
+    let relying_parties =
+        match guarded(|| fido.credential_management_enumerate_rps(Some(pin.expose_secret())))? {
+            Ok(found) => found,
+            // An empty key answers the listing with "no credentials" rather than an empty list.
+            Err(e) if e.to_string().contains("CTAP2_ERR_NO_CREDENTIALS") => return Ok(Vec::new()),
+            Err(e) => return Err(listing_error(e.to_string())),
+        };
+    let Some(kao) = relying_parties
+        .iter()
+        .find(|rp| rp.public_key_credential_rp_entity.id == RP_ID)
+    else {
+        return Ok(Vec::new());
+    };
+    let credentials = match guarded(|| {
+        fido.credential_management_enumerate_credentials(Some(pin.expose_secret()), &kao.rpid_hash)
+    })? {
+        Ok(found) => found,
+        Err(e) if e.to_string().contains("CTAP2_ERR_NO_CREDENTIALS") => return Ok(Vec::new()),
+        Err(e) => return Err(listing_error(e.to_string())),
+    };
+
+    Ok(credentials
+        .into_iter()
+        .filter(|c| matches!(c.public_key.key_type, PublicKeyType::Ecdsa256))
+        // A credential whose key isn't a valid P-256 point was not made by Kao; skip it
+        // rather than fail the whole listing over it.
+        .filter_map(|c| {
+            let key = key_from_point(
+                &c.public_key.der,
+                c.public_key_credential_descriptor.id.into(),
+            )
+            .ok()?;
+            Some(StoredCredential {
+                key,
+                name: escape_and_clamp(&c.public_key_credential_user_entity.name, MAX_DEVICE_TEXT),
+            })
+        })
+        .collect())
+}
+
 /// Have the key sign an operation hash with the credential behind `key`. It asks for a touch.
 ///
 /// The result is checked before it is returned: the assertion's flags and client data against
@@ -401,6 +472,27 @@ mod tests {
             println!("- {}: PIN retries {:?}", device.label, pin_retries(device));
         }
         assert!(!found.is_empty(), "no FIDO security key found");
+    }
+
+    /// Lists the Kao credentials on the plugged-in key, with the address each would own.
+    /// Needs the PIN in `KAO_FIDO_PIN`; no touch, and nothing is written to the key.
+    #[test]
+    #[ignore = "needs a security key and its PIN in KAO_FIDO_PIN"]
+    fn manual_list_credentials() {
+        let pin: SecretString = std::env::var("KAO_FIDO_PIN")
+            .expect("set KAO_FIDO_PIN to the key's FIDO2 PIN")
+            .into();
+        let found = devices();
+        assert_eq!(found.len(), 1, "plug in exactly one security key");
+        let stored = stored_credentials(&found[0], &pin).expect("list credentials");
+        println!("{} Kao credential(s) on {}", stored.len(), found[0].label);
+        for c in stored {
+            println!("- {:?}, credential id {}", c.name, c.key.credential_id);
+            for implementation in Implementation::ALL {
+                let account = implementation.account(c.key.clone(), U256::ZERO).unwrap();
+                println!("    {:<22}= {}", implementation.label(), account.address());
+            }
+        }
     }
 
     /// Creates a credential, derives both accounts from it, and signs a test hash with it.

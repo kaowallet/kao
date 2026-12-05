@@ -141,12 +141,11 @@ impl Kind {
                 "Kao only watches this address — you can add it again any time.",
                 "Remove",
             ),
-            // The credential survives on the key, but Kao holds the only
-            // record of which account it belongs to and has no way yet to
-            // read that back from the key. Say so rather than promise a
-            // re-add that doesn't exist.
+            // The key stores the credential, and the security-key screen can
+            // list it and rebuild the account (same key, same address).
             Kind::SecurityKey => (
-                "The credential stays on your security key, but Kao can't yet add                  this account back from it. Removing it while it holds funds can                  leave them out of reach.",
+                "The credential stays on your security key. To add the account back, choose \
+                 \"Use a Security Key\" when adding an account, then \"Add it back\".",
                 "Remove",
             ),
         }
@@ -904,9 +903,10 @@ mod tests {
         }
         let (watch_says, _) = Kind::ViewOnly.removal_terms();
         assert!(watch_says.contains("add it again"));
-        // No re-add exists for a security-key account, so none is promised.
+        // Adding it back needs the key, so it is not "any time".
         let (key_says, _) = Kind::SecurityKey.removal_terms();
-        assert!(key_says.contains("can't yet add"));
+        assert!(key_says.contains("stays on your security key"));
+        assert!(key_says.contains("Add it back"));
         assert!(!key_says.contains("any time"));
     }
 

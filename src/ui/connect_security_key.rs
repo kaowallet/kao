@@ -21,7 +21,7 @@ use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 use crate::aa::account::Implementation;
-use crate::aa::ctap::{self, Device};
+use crate::aa::ctap::{self, Device, StoredCredential};
 use crate::aa::zerodev::WebAuthnKey;
 use crate::settings;
 use crate::trace::SecretInput;
@@ -69,6 +69,10 @@ pub enum Message {
     Created(Result<WebAuthnKey, Failure>),
     Proved(Result<(), Failure>),
     RetryProof,
+    /// Look on the key for accounts made earlier, instead of making a new one.
+    FindExisting,
+    Listed(Result<Vec<StoredCredential>, Failure>),
+    PickAccount(usize),
     Continue,
     BackPressed,
     KeyboardEvent(keyboard::Event),
@@ -99,6 +103,55 @@ struct Form {
     implementation: Implementation,
     pin: Zeroizing<String>,
     error: Option<String>,
+    /// The account is being added back from a credential already on the key, not created.
+    restoring: bool,
+}
+
+/// An account a credential on the key could own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    key: WebAuthnKey,
+    implementation: Implementation,
+    address: Address,
+}
+
+/// The accounts to offer for the credentials found on a key. The name stored beside a
+/// credential says which contract it was made for; one without a recognizable name is offered
+/// under both, since the key alone can't tell. The name only decides what is listed: the
+/// address is derived from the key, and the user picks by address.
+fn candidates(stored: Vec<StoredCredential>) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for credential in stored {
+        let named = Implementation::ALL
+            .into_iter()
+            .find(|i| credential.name == credential_name(*i));
+        let offered = match named {
+            Some(implementation) => vec![implementation],
+            None => Implementation::ALL.to_vec(),
+        };
+        for implementation in offered {
+            let Ok(account) =
+                wallet::security_key_account(implementation, 0, credential.key.clone())
+            else {
+                continue;
+            };
+            let Some(address) = wallet::account_address(&account) else {
+                continue;
+            };
+            out.push(Candidate {
+                key: credential.key.clone(),
+                implementation,
+                address,
+            });
+        }
+    }
+    out
+}
+
+/// The name stored on the key beside a credential; key-management tools list it, and
+/// [`candidates`] reads it back.
+fn credential_name(implementation: Implementation) -> String {
+    format!("Kao ({})", implementation.short_label())
 }
 
 // Not derived: the PIN must never reach a log or a panic message.
@@ -121,6 +174,13 @@ enum Stage {
     Form(Form),
     /// First touch: the key is creating the credential.
     Creating(Form),
+    /// The key is listing the credentials it holds. No touch.
+    Finding(Form),
+    /// Accounts found on the key; the user picks one by address.
+    Choosing {
+        form: Form,
+        found: Vec<Candidate>,
+    },
     /// Second touch: the new credential is signing a test hash.
     Proving {
         form: Form,
@@ -136,6 +196,8 @@ enum Stage {
         account: AccountDescriptor,
         address: Address,
         implementation: Implementation,
+        /// Added back from the key, not newly created.
+        restored: bool,
     },
 }
 
@@ -146,6 +208,8 @@ impl Stage {
             Stage::Picking(_) => "Picking",
             Stage::Form(_) => "Form",
             Stage::Creating(_) => "Creating",
+            Stage::Finding(_) => "Finding",
+            Stage::Choosing { .. } => "Choosing",
             Stage::Proving { .. } => "Proving",
             Stage::ProofFailed { .. } => "ProofFailed",
             Stage::Done { .. } => "Done",
@@ -286,10 +350,12 @@ impl ConnectSecurityKeyScreen {
                                 account,
                                 address,
                                 implementation: form.implementation,
+                                restored: form.restoring,
                             };
                         }
                         Err(e) => {
                             form.error = Some(e.to_string());
+                            form.restoring = false;
                             self.stage = Stage::Form(form);
                         }
                     },
@@ -315,6 +381,65 @@ impl ConnectSecurityKeyScreen {
                 self.stage = Stage::Proving { form, key };
                 (task, None)
             }
+            Message::FindExisting => {
+                let Stage::Form(form) = &mut self.stage else {
+                    return (Task::none(), None);
+                };
+                if form.pin.is_empty() {
+                    form.error = Some("enter the key's PIN to look for accounts on it".into());
+                    return (focus_widget(PIN_INPUT_ID), None);
+                }
+                form.error = None;
+                let task = find_task(form.device.clone(), form.pin.clone());
+                self.advance(Stage::Finding);
+                (task, None)
+            }
+            Message::Listed(result) => {
+                let Stage::Finding(_) = &self.stage else {
+                    return (Task::none(), None);
+                };
+                let Stage::Finding(mut form) = self.take_stage() else {
+                    unreachable!("checked above");
+                };
+                match result.map(candidates) {
+                    Ok(found) if !found.is_empty() => {
+                        self.stage = Stage::Choosing { form, found };
+                        (Task::none(), None)
+                    }
+                    Ok(_) => {
+                        form.error = Some("no Kao accounts are stored on this key".into());
+                        self.stage = Stage::Form(form);
+                        (focus_widget(PIN_INPUT_ID), None)
+                    }
+                    Err(failure) => {
+                        form.retries = failure.retries.or(form.retries);
+                        form.error = Some(failure.message);
+                        self.stage = Stage::Form(form);
+                        (focus_widget(PIN_INPUT_ID), None)
+                    }
+                }
+            }
+            Message::PickAccount(i) => {
+                let Stage::Choosing { found, .. } = &self.stage else {
+                    return (Task::none(), None);
+                };
+                let Some(picked) = found.get(i).cloned() else {
+                    return (Task::none(), None);
+                };
+                let Stage::Choosing { mut form, .. } = self.take_stage() else {
+                    unreachable!("checked above");
+                };
+                form.implementation = picked.implementation;
+                form.restoring = true;
+                // The listing proved nothing about signing: one touch shows this key and PIN
+                // still sign for the credential before the account is added.
+                let task = prove_task(form.device.clone(), picked.key.clone(), form.pin.clone());
+                self.stage = Stage::Proving {
+                    form,
+                    key: picked.key,
+                };
+                (task, None)
+            }
             Message::Continue => self.finish(),
             Message::BackPressed => self.back(),
             Message::KeyboardEvent(keyboard::Event::KeyPressed { key, .. }) => match key {
@@ -336,6 +461,7 @@ impl ConnectSecurityKeyScreen {
             implementation: Implementation::Kernel,
             pin: Zeroizing::new(String::new()),
             error: None,
+            restoring: false,
         });
         focus_widget(PIN_INPUT_ID)
     }
@@ -367,6 +493,13 @@ impl ConnectSecurityKeyScreen {
     fn back(&mut self) -> (Task<Message>, Option<Outcome>) {
         match self.stage {
             Stage::Done { .. } => (Task::none(), None),
+            // From the list of found accounts, back is the form, not out of the screen.
+            Stage::Choosing { .. } => {
+                if let Stage::Choosing { form, .. } = self.take_stage() {
+                    self.stage = Stage::Form(form);
+                }
+                (focus_widget(PIN_INPUT_ID), None)
+            }
             _ => (Task::none(), Some(Outcome::Back)),
         }
     }
@@ -389,12 +522,24 @@ impl ConnectSecurityKeyScreen {
             Stage::Looking => (looking_body(t), true),
             Stage::Picking(found) => (picking_body(t, found), true),
             Stage::Form(form) => (form_body(t, form), true),
+            Stage::Finding(form) => (finding_body(t, &form.device.label), true),
+            Stage::Choosing { found, .. } => (choosing_body(t, found), true),
             Stage::Creating(form) => (
                 touch_body(
                     t,
-                    1,
+                    Some(1),
                     "Touch your security key",
                     "Creating the credential this account will be owned by.",
+                    &form.device.label,
+                ),
+                true,
+            ),
+            Stage::Proving { form, .. } if form.restoring => (
+                touch_body(
+                    t,
+                    None,
+                    "Touch your security key",
+                    "Checking it still signs for this account before adding it back.",
                     &form.device.label,
                 ),
                 true,
@@ -402,19 +547,22 @@ impl ConnectSecurityKeyScreen {
             Stage::Proving { form, .. } => (
                 touch_body(
                     t,
-                    2,
+                    Some(2),
                     "Touch it once more",
                     "Checking the new credential can sign before you get an address.",
                     &form.device.label,
                 ),
                 true,
             ),
-            Stage::ProofFailed { message, .. } => (proof_failed_body(t, message), true),
+            Stage::ProofFailed { message, form, .. } => {
+                (proof_failed_body(t, message, form.restoring), true)
+            }
             Stage::Done {
                 address,
                 implementation,
+                restored,
                 ..
-            } => (done_body(t, *address, *implementation), false),
+            } => (done_body(t, *address, *implementation, *restored), false),
         };
         let card = auth_card(t, CARD_WIDTH, body);
         let back_bar: Element<'_, Message> = if can_go_back {
@@ -491,13 +639,21 @@ fn create_task(
     pin: Zeroizing<String>,
     implementation: Implementation,
 ) -> Task<Message> {
-    // Stored on the key beside the credential; key-management tools list it.
-    let name = format!("Kao ({})", implementation.short_label());
+    let name = credential_name(implementation);
     Task::perform(
         on_key(device, move |device| {
             ctap::create_credential(device, &secret(&pin), &name)
         }),
         Message::Created,
+    )
+}
+
+fn find_task(device: Device, pin: Zeroizing<String>) -> Task<Message> {
+    Task::perform(
+        on_key(device, move |device| {
+            ctap::stored_credentials(device, &secret(&pin))
+        }),
+        Message::Listed,
     )
 }
 
@@ -830,6 +986,11 @@ fn form_body<'a>(t: KaoTheme, form: &'a Form) -> Element<'a, Message> {
                 .size(11)
                 .color(t.sub),
         ))
+        .push(vspace(12))
+        .push(centered(
+            link_button(t, "Already made one on this key? Add it back")
+                .on_press(Message::FindExisting),
+        ))
         .into()
 }
 
@@ -880,7 +1041,7 @@ fn touch_progress<'a>(t: KaoTheme, step: u8) -> Element<'a, Message> {
 
 fn touch_body<'a>(
     t: KaoTheme,
-    step: u8,
+    step: Option<u8>,
     title: &'a str,
     subtitle: &'a str,
     device: &'a str,
@@ -892,8 +1053,9 @@ fn touch_body<'a>(
         vspace(6),
         screen_subtitle(t, subtitle),
         vspace(20),
-        touch_progress(t, step),
-        vspace(18),
+        // The two pills count a new account's two touches; adding one back takes one.
+        step.map_or_else(|| Space::new().height(0).into(), |s| touch_progress(t, s)),
+        vspace(if step.is_some() { 18 } else { 0 }),
         centered(
             text(format!("…waiting for {device}"))
                 .size(12)
@@ -908,7 +1070,84 @@ fn touch_body<'a>(
     .into()
 }
 
-fn proof_failed_body<'a>(t: KaoTheme, message: &'a str) -> Element<'a, Message> {
+/// The key is listing its credentials: no touch, usually well under a second.
+fn finding_body<'a>(t: KaoTheme, device: &'a str) -> Element<'a, Message> {
+    column![
+        kao_hero(t, "(o_o)", 56.0),
+        vspace(12),
+        screen_title(t, "Looking on the key"),
+        vspace(6),
+        screen_subtitle(t, "Reading the accounts stored on it. No touch needed."),
+        vspace(20),
+        centered(
+            text(format!("…asking {device}"))
+                .size(12)
+                .color(t.sub)
+                .font(mono())
+        ),
+        vspace(18),
+        back_hint(t),
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
+}
+
+/// The accounts found on the key, each a row to pick, told apart by address.
+fn choosing_body<'a>(t: KaoTheme, found: &'a [Candidate]) -> Element<'a, Message> {
+    let mut list = column![].spacing(8);
+    for (i, c) in found.iter().enumerate() {
+        let line = row![
+            column![
+                text(c.implementation.label()).size(11).color(t.sub),
+                vspace(4),
+                text(c.address.to_string())
+                    .size(12)
+                    .color(t.text)
+                    .font(mono()),
+            ]
+            .width(Length::Fill),
+            text("→").size(18).color(t.a3).font(bold()),
+        ]
+        .align_y(Alignment::Center);
+        list = list.push(
+            mouse_area(tinted(
+                line,
+                t.ab3,
+                with_alpha(t.a3, 0.25),
+                Padding::from([11, 14]),
+            ))
+            .on_press(Message::PickAccount(i))
+            .interaction(iced::mouse::Interaction::Pointer),
+        );
+    }
+    column![
+        kao_hero(t, "(^_^)", 56.0),
+        vspace(12),
+        screen_title(
+            t,
+            if found.len() == 1 {
+                "Found an account"
+            } else {
+                "Accounts on this key"
+            }
+        ),
+        vspace(6),
+        screen_subtitle(
+            t,
+            "Pick the address you know. Adding it back takes one touch."
+        ),
+        vspace(20),
+        list,
+        vspace(16),
+        back_hint(t),
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
+}
+
+fn proof_failed_body<'a>(t: KaoTheme, message: &'a str, restoring: bool) -> Element<'a, Message> {
     column![
         kao_hero(t, "(╥﹏╥)", 56.0),
         vspace(12),
@@ -918,7 +1157,11 @@ fn proof_failed_body<'a>(t: KaoTheme, message: &'a str) -> Element<'a, Message> 
         vspace(14),
         screen_subtitle(
             t,
-            "The credential was created on the key, but no account was added.",
+            if restoring {
+                "No account was added."
+            } else {
+                "The credential was created on the key, but no account was added."
+            },
         ),
         vspace(4),
         screen_subtitle(t, "Trying again only needs a touch."),
@@ -936,7 +1179,21 @@ fn done_body<'a>(
     t: KaoTheme,
     address: Address,
     implementation: Implementation,
+    restored: bool,
 ) -> Element<'a, Message> {
+    let (made, chain, funds) = if restored {
+        (
+            "Found on your key, which signed for it.",
+            "It is the same address as before.",
+            "Whatever it held is still there.",
+        )
+    } else {
+        (
+            "Your key created it and signed for it.",
+            "Nothing is on-chain until its first transaction.",
+            "It can receive now. Its first send also deploys it, so fund it first.",
+        )
+    };
     let address_box = tinted(
         column![
             row![
@@ -958,18 +1215,22 @@ fn done_body<'a>(
     column![
         kao_hero(t, "\\(^o^)/", 56.0),
         vspace(12),
-        screen_title(t, "Account ready"),
+        screen_title(
+            t,
+            if restored {
+                "Account added back"
+            } else {
+                "Account ready"
+            }
+        ),
         vspace(6),
-        screen_subtitle(t, "Your key created it and signed for it."),
+        screen_subtitle(t, made),
         vspace(20),
         address_box,
         vspace(14),
-        screen_subtitle(t, "Nothing is on-chain until its first transaction."),
+        screen_subtitle(t, chain),
         vspace(4),
-        screen_subtitle(
-            t,
-            "It can receive now. Its first send also deploys it, so fund it first."
-        ),
+        screen_subtitle(t, funds),
         vspace(20),
         primary_button(t, "Continue", true).on_press(Message::Continue),
     ]
@@ -1144,6 +1405,139 @@ mod tests {
     }
 
     /// Results for a step the screen is no longer on are dropped.
+    fn stored(name: &str, key: WebAuthnKey) -> StoredCredential {
+        StoredCredential {
+            key,
+            name: name.into(),
+        }
+    }
+
+    /// A second key, so two credentials don't collide on one address.
+    fn other_key() -> WebAuthnKey {
+        WebAuthnKey {
+            credential_id: bytes!("aabbccddeeff00112233445566778899"),
+            ..fork_key()
+        }
+    }
+
+    /// A screen that has listed `found` on the key.
+    fn at_choosing(found: Vec<StoredCredential>) -> ConnectSecurityKeyScreen {
+        let mut s = at_form("123456");
+        s.update(Message::FindExisting);
+        assert!(matches!(s.stage, Stage::Finding(_)));
+        s.update(Message::Listed(Ok(found)));
+        s
+    }
+
+    #[test]
+    fn the_stored_name_decides_which_contracts_are_offered() {
+        let named = candidates(vec![stored("Kao (Nexus)", fork_key())]);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].implementation, Implementation::Nexus);
+        assert_eq!(
+            named[0].address,
+            address!("0xD85cd3198598ddaADD34d3c78F0D18a7C3B072C2")
+        );
+
+        // A name Kao didn't write says nothing, so both are offered.
+        let unnamed = candidates(vec![stored("Kao manual test", fork_key())]);
+        let offered: Vec<_> = unnamed.iter().map(|c| c.implementation).collect();
+        assert_eq!(offered, Implementation::ALL);
+        assert_eq!(
+            unnamed[0].address,
+            address!("0x5fD897f9C689885D3e21b812Dda1BcE23f41Ebf3")
+        );
+    }
+
+    #[test]
+    fn finding_needs_the_pin_and_an_empty_key_returns_to_the_form() {
+        let mut s = at_form("");
+        s.update(Message::FindExisting);
+        assert!(form(&s).error.as_deref().unwrap().contains("PIN"));
+
+        let s = at_choosing(Vec::new());
+        assert_eq!(
+            form(&s).error.as_deref(),
+            Some("no Kao accounts are stored on this key")
+        );
+        assert_eq!(form(&s).pin.as_str(), "123456");
+
+        let mut s = at_form("123456");
+        s.update(Message::FindExisting);
+        s.update(Message::Listed(Err(failure("wrong security key PIN", 7))));
+        assert_eq!(form(&s).retries, Some(7));
+        assert_eq!(form(&s).error.as_deref(), Some("wrong security key PIN"));
+    }
+
+    #[test]
+    fn a_found_account_is_added_back_only_after_the_key_signs() {
+        let mut s = at_choosing(vec![
+            stored("Kao (Kernel)", fork_key()),
+            stored("Kao (Nexus)", other_key()),
+        ]);
+        let Stage::Choosing { found, .. } = &s.stage else {
+            panic!("not choosing: {}", s.stage.name());
+        };
+        assert_eq!(found.len(), 2);
+        let wanted = found[1].clone();
+
+        // Out of range does nothing; Escape returns to the form, not out of the screen.
+        s.update(Message::PickAccount(9));
+        assert!(matches!(s.stage, Stage::Choosing { .. }));
+        let (_, outcome) = s.update(escape());
+        assert!(outcome.is_none());
+        assert!(matches!(s.stage, Stage::Form(_)));
+
+        s.update(Message::FindExisting);
+        s.update(Message::Listed(Ok(vec![
+            stored("Kao (Kernel)", fork_key()),
+            stored("Kao (Nexus)", other_key()),
+        ])));
+        s.update(Message::PickAccount(1));
+        assert!(matches!(s.stage, Stage::Proving { .. }));
+        let (_, outcome) = s.update(Message::Continue);
+        assert!(outcome.is_none(), "nothing to hand over before the proof");
+
+        s.update(Message::Proved(Ok(())));
+        let Stage::Done {
+            address, restored, ..
+        } = &s.stage
+        else {
+            panic!("not done: {}", s.stage.name());
+        };
+        assert!(*restored);
+        assert_eq!(*address, wanted.address);
+        let (_, outcome) = s.update(Message::Continue);
+        let Some(Outcome::SetupComplete { account }) = outcome else {
+            panic!("no account handed over");
+        };
+        let AccountDescriptor::SecurityKey {
+            implementation,
+            credential_id,
+            ..
+        } = &account
+        else {
+            panic!("not a security-key account");
+        };
+        assert_eq!(*implementation, Implementation::Nexus);
+        assert_eq!(credential_id.as_slice(), wanted.key.credential_id.as_ref());
+        assert_eq!(wallet::account_address(&account), Some(wanted.address));
+    }
+
+    #[test]
+    fn a_failed_proof_while_adding_back_says_nothing_was_created() {
+        let mut s = at_choosing(vec![stored("Kao (Kernel)", fork_key())]);
+        s.update(Message::PickAccount(0));
+        s.update(Message::Proved(Err(failure(
+            "this security key does not hold the account's credential",
+            8,
+        ))));
+        assert!(matches!(s.stage, Stage::ProofFailed { .. }));
+        let mut ui = simulator(s.view());
+        assert!(ui.find("No account was added.").is_ok());
+        assert!(ui.find("Try again").is_ok());
+    }
+
     #[test]
     fn stale_results_are_ignored() {
         let mut s = at_form("123456");
@@ -1243,6 +1637,21 @@ mod tests {
         done.update(Message::Created(Ok(fork_key())));
         done.update(Message::Proved(Ok(())));
         stages.push(("8-done", done));
+        let mut finding = at_form("123456");
+        finding.update(Message::FindExisting);
+        stages.push(("9-finding", finding));
+        let choosing = at_choosing(vec![
+            stored("Kao (Kernel)", fork_key()),
+            stored("Kao manual test", other_key()),
+        ]);
+        stages.push(("10-choosing", choosing));
+        let mut restoring = at_choosing(vec![stored("Kao (Kernel)", fork_key())]);
+        restoring.update(Message::PickAccount(0));
+        stages.push(("11-restoring-touch", restoring));
+        let mut restored = at_choosing(vec![stored("Kao (Kernel)", fork_key())]);
+        restored.update(Message::PickAccount(0));
+        restored.update(Message::Proved(Ok(())));
+        stages.push(("12-restored", restored));
 
         for (name, s) in &stages {
             let mut ui = iced_test::Simulator::with_size(

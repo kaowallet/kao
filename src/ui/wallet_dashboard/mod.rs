@@ -1903,7 +1903,14 @@ impl WalletScreen {
     /// own signer is irrelevant — the linked-owner count `swap_available`
     /// already checked is the whole question.
     fn can_swap(&self) -> bool {
-        self.swap_available() && (self.active_safe.is_some() || self.signer.can_sign())
+        self.swap_available()
+            && (self.active_safe.is_some() || self.signer.can_sign() || self.cow_presigns())
+    }
+
+    /// Whether the active identity places CoW orders by pre-signing them on chain: a
+    /// security-key smart account, which has no signature the orderbook would take.
+    fn cow_presigns(&self) -> bool {
+        self.active_safe.is_none() && self.active_is_security_key()
     }
 
     /// The address that owns / receives CoW orders for the active identity —
@@ -2055,7 +2062,21 @@ impl WalletScreen {
     /// — or is another flow's (a result landing on a rebuilt dashboard), which
     /// must not have its signing phase cleared.
     fn resolve_cow_error(&mut self, host: CowHost, msg: String) {
-        if let Some(r) = self
+        if let Some(r) = self.sign_review.as_mut().filter(|r| is_cow_user_op(r)) {
+            // The operation is on chain; only the order's posting failed. The review
+            // can only be closed now, so the pane keeps the reason too.
+            r.signing_since = None;
+            r.signing_progress = None;
+            r.error = Some(msg.clone());
+            match host {
+                CowHost::Modal => {
+                    if let Modal::Swap(p) = &mut self.modal {
+                        p.placement_failed(msg);
+                    }
+                }
+                CowHost::Apps => self.apps.placement_failed(msg),
+            }
+        } else if let Some(r) = self
             .sign_review
             .as_mut()
             .filter(|r| matches!(r.action, sign_review::SignAction::Cow { .. }))
@@ -2810,7 +2831,20 @@ impl WalletScreen {
                 self.commit_pool_deposit_index(sign);
                 self.order_op_in_flight = true;
             }
+            sign_review::UserOpOrigin::Cow { .. } | sign_review::UserOpOrigin::CowCancel { .. } => {
+                self.order_op_in_flight = true
+            }
         }
+        // A swap tells the orderbook about the order between the key's signature
+        // and the bundler: a refusal there costs nothing.
+        let before_submit = match &origin {
+            sign_review::UserOpOrigin::Cow { draft, quote, .. } => Some(cow_presign_announce(
+                (**draft).clone(),
+                (**quote).clone(),
+                prepared.op.sender,
+            )),
+            _ => None,
+        };
         let pin: secrecy::SecretString = match self.sign_review.as_mut() {
             Some(r) => {
                 r.signing_since = Some(Instant::now());
@@ -2836,6 +2870,9 @@ impl WalletScreen {
                 .await
                 .map_err(|_| "signing with the security key stopped unexpectedly".to_string())?
                 .map_err(|e| e.to_string())?;
+                if let Some(announce) = before_submit {
+                    announce.await?;
+                }
                 let hash = crate::aa::send::submit(&bundler, &signed)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -4617,6 +4654,9 @@ impl WalletScreen {
         if self.sign_review.is_some() {
             return Task::none();
         }
+        if self.cow_presigns() {
+            return self.open_cow_user_op_review(host, draft, quote);
+        }
         let seq = next_task_seq();
         let user = match self.build_signer_context(SafeNeed::Swap) {
             Ok(ctx) => ctx.display_from(),
@@ -4703,6 +4743,93 @@ impl WalletScreen {
         )
     }
 
+    /// A swap from a security-key smart account. It can't sign an order, so one
+    /// operation approves the sell token (when needed) and pre-signs the order at
+    /// the settlement contract; selling ETH is the same on-chain EthFlow order an
+    /// EOA places. The order panel is the one an EOA reviews, and the operation
+    /// under it carries the UID of exactly that order.
+    fn open_cow_user_op_review(
+        &mut self,
+        host: CowHost,
+        draft: SwapDraft,
+        quote: crate::cow::api::QuoteResponse,
+    ) -> Task<Message> {
+        let user = self.address;
+        let mut order = build_order_review(&draft, &quote, user);
+        order.presigned = !draft.is_native;
+        let title = format!(
+            "Swap {} {} → {}",
+            order.sell_amount, order.sell_symbol, order.buy_symbol
+        );
+        let note = if draft.is_native {
+            "Selling native ETH is an on-chain order."
+        } else {
+            "This account approves the order on chain (a pre-signature) instead of signing \
+             it, so placing it costs a fee. CoW solvers still pay to settle it."
+        };
+        let network = self.network.clone();
+        let (d, q) = (draft.clone(), quote.clone());
+        let calls: UserOpCalls =
+            Box::pin(async move { cow_user_op_calls(&network, &d, &q, user).await });
+        let task = self.open_user_op_review_from(
+            draft.chain.into(),
+            user,
+            calls,
+            title,
+            None,
+            Some(note.to_string()),
+            sign_review::UserOpOrigin::Cow {
+                host,
+                draft: Box::new(draft),
+                quote: Box::new(quote),
+            },
+        );
+        if let Some(r) = self.sign_review.as_mut() {
+            r.steps.push(sign_review::SignStep::Typed(order));
+        }
+        task
+    }
+
+    /// Cancel a security-key account's pre-signed order: `invalidateOrder` at the
+    /// settlement contract, which no signature could do for it.
+    fn open_cow_cancel_user_op_review(&mut self, host: CowHost, uid: String) -> Task<Message> {
+        let Some(o) = self
+            .tracked_orders
+            .iter()
+            .find(|o| o.uid == uid && o.owner == self.address)
+        else {
+            return Task::none();
+        };
+        let Ok(raw) = alloy::hex::decode(&uid) else {
+            return Task::none();
+        };
+        let (sell_s, _) = crate::portfolio::format_token_balance(o.sell_amount, o.sell_decimals);
+        let title = format!(
+            "Cancel order — {} {} → {}",
+            trim_trailing_decimal_zeros(&sell_s),
+            o.sell_symbol,
+            o.buy_symbol
+        );
+        let chain = o.chain;
+        self.open_user_op_review_for(
+            chain.into(),
+            self.address,
+            vec![crate::aa::erc7579::Call {
+                to: cow::SETTLEMENT,
+                value: U256::ZERO,
+                data: cow::presign::invalidate_calldata(&raw),
+            }],
+            title,
+            Some(format!("Order {}", short_order_uid(&uid))),
+            Some(
+                "On-chain cancellation: this account invalidates the order at CoW's \
+                 settlement contract. It costs a fee."
+                    .to_string(),
+            ),
+            sign_review::UserOpOrigin::CowCancel { host, uid },
+        )
+    }
+
     /// Open a confirm gate for an off-chain order cancellation. It's an EIP-712
     /// signature (no calldata, no value), so there are no legs to decode — just a
     /// "this is what you're cancelling" panel the user confirms.
@@ -4719,6 +4846,9 @@ impl WalletScreen {
         // Without this the overlay opened with Confirm live over a signature
         // that cannot be produced, and confirming parked the view-only signer
         // (blocking add-account) to buy an alloy `UnsupportedOperation` string.
+        if self.cow_presigns() {
+            return self.open_cow_cancel_user_op_review(host, uid);
+        }
         if let Err(msg) = self.build_signer_context(SafeNeed::Swap) {
             self.resolve_cow_error(host, msg);
             return Task::none();
@@ -6290,20 +6420,58 @@ impl WalletScreen {
                                     sign_review::UserOpOrigin::Pool(sign) if sent => {
                                         return (self.report_pool_user_op(&sign, Err(e)), None);
                                     }
+                                    sign_review::UserOpOrigin::Cow { host, .. }
+                                    | sign_review::UserOpOrigin::CowCancel { host, .. }
+                                        if sent =>
+                                    {
+                                        match host {
+                                            CowHost::Modal => {
+                                                if let Modal::Swap(p) = &mut self.modal {
+                                                    p.placement_failed(e);
+                                                }
+                                            }
+                                            CowHost::Apps => self.apps.placement_failed(e),
+                                        }
+                                    }
                                     sign_review::UserOpOrigin::Name(_)
                                     | sign_review::UserOpOrigin::Pool(_)
+                                    | sign_review::UserOpOrigin::Cow { .. }
+                                    | sign_review::UserOpOrigin::CowCancel { .. }
                                     | sign_review::UserOpOrigin::TxBuilder => {}
                                 }
                                 return (Task::none(), None);
                             }
                             Ok(hash) => hash,
                         };
+                        // A swap isn't done at inclusion: the order still has to be
+                        // with the orderbook. The review stays up, still waiting,
+                        // until `SignTag::Cow` reports the tracked order.
+                        if let sign_review::UserOpOrigin::Cow { host, draft, quote } = origin {
+                            self.order_op_in_flight = true;
+                            let user = self.address;
+                            return (
+                                Task::batch([
+                                    self.refresh_verification_task(),
+                                    spawn_cow_presign_finish(host, *draft, *quote, user),
+                                ]),
+                                None,
+                            );
+                        }
                         self.sign_review = None;
                         let mut tasks = vec![
                             self.refresh_verification_task(),
                             self.fetch_portfolio_task(),
                         ];
                         match origin {
+                            // Returned above.
+                            sign_review::UserOpOrigin::Cow { .. } => {}
+                            sign_review::UserOpOrigin::CowCancel { uid, .. } => {
+                                if let Some(o) =
+                                    self.tracked_orders.iter_mut().find(|o| o.uid == uid)
+                                {
+                                    o.status = OrderStatus::Cancelled;
+                                }
+                            }
                             sign_review::UserOpOrigin::Send => {
                                 if let Modal::Send(p) = &mut self.modal {
                                     let _ = p.update(send::Message::BroadcastDone(Ok(hash)));
@@ -6632,6 +6800,7 @@ impl WalletScreen {
                                 // dashboard must not close another flow's review.
                                 if self.sign_review.as_ref().is_some_and(|r| {
                                     matches!(r.action, sign_review::SignAction::Cow { .. })
+                                        || is_cow_user_op(r)
                                 }) {
                                     self.sign_review = None;
                                 }
@@ -6820,7 +6989,12 @@ impl WalletScreen {
                         return (task, None);
                     }
                     Some(swap::Outcome::RequestQuote(draft)) => {
-                        let q = spawn_cow_quote(CowHost::Modal, draft, self.order_owner());
+                        let q = spawn_cow_quote(
+                            CowHost::Modal,
+                            draft,
+                            self.order_owner(),
+                            self.cow_presigns(),
+                        );
                         return (Task::batch([task, q]), None);
                     }
                     Some(swap::Outcome::RequestPlace { draft, quote }) => {
@@ -6857,7 +7031,12 @@ impl WalletScreen {
                 };
                 let (task, out): (Task<Message>, Option<Outcome>) = match outcome {
                     Some(apps::Outcome::RequestQuote(draft)) => (
-                        spawn_cow_quote(CowHost::Apps, draft, self.order_owner()),
+                        spawn_cow_quote(
+                            CowHost::Apps,
+                            draft,
+                            self.order_owner(),
+                            self.cow_presigns(),
+                        ),
                         None,
                     ),
                     Some(apps::Outcome::RequestPlace { draft, quote }) => {
@@ -11745,6 +11924,7 @@ fn build_order_review(
     let eip712 =
         crate::sign::digest::Eip712Digests::of(&order, &crate::cow::order::cow_domain(draft.chain));
     sign_review::OrderReview {
+        presigned: false,
         chain: draft.chain,
         sell_amount,
         sell_symbol: draft.sell_symbol.clone(),
@@ -12991,9 +13171,18 @@ fn spawn_broadcast_task(
 /// Build the `/quote` request for a draft. A native-ETH sell quotes against the
 /// EthFlow contract (eip1271, on-chain order); an ERC-20 sell quotes as the user
 /// (eip712). The receiver is always the user.
-fn cow_quote_request(draft: &SwapDraft, user: Address) -> crate::cow::api::QuoteRequest {
+///
+/// `presign`: the user is a contract account that pre-signs its orders on chain. The quote
+/// has to say so, or the orderbook won't match the order to it.
+fn cow_quote_request(
+    draft: &SwapDraft,
+    user: Address,
+    presign: bool,
+) -> crate::cow::api::QuoteRequest {
     let (from, signing_scheme, onchain_order) = if draft.is_native {
         (cow::ETHFLOW, "eip1271".to_string(), true)
+    } else if presign {
+        (user, "presign".to_string(), false)
     } else {
         (user, "eip712".to_string(), false)
     };
@@ -13276,11 +13465,218 @@ fn spawn_name_set_recipient(
     )
 }
 
+/// Whether `review` is a security-key account's swap: an operation whose result is an order.
+fn is_cow_user_op(review: &sign_review::SignReview) -> bool {
+    matches!(
+        review.action,
+        sign_review::SignAction::UserOp {
+            origin: sign_review::UserOpOrigin::Cow { .. },
+            ..
+        }
+    )
+}
+
+/// The EthFlow order a native sell creates, from the draft and quote under review.
+fn cow_ethflow_order(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> cow::ethflow::EthFlowData {
+    let q = &quote.quote;
+    cow::ethflow::build_ethflow_data(
+        draft.buy_token,
+        user,
+        q.sell_amount.saturating_add(q.fee_amount),
+        q.buy_amount,
+        q.valid_to,
+        quote.id.unwrap_or_default(),
+        draft.slippage_bps,
+        cow::market_app_data(draft.slippage_bps).1,
+    )
+}
+
+/// The order a security-key account pre-signs for the draft and quote under review. Review,
+/// signing and posting all build it here, so they can't name different orders.
+fn cow_presign_order(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> cow::presign::PresignOrder {
+    let q = &quote.quote;
+    cow::presign::build(
+        draft.chain,
+        user,
+        draft.sell_token,
+        draft.buy_token,
+        q.sell_amount.saturating_add(q.fee_amount),
+        q.buy_amount,
+        q.valid_to,
+        draft.slippage_bps,
+    )
+}
+
+/// The calls a security-key account's swap operation carries: selling ETH, the EthFlow
+/// `createOrder`; selling a token, whatever approval of the vault relayer is missing, then the
+/// order's pre-signature.
+async fn cow_user_op_calls(
+    network: &Arc<dyn BalanceFetcher>,
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<Vec<crate::aa::erc7579::Call>, String> {
+    use crate::aa::erc7579::Call;
+    if draft.is_native {
+        let data = cow_ethflow_order(draft, quote, user);
+        return Ok(vec![Call {
+            to: cow::ETHFLOW,
+            value: cow::ethflow::msg_value(&data),
+            data: cow::ethflow::create_order_calldata(&data),
+        }]);
+    }
+    let provider = provider_for(network, crate::chain::NetworkId::Builtin(draft.chain))
+        .await
+        .ok_or("no execution RPC configured")?;
+    let order = cow_presign_order(draft, quote, user);
+    let allowance = cow::onchain::read_allowance(&provider, draft.sell_token, user).await?;
+    let mut calls: Vec<Call> = cow::presign::approvals(allowance, order.order.sellAmount)
+        .into_iter()
+        .map(|data| Call {
+            to: draft.sell_token,
+            value: U256::ZERO,
+            data,
+        })
+        .collect();
+    calls.push(Call {
+        to: cow::SETTLEMENT,
+        value: U256::ZERO,
+        data: cow::presign::presign_calldata(&order.uid),
+    });
+    Ok(calls)
+}
+
+/// Tell the orderbook about a security-key account's order before its operation is sent, so a
+/// refusal (an expired quote, a token CoW won't trade) costs no fee. The order waits there for
+/// its pre-signature. Two answers are fine: it already has the order (Confirm was retried), or
+/// it won't take it until the approval in the same operation is on chain — then it is posted
+/// after inclusion ([`cow_presign_finish`], which posts either way).
+async fn cow_presign_announce(
+    draft: SwapDraft,
+    quote: crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<(), String> {
+    let chain = draft.chain;
+    if draft.is_native {
+        // The order is created on chain and never posted: only its appData is. Best-effort,
+        // as for an EOA.
+        let (full, hash) = cow::market_app_data(draft.slippage_bps);
+        if let Err(e) = cow::api::upload_app_data(chain, &format!("{hash:#x}"), &full).await {
+            warn!(error = %e, "cow: appData upload failed (native order may book as limit)");
+        }
+        return Ok(());
+    }
+    let order = cow_presign_order(&draft, &quote, user);
+    let body = cow::presign::order_body(&order, user, quote.id);
+    match cow::api::post_order(chain, &body).await {
+        Ok(_) => Ok(()),
+        Err(e) if cow::presign::already_posted(&e) => Ok(()),
+        Err(e) if cow_waits_for_chain(&e) => {
+            info!(error = %e, "cow: the orderbook wants the approval on chain first");
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "CoW didn't take the order, so nothing was sent: {e}"
+        )),
+    }
+}
+
+/// Whether the orderbook's refusal is about balance or allowance: state the operation itself
+/// (or the block it lands in) changes.
+fn cow_waits_for_chain(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("allowance") || e.contains("balance") || e.contains("transfer")
+}
+
+/// A security-key account's swap operation is in a block: make sure the orderbook has the
+/// order, and hand back the order to track. Posting again is how this finds out; "already
+/// have it" is the usual answer. The orderbook can lag the chain by a few seconds, so a refusal
+/// about allowance is retried.
+async fn cow_presign_finish(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<TrackedOrder, String> {
+    let chain = draft.chain;
+    let q = &quote.quote;
+    let (uid, buy_amount) = if draft.is_native {
+        let data = cow_ethflow_order(draft, quote, user);
+        (
+            cow::order::uid_hex(&cow::ethflow::ethflow_uid(&data, chain)?),
+            cow::order::apply_slippage(q.buy_amount, draft.slippage_bps),
+        )
+    } else {
+        let order = cow_presign_order(draft, quote, user);
+        let body = cow::presign::order_body(&order, user, quote.id);
+        let mut attempt = 0u32;
+        loop {
+            match cow::api::post_order(chain, &body).await {
+                Ok(_) => break,
+                Err(e) if cow::presign::already_posted(&e) => break,
+                Err(e) if attempt < 5 && cow_waits_for_chain(&e) => {
+                    attempt += 1;
+                    warn!(attempt, error = %e, "cow: orderbook is behind the chain; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "The order is approved on chain, but CoW didn't take it ({e}). Nothing \
+                         will trade, and the pre-signature is void once the order expires."
+                    ));
+                }
+            }
+        }
+        (cow::order::uid_hex(&order.uid), order.order.buyAmount)
+    };
+    Ok(TrackedOrder {
+        uid,
+        chain,
+        owner: user,
+        kind: cow::order::OrderKind::Sell,
+        sell_token: draft.sell_token,
+        buy_token: draft.buy_token,
+        sell_symbol: draft.sell_symbol.clone(),
+        buy_symbol: draft.buy_symbol.clone(),
+        sell_amount: draft.sell_amount,
+        buy_amount,
+        sell_decimals: draft.sell_decimals,
+        buy_decimals: draft.buy_decimals,
+        valid_to: q.valid_to,
+        status: OrderStatus::Open,
+        executed: None,
+        is_ethflow: draft.is_native,
+    })
+}
+
+fn spawn_cow_presign_finish(
+    host: CowHost,
+    draft: SwapDraft,
+    quote: crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Task<Message> {
+    Task::perform(
+        async move { cow_presign_finish(&draft, &quote, user).await },
+        move |result| Message::Signed {
+            tag: SignTag::Cow { host },
+            signer: None,
+            result: result.map(|order| SignOutcome::Order(Box::new(order))),
+        },
+    )
+}
+
 /// Fetch a quote (the first network call — only ever from an explicit click).
-fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address) -> Task<Message> {
+fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address, presign: bool) -> Task<Message> {
     let chain = draft.chain;
     let seq = draft.quote_seq;
-    let req = cow_quote_request(&draft, user);
+    let req = cow_quote_request(&draft, user, presign);
     Task::perform(
         async move { crate::cow::api::get_quote(chain, &req).await },
         move |result| Message::CowQuote { host, seq, result },
@@ -16702,6 +17098,7 @@ mod tests {
             }),
             sign_review::SignStep::SafeMessage(sign_review::SafeMessageReview {
                 order: sign_review::OrderReview {
+                    presigned: false,
                     chain: Chain::Mainnet,
                     sell_amount: "1".into(),
                     sell_symbol: "A".into(),
@@ -20253,6 +20650,140 @@ mod tests {
         assert_eq!(late.apps.pool_pane().error(), Some("may still be included"));
     }
 
+    /// A security-key account's swap is an operation plus an order: the review
+    /// shows the order as approved on chain, inclusion hands over to the posting
+    /// step, and only the tracked order closes the review.
+    #[tokio::test]
+    async fn a_security_key_swap_presigns_its_order() {
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        assert!(s.cow_presigns() && s.can_swap());
+        let _ = s.open_cow_review(CowHost::Apps, sample_swap_draft(), sample_quote());
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(is_cow_user_op(review));
+        assert!(matches!(
+            review.steps.as_slice(),
+            [sign_review::SignStep::Typed(o)] if o.presigned && o.receiver == me
+        ));
+        assert!(review.note.as_deref().unwrap().contains("pre-signature"));
+
+        // Inclusion: still open, still serialized, waiting on the orderbook.
+        s.order_op_in_flight = true;
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_some(), "the order isn't placed yet");
+        assert!(s.order_op_in_flight);
+
+        // The tracked order closes it.
+        let order = tracked_order("0xabc", me, OrderStatus::Open, 1_900_000_000);
+        let _ = s.update(Message::Signed {
+            tag: SignTag::Cow {
+                host: CowHost::Apps,
+            },
+            signer: None,
+            result: Ok(SignOutcome::Order(Box::new(order))),
+        });
+        assert!(s.sign_review.is_none());
+        assert!(!s.order_op_in_flight);
+        assert!(s.tracked_orders.iter().any(|o| o.uid == "0xabc"));
+    }
+
+    /// On chain but not with the orderbook: the review says so and stays shut to
+    /// a second signature.
+    #[tokio::test]
+    async fn a_presigned_order_the_orderbook_refuses_is_reported_on_the_review() {
+        let mut s = screen_with_security_key();
+        let _ = s.open_cow_review(CowHost::Apps, sample_swap_draft(), sample_quote());
+        let r = s.sign_review.as_mut().unwrap();
+        r.signing_since = Some(Instant::now());
+        r.broadcast = Some(B256::repeat_byte(0x55));
+        let _ = s.update(Message::Signed {
+            tag: SignTag::Cow {
+                host: CowHost::Apps,
+            },
+            signer: None,
+            result: Err("CoW didn't take it".into()),
+        });
+        let r = s.sign_review.as_ref().expect("review kept");
+        assert_eq!(r.error.as_deref(), Some("CoW didn't take it"));
+        assert!(r.signing_since.is_none());
+        assert!(r.broadcast.is_some());
+    }
+
+    /// The operation carries exactly the reviewed order's UID, after whatever
+    /// approval is missing; the quote and the order body say "presign".
+    #[test]
+    fn a_presigned_swap_is_bound_to_the_reviewed_order() {
+        let (draft, quote, me) = (sample_swap_draft(), sample_quote(), addr(0x5A));
+        let order = cow_presign_order(&draft, &quote, me);
+        let review = build_order_review(&draft, &quote, me);
+        assert_eq!(order.uid[..32], review.eip712.digest[..]);
+        assert_eq!(order.order.receiver, me);
+        assert_eq!(
+            order.order.buyAmount,
+            cow::order::apply_slippage(quote.quote.buy_amount, draft.slippage_bps)
+        );
+        assert_eq!(
+            cow_quote_request(&draft, me, true).signing_scheme,
+            "presign"
+        );
+        assert_eq!(
+            cow_quote_request(&draft, me, false).signing_scheme,
+            "eip712"
+        );
+        let mut native = draft.clone();
+        native.is_native = true;
+        assert_eq!(
+            cow_quote_request(&native, me, true).signing_scheme,
+            "eip1271"
+        );
+        assert!(cow_waits_for_chain(
+            "cow create order: 400: InsufficientAllowance"
+        ));
+        assert!(!cow_waits_for_chain("cow create order: 400: QuoteNotFound"));
+    }
+
+    /// A pre-signed order is cancelled on chain, and only its owner's.
+    #[tokio::test]
+    async fn a_security_key_order_is_cancelled_on_chain() {
+        let uid = format!("0x{}", "ab".repeat(56));
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        s.tracked_orders
+            .push(tracked_order(&uid, me, OrderStatus::Open, 1_900_000_000));
+        let _ = s.open_cow_cancel_review(CowHost::Apps, uid.clone());
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::CowCancel { .. },
+                ..
+            }
+        ));
+        assert!(review.note.as_deref().unwrap().contains("On-chain"));
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_none());
+        assert_eq!(s.tracked_orders[0].status, OrderStatus::Cancelled);
+
+        let mut other = screen_with_security_key();
+        other.tracked_orders.push(tracked_order(
+            &uid,
+            addr(0xEE),
+            OrderStatus::Open,
+            1_900_000_000,
+        ));
+        let _ = other.open_cow_cancel_review(CowHost::Apps, uid);
+        assert!(other.sign_review.is_none());
+    }
+
     /// The pane is told which name write finished, not just that one did.
     #[tokio::test]
     async fn a_security_key_commit_hands_the_pane_its_plan() {
@@ -22567,6 +23098,7 @@ mod tests {
     /// The review's order panel for `order` — only `eip712` feeds the fingerprints.
     fn cow_order_review(order: &cow::order::Order, chain: Chain) -> sign_review::OrderReview {
         sign_review::OrderReview {
+            presigned: false,
             chain,
             sell_amount: String::new(),
             sell_symbol: String::new(),

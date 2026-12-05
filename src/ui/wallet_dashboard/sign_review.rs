@@ -273,6 +273,10 @@ pub struct OrderReview {
     /// byte-exact reconstruction of the signed order, so the EOA typed-data panel
     /// shows the Digest/Domain/Message the wallet actually signs.
     pub eip712: Eip712Digests,
+    /// The account doesn't sign this order: it approves it on chain (a security-key smart
+    /// account's pre-signature, in the operation shown under this panel). The digest is then
+    /// the first 32 bytes of the order UID that operation carries.
+    pub presigned: bool,
 }
 
 impl IntoTypedModel for OrderReview {
@@ -282,7 +286,12 @@ impl IntoTypedModel for OrderReview {
     /// done here, so the model stays render-only.
     fn to_typed_model(&self) -> TypedDataModel {
         TypedDataModel {
-            type_name: "CoW order — EIP-712 signature".to_string(),
+            type_name: if self.presigned {
+                "CoW order — approved on chain, not signed"
+            } else {
+                "CoW order — EIP-712 signature"
+            }
+            .to_string(),
             headline: Some(format!(
                 "Sell {} {} for at least {} {}",
                 self.sell_amount, self.sell_symbol, self.min_received, self.buy_symbol
@@ -723,6 +732,15 @@ pub enum UserOpOrigin {
     Name(NameSign),
     /// A Privacy Pools deposit or ragequit.
     Pool(PoolSign),
+    /// A CoW swap: the token approval and the order's pre-signature (or, selling ETH, the
+    /// on-chain order). The order is posted to the orderbook around it.
+    Cow {
+        host: CowHost,
+        draft: Box<SwapDraft>,
+        quote: Box<crate::cow::api::QuoteResponse>,
+    },
+    /// Cancelling a pre-signed CoW order on chain.
+    CowCancel { host: CowHost, uid: String },
 }
 
 /// A prepared Privacy Pools EOA transaction to sign. A deposit carries an
@@ -3203,6 +3221,7 @@ mod tests {
         // this mapping is exactly what `typed_panel` renders — so it doubles as the
         // pixel-identical guard for the panel refactor.
         let o = OrderReview {
+            presigned: false,
             chain: Chain::Mainnet,
             sell_amount: "1.5".into(),
             sell_symbol: "WETH".into(),
@@ -3273,6 +3292,7 @@ mod tests {
     /// A minimal `OrderReview` carrying `eip712` (the only field the mapping reads).
     fn order_with(eip712: Eip712Digests) -> OrderReview {
         OrderReview {
+            presigned: false,
             chain: Chain::Mainnet,
             sell_amount: "1".into(),
             sell_symbol: "A".into(),

@@ -698,7 +698,18 @@ pub enum SignAction {
     UserOp {
         account_index: usize,
         prepared: Option<crate::aa::send::Prepared>,
+        origin: UserOpOrigin,
     },
+}
+
+/// Which part of the wallet asked for a smart account's operation: where its
+/// result is reported once it is in a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserOpOrigin {
+    /// The Send pane.
+    Send,
+    /// The Transaction Builder: one call, or several made atomically.
+    TxBuilder,
 }
 
 /// A prepared Privacy Pools EOA transaction to sign. A deposit carries an
@@ -3930,6 +3941,7 @@ mod user_op_tests {
             SignAction::UserOp {
                 account_index: 0,
                 prepared: Some(p),
+                origin: UserOpOrigin::Send,
             },
         );
         r.legs_loading = false;

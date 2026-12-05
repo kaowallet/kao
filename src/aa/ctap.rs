@@ -20,6 +20,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use alloy::primitives::{B256, Bytes, U256, uint};
+use ctap_hid_fido2::fidokey::credential_management::credential_management_params::Credential;
 use ctap_hid_fido2::fidokey::{GetAssertionArgsBuilder, MakeCredentialArgsBuilder};
 use ctap_hid_fido2::public_key::{PublicKey, PublicKeyType};
 use ctap_hid_fido2::public_key_credential_user_entity::PublicKeyCredentialUserEntity;
@@ -155,24 +156,13 @@ pub fn stored_credentials(
     pin: &SecretString,
 ) -> Result<Vec<StoredCredential>, AaError> {
     let fido = open(device)?;
-    let listing_error = |text: String| {
-        if text.contains("CTAP1_ERR_INVALID_COMMAND") || text.contains("CTAP2_ERR_UNSUPPORTED") {
-            AaError::Unsupported(
-                "this security key can't list the accounts stored on it (it has no FIDO2 \
-                 credential management)"
-                    .into(),
-            )
-        } else {
-            device_error(&text)
-        }
-    };
 
     let relying_parties =
         match guarded(|| fido.credential_management_enumerate_rps(Some(pin.expose_secret())))? {
             Ok(found) => found,
             // An empty key answers the listing with "no credentials" rather than an empty list.
             Err(e) if e.to_string().contains("CTAP2_ERR_NO_CREDENTIALS") => return Ok(Vec::new()),
-            Err(e) => return Err(listing_error(e.to_string())),
+            Err(e) => return Err(listing_error(&e.to_string())),
         };
     let Some(kao) = relying_parties
         .iter()
@@ -185,26 +175,46 @@ pub fn stored_credentials(
     })? {
         Ok(found) => found,
         Err(e) if e.to_string().contains("CTAP2_ERR_NO_CREDENTIALS") => return Ok(Vec::new()),
-        Err(e) => return Err(listing_error(e.to_string())),
+        Err(e) => return Err(listing_error(&e.to_string())),
     };
 
     Ok(credentials
         .into_iter()
-        .filter(|c| matches!(c.public_key.key_type, PublicKeyType::Ecdsa256))
-        // A credential whose key isn't a valid P-256 point was not made by Kao; skip it
-        // rather than fail the whole listing over it.
-        .filter_map(|c| {
-            let key = key_from_point(
-                &c.public_key.der,
-                c.public_key_credential_descriptor.id.into(),
-            )
-            .ok()?;
-            Some(StoredCredential {
-                key,
-                name: escape_and_clamp(&c.public_key_credential_user_entity.name, MAX_DEVICE_TEXT),
-            })
-        })
+        .filter_map(|c| stored_from_credential(&c))
         .collect())
+}
+
+/// One credential from a key's listing, when it could be a Kao account.
+///
+/// A credential that isn't a P-256 key, or whose DER isn't a valid P-256 point, was not made by
+/// Kao: skip it rather than fail the whole listing over it.
+fn stored_from_credential(c: &Credential) -> Option<StoredCredential> {
+    if !matches!(c.public_key.key_type, PublicKeyType::Ecdsa256) {
+        return None;
+    }
+    let key = key_from_point(
+        &c.public_key.der,
+        c.public_key_credential_descriptor.id.clone().into(),
+    )
+    .ok()?;
+    Some(StoredCredential {
+        key,
+        name: escape_and_clamp(&c.public_key_credential_user_entity.name, MAX_DEVICE_TEXT),
+    })
+}
+
+/// Turn a credential-management listing failure into a user-facing error. A key that can sign
+/// but not list its credentials answers with a status naming no credential management.
+fn listing_error(text: &str) -> AaError {
+    if text.contains("CTAP1_ERR_INVALID_COMMAND") || text.contains("CTAP2_ERR_UNSUPPORTED") {
+        AaError::Unsupported(
+            "this security key can't list the accounts stored on it (it has no FIDO2 \
+             credential management)"
+                .into(),
+        )
+    } else {
+        device_error(text)
+    }
 }
 
 /// Have the key sign an operation hash with the credential behind `key`. It asks for a touch.
@@ -456,6 +466,126 @@ mod tests {
         let unknown = message("read err = something\nodd \u{202e}here");
         assert!(unknown.starts_with("security key error: read err"));
         assert!(!unknown.contains('\n') && !unknown.contains('\u{202e}'));
+    }
+
+    /// A credential as credential management would return it, before any filtering.
+    fn listed_credential(der: &[u8], id: &[u8], name: &str) -> Credential {
+        let mut c = Credential {
+            public_key: PublicKey::with_der(der, PublicKeyType::Ecdsa256),
+            ..Default::default()
+        };
+        c.public_key_credential_descriptor.id = id.to_vec();
+        c.public_key_credential_user_entity.name = name.into();
+        c
+    }
+
+    #[test]
+    fn a_valid_kao_credential_is_listed_with_its_key_id_and_name() {
+        let credential =
+            listed_credential(&fork_point(), &fork_key().credential_id, "Kao (Kernel)");
+        let stored = stored_from_credential(&credential).expect("valid credential");
+
+        assert_eq!(stored.key, fork_key());
+        assert_eq!(stored.key.credential_id, fork_key().credential_id);
+        assert_eq!(stored.name, "Kao (Kernel)");
+    }
+
+    #[test]
+    fn a_stored_credential_keeps_the_credential_id_bytes_exactly() {
+        // The id is what `sign` asks the key for, so no trimming, decoding or re-encoding.
+        let id = [0x00, 0x01, 0x02, 0xfe, 0xff, 0x00, 0x42];
+        let credential = listed_credential(&fork_point(), &id, "Kao");
+
+        let stored = stored_from_credential(&credential).expect("valid credential");
+        assert_eq!(stored.key.credential_id.as_ref(), id.as_slice());
+    }
+
+    #[test]
+    fn credentials_that_are_not_ecdsa_are_skipped() {
+        for key_type in [PublicKeyType::Ed25519, PublicKeyType::Unknown] {
+            let mut credential =
+                listed_credential(&fork_point(), &fork_key().credential_id, "Kao (Kernel)");
+            credential.public_key.key_type = key_type;
+
+            assert!(stored_from_credential(&credential).is_none());
+        }
+    }
+
+    #[test]
+    fn credentials_with_invalid_points_are_skipped() {
+        let mut off_curve = fork_point();
+        off_curve[64] ^= 1;
+        let mut compressed = fork_point();
+        compressed[0] = 0x02;
+        let truncated = fork_point()[..64].to_vec();
+        let invalid = [
+            off_curve.to_vec(),
+            compressed.to_vec(),
+            truncated,
+            Vec::new(),
+            // The point at "x = 0, y = 0".
+            [&[0x04][..], &[0u8; 64]].concat(),
+        ];
+
+        for der in invalid {
+            let credential = listed_credential(&der, &[1], "Kao");
+            assert!(stored_from_credential(&credential).is_none(), "{der:02x?}");
+        }
+    }
+
+    #[test]
+    fn credentials_without_a_credential_id_are_skipped() {
+        let credential = listed_credential(&fork_point(), &[], "Kao");
+        assert!(stored_from_credential(&credential).is_none());
+    }
+
+    #[test]
+    fn stored_names_are_escaped_and_clamped() {
+        let hostile = "Kao\u{202e}\nwallet";
+        let credential = listed_credential(&fork_point(), &[1], hostile);
+        let stored = stored_from_credential(&credential).expect("valid credential");
+
+        // Escaped visibly (not silently stripped), so the name still says what was stored.
+        assert!(!stored.name.contains('\u{202e}') && !stored.name.contains('\n'));
+        assert!(!stored.name.chars().any(char::is_control));
+        assert!(stored.name.contains("\\u{202E}") && stored.name.contains("\\u{000A}"));
+
+        let long = "x".repeat(MAX_DEVICE_TEXT + 40);
+        let credential = listed_credential(&fork_point(), &[1], &long);
+        let stored = stored_from_credential(&credential).expect("valid credential");
+        assert_eq!(stored.name.chars().count(), MAX_DEVICE_TEXT + 1);
+        assert!(stored.name.ends_with('…'));
+    }
+
+    #[test]
+    fn a_key_without_credential_management_is_unsupported() {
+        for text in [
+            "response_status err = 0x01 CTAP1_ERR_INVALID_COMMAND Invalid command.",
+            "response_status err = 0x3b CTAP2_ERR_UNSUPPORTED Unsupported.",
+        ] {
+            match listing_error(text) {
+                AaError::Unsupported(message) => {
+                    assert!(message.contains("credential management"), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn listing_errors_report_a_wrong_pin_and_escape_unknown_text() {
+        assert_eq!(
+            listing_error("response_status err = 0x31 CTAP2_ERR_PIN_INVALID PIN Invalid."),
+            AaError::Signer("wrong security key PIN".into())
+        );
+
+        match listing_error("read err = something\nodd \u{202e}here") {
+            AaError::Signer(message) => {
+                assert!(message.starts_with("security key error: read err"));
+                assert!(!message.contains('\n') && !message.contains('\u{202e}'));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // ---- Manual tests: need a real security key, so they never run in CI. ----

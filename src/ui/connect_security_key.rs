@@ -1664,3 +1664,35 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_navigation.rs"]
+mod restore_navigation;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_candidates.rs"]
+mod restore_candidates;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_proof_view.rs"]
+mod restore_proof_view;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_listing_flow.rs"]
+mod restore_listing_flow;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_form_view.rs"]
+mod restore_form_view;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_done_view.rs"]
+mod restore_done_view;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_pick_flow.rs"]
+mod restore_pick_flow;
+
+#[cfg(test)]
+#[path = "connect_security_key_tests/restore_choose_view.rs"]
+mod restore_choose_view;

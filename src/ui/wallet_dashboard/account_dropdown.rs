@@ -201,6 +201,7 @@ fn account_row<'a>(
         AccountDescriptor::Ledger { .. } => "Ledger",
         AccountDescriptor::Trezor { .. } => "Trezor",
         AccountDescriptor::ViewOnly { .. } => "View Only",
+        AccountDescriptor::SecurityKey { .. } => "Security Key",
     };
 
     let mut kind_row = row![

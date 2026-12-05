@@ -812,6 +812,105 @@ pub(super) fn spawn_send_eoa_tx(
     )
 }
 
+/// A dapp transaction from a security-key smart account, start to finish: the key signs the
+/// reviewed operation, the bundler takes it, and the answer is the hash of the transaction that
+/// included it. `SignOutcome::Tx` even when the call inside failed: like an EOA's reverted
+/// transaction, it is on chain and the dapp can read its receipt.
+///
+/// Nothing here is ever retried or re-signed. A failure before the bundler has the operation
+/// leaves the review confirmable (wrong PIN, no touch). From the moment it is handed over, any
+/// failure is classed [`FailureClass::Unconfirmed`]: the operation may be on its way, so the
+/// review can only be closed, which tells the dapp so.
+pub(super) fn spawn_send_user_op(
+    rt: WcRuntime,
+    key: WcKey,
+    account: Box<dyn crate::aa::account::Account>,
+    prepared: crate::aa::send::Prepared,
+    bundler: crate::aa::bundler::Bundler,
+    pin: secrecy::SecretString,
+) -> Task<Message> {
+    let live = rt.before_send_guard(key.clone());
+    let tag = SignTag::WalletConnect {
+        key: key.clone(),
+        kind: WcSignKind::UserOp,
+    };
+    Task::perform(
+        async move {
+            let result = send_user_op(&rt, account, prepared, &bundler, pin, live).await;
+            settle(&rt, &key, result)
+        },
+        move |result| Message::Signed {
+            tag,
+            signer: None,
+            result,
+        },
+    )
+}
+
+async fn send_user_op(
+    rt: &WcRuntime,
+    account: Box<dyn crate::aa::account::Account>,
+    prepared: crate::aa::send::Prepared,
+    bundler: &crate::aa::bundler::Bundler,
+    pin: secrecy::SecretString,
+    live: BeforeSend,
+) -> Result<SignOutcome, Failure> {
+    use crate::aa::AaError;
+    still_live(&live)?;
+    let hash = prepared.hash;
+    let signed = tokio::task::spawn_blocking(move || {
+        crate::aa::send::sign(&prepared, account.as_ref(), &pin)
+    })
+    .await
+    .map_err(|_| Failure::retry("signing with the security key stopped unexpectedly"))?
+    .map_err(|e| Failure::retry(e.to_string()))?;
+    // The touch can take a while; the dapp may have stopped waiting meanwhile.
+    still_live(&live)?;
+    match crate::aa::send::submit(bundler, &signed).await {
+        Ok(_) => {}
+        // A JSON-RPC refusal is the bundler saying no: nothing is on its way. The operation's
+        // nonce and fees were fixed at review, so it takes a fresh request to try again.
+        Err(e @ AaError::Rejected { .. }) => {
+            return Err(Failure::stale(format!(
+                "The bundler refused the operation ({e}). Nothing was sent — cancel and ask \
+                 the dapp again."
+            )));
+        }
+        // Anything else may have reached it.
+        Err(e) => {
+            return Err(Failure::classed(
+                format!(
+                    "Operation {hash:#x} was signed, but the bundler didn't confirm taking it \
+                     ({e}). It may still go through — check the account's activity before \
+                     asking the dapp again."
+                ),
+                FailureClass::Unconfirmed,
+            ));
+        }
+    }
+    let receipt =
+        crate::aa::send::wait_for_receipt(bundler, hash, USER_OP_POLL_INTERVAL, USER_OP_WAIT)
+            .await
+            .map_err(|_| {
+                Failure::classed(
+                    format!(
+                        "Operation {hash:#x} was sent but isn't in a block yet. It may still go \
+                 through — check the account's activity before asking the dapp again."
+                    ),
+                    FailureClass::Unconfirmed,
+                )
+            })?;
+    if !receipt.success {
+        let text = format!(
+            "A dapp transaction was included but its call failed (transaction {:#x}); the \
+             fee was still paid.",
+            receipt.transaction_hash
+        );
+        rt.with_book(|b| b.push_notice(text, true, wc::now_secs()));
+    }
+    Ok(SignOutcome::Tx(receipt.transaction_hash))
+}
+
 /// The wall in front of every EOA signature for a dapp request: once a transaction signed for it
 /// left the wallet unacknowledged (`already_sent`, the runtime's record), nothing is signed for it
 /// again — the failure carries that transaction instead, so the review latches onto it.

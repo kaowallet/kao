@@ -615,6 +615,25 @@ fn caveats(caps: &IdentityCaps, req: &Requested<'_>, opt: &Requested<'_>) -> Vec
         }) if typed => out.push(
             "Kao can't sign typed data with a Trezor — those requests will be refused.".to_string(),
         ),
+        IdentityKind::Eoa(EoaCaps {
+            kind: EoaKind::SecurityKey,
+            ..
+        }) => {
+            if messages {
+                out.push(
+                    "This account can't sign messages yet — sign-in and typed-data requests \
+                     will be refused. Transactions work."
+                        .to_string(),
+                );
+            }
+            if txs {
+                out.push(
+                    "Transactions are sent as smart-account operations through your bundler, \
+                     and the dapp hears back once each is in a block."
+                        .to_string(),
+                );
+            }
+        }
         IdentityKind::Eoa(_) => {}
         IdentityKind::Safe(s) => {
             if let Some(why) = &s.signing_block {

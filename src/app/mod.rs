@@ -13,6 +13,10 @@ use crate::settings;
 use crate::ui::connect_ledger::{
     ConnectLedgerScreen, Message as ConnectLedgerMessage, Outcome as ConnectLedgerOutcome,
 };
+use crate::ui::connect_security_key::{
+    ConnectSecurityKeyScreen, Message as ConnectSecurityKeyMessage,
+    Outcome as ConnectSecurityKeyOutcome,
+};
 use crate::ui::connect_trezor::{
     ConnectTrezorScreen, Message as ConnectTrezorMessage, Outcome as ConnectTrezorOutcome,
 };
@@ -71,6 +75,7 @@ use alloy::signers::local::PrivateKeySigner;
 pub enum Message {
     ConnectLedger(ConnectLedgerMessage),
     ConnectTrezor(ConnectTrezorMessage),
+    ConnectSecurityKey(ConnectSecurityKeyMessage),
     CreatePassword(CreatePasswordMessage),
     ImportAddress(ImportAddressMessage),
     ImportPrivateKey(ImportPrivateKeyMessage),
@@ -159,6 +164,7 @@ pub enum Screen {
     SelectHdAccount(SelectHdAccountScreen),
     ConnectLedger(ConnectLedgerScreen),
     ConnectTrezor(ConnectTrezorScreen),
+    ConnectSecurityKey(ConnectSecurityKeyScreen),
     /// Boxed because `WalletScreen` is much larger than every other variant
     /// (~700+ bytes vs tens). Without the indirection, every `mem::replace`
     /// on `App::screen` would memcpy the full payload.
@@ -183,6 +189,7 @@ impl Screen {
             Screen::SelectHdAccount(_) => "SelectHdAccount",
             Screen::ConnectLedger(_) => "ConnectLedger",
             Screen::ConnectTrezor(_) => "ConnectTrezor",
+            Screen::ConnectSecurityKey(_) => "ConnectSecurityKey",
             Screen::Wallet(_) => "Wallet",
         }
     }
@@ -1070,7 +1077,8 @@ impl App {
             }
             AccountDescriptor::Ledger { address, .. }
             | AccountDescriptor::Trezor { address, .. }
-            | AccountDescriptor::ViewOnly { address, .. } => {
+            | AccountDescriptor::ViewOnly { address, .. }
+            | AccountDescriptor::SecurityKey { address, .. } => {
                 let addr = alloy::primitives::Address::from(address);
                 self.enter_dashboard(KaoSigner::ViewOnly(addr), initial_nav)
             }
@@ -1153,7 +1161,7 @@ impl App {
         if wallet::wallet_exists() {
             return self.lock_wallet();
         }
-        self.screen = Screen::SelectHardwareWallet(SelectHardwareWalletScreen::default());
+        self.screen = Screen::SelectHardwareWallet(SelectHardwareWalletScreen::for_new_account());
         iced::Task::none()
     }
 
@@ -1616,7 +1624,7 @@ impl App {
                                 account_idx: idx as u32,
                                 address: addr,
                                 label: acc.display_name(idx),
-                                view_only: matches!(acc, AccountDescriptor::ViewOnly { .. }),
+                                view_only: !acc.can_sign(),
                             }
                         })
                     })
@@ -1690,6 +1698,25 @@ impl App {
                     "add-signer: imported account has no address".to_string(),
                 ))
             }
+        }
+    }
+
+    /// Save a new security-key account and show it. It is a smart account,
+    /// so the dashboard holds no EOA signer for it: it is entered the way a
+    /// watched address is, and never offered as a Safe owner (the picker
+    /// that leads here hides the option inside the add-signer flow; this
+    /// refuses anyway, so a parked Safe onboarding can't be handed one).
+    fn save_security_key_account(&mut self, account: AccountDescriptor) -> iced::Task<Message> {
+        if !self.pending_add_signer.is_empty() {
+            return iced::Task::done(Message::WalletError(
+                "a security-key account can't be a Safe signer".to_string(),
+            ));
+        }
+        match wallet::account_address(&account) {
+            Some(addr) => self.save_account_and_enter_dashboard(account, KaoSigner::ViewOnly(addr)),
+            None => iced::Task::done(Message::WalletError(
+                "security-key account has no address".to_string(),
+            )),
         }
     }
 
@@ -2154,8 +2181,9 @@ impl App {
                                 .map(Message::ImportPrivateKey)
                         }
                         SetupMethod::ConnectHardwareWallet => {
-                            self.screen =
-                                Screen::SelectHardwareWallet(SelectHardwareWalletScreen::default());
+                            self.screen = Screen::SelectHardwareWallet(
+                                SelectHardwareWalletScreen::for_new_account(),
+                            );
                             iced::Task::none()
                         }
                         SetupMethod::WatchAddress => {
@@ -2211,6 +2239,11 @@ impl App {
                         let (screen, task) = ConnectTrezorScreen::new_setup(self.network.clone());
                         self.screen = Screen::ConnectTrezor(screen);
                         task.map(Message::ConnectTrezor)
+                    }
+                    Some(SelectHardwareWalletOutcome::SecurityKey) => {
+                        let (screen, task) = ConnectSecurityKeyScreen::new();
+                        self.screen = Screen::ConnectSecurityKey(screen);
+                        task.map(Message::ConnectSecurityKey)
                     }
                     Some(SelectHardwareWalletOutcome::Back) => self
                         .back_or_restore_safe_onboarding(|s| {
@@ -2483,6 +2516,26 @@ impl App {
                         self.back_or_restore_safe_onboarding(Self::connect_back)
                     }
                     None => cmd.map(Message::ConnectTrezor),
+                }
+            }
+
+            // ── ConnectSecurityKey ──────────────────────────────────
+            Message::ConnectSecurityKey(msg) => {
+                let Screen::ConnectSecurityKey(screen) = &mut self.screen else {
+                    return iced::Task::none();
+                };
+                let (cmd, outcome) = screen.update(msg);
+                match outcome {
+                    Some(ConnectSecurityKeyOutcome::SetupComplete { account }) => {
+                        self.save_security_key_account(account)
+                    }
+                    Some(ConnectSecurityKeyOutcome::Back) => {
+                        self.screen = Screen::SelectHardwareWallet(
+                            SelectHardwareWalletScreen::for_new_account(),
+                        );
+                        iced::Task::none()
+                    }
+                    None => cmd.map(Message::ConnectSecurityKey),
                 }
             }
 
@@ -2788,6 +2841,7 @@ impl App {
             Screen::SelectHdAccount(screen) => screen.view().map(Message::SelectHdAccount),
             Screen::ConnectLedger(screen) => screen.view().map(Message::ConnectLedger),
             Screen::ConnectTrezor(screen) => screen.view().map(Message::ConnectTrezor),
+            Screen::ConnectSecurityKey(screen) => screen.view().map(Message::ConnectSecurityKey),
             Screen::Wallet(screen) => screen.view().map(Message::WalletDashboard),
         };
 
@@ -2830,6 +2884,9 @@ impl App {
             Screen::SelectHdAccount(screen) => screen.subscription().map(Message::SelectHdAccount),
             Screen::ConnectLedger(screen) => screen.subscription().map(Message::ConnectLedger),
             Screen::ConnectTrezor(screen) => screen.subscription().map(Message::ConnectTrezor),
+            Screen::ConnectSecurityKey(screen) => {
+                screen.subscription().map(Message::ConnectSecurityKey)
+            }
             Screen::VerifySeed(screen) => screen.subscription().map(Message::VerifySeed),
             Screen::Wallet(screen) => screen.subscription().map(Message::WalletDashboard),
         }

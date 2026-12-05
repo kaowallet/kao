@@ -189,6 +189,10 @@ pub enum EoaKind {
     Local,
     Ledger,
     Trezor,
+    /// A smart account owned by a security key. Not an EOA, but bound to a session the same
+    /// way: by an address that is the same on every chain. It answers transaction requests with
+    /// ERC-4337 operations and can't sign messages (that needs ERC-1271, which isn't built).
+    SecurityKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +243,13 @@ impl IdentityCaps {
     }
     pub fn messages(&self) -> Result<(), Refusal> {
         match &self.kind {
+            IdentityKind::Eoa(EoaCaps {
+                kind: EoaKind::SecurityKey,
+                ..
+            }) => Err(Refusal::unsupported(
+                "This account can't sign messages yet.",
+                "Kao can't yet produce a smart account's (ERC-1271) message signature",
+            )),
             IdentityKind::Eoa(_) => Ok(()),
             IdentityKind::Safe(s) => {
                 if let Some(why) = &s.signing_block {
@@ -275,6 +286,10 @@ impl IdentityCaps {
                 "Trezor can't sign EIP-712 typed data.",
                 "Kao's Trezor support has no EIP-712 signing path",
             )),
+            IdentityKind::Eoa(EoaCaps {
+                kind: EoaKind::SecurityKey,
+                ..
+            }) => self.messages(),
             IdentityKind::Eoa(_) => Ok(()),
             IdentityKind::Safe(_) => self.messages(),
         }

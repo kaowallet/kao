@@ -101,6 +101,9 @@ pub enum Message {
     /// co-signers", alongside the primary "Sign & execute"). Only emitted when a
     /// `secondary_label` is set.
     Secondary,
+    /// The FIDO2 PIN of the security key that owns a smart account, typed into
+    /// the review of its operation. The key has no keypad of its own.
+    PinInput(crate::trace::SecretInput),
 }
 
 /// A single raw transaction the user will sign, decoded for review through the
@@ -270,6 +273,10 @@ pub struct OrderReview {
     /// byte-exact reconstruction of the signed order, so the EOA typed-data panel
     /// shows the Digest/Domain/Message the wallet actually signs.
     pub eip712: Eip712Digests,
+    /// The account doesn't sign this order: it approves it on chain (a security-key smart
+    /// account's pre-signature, in the operation shown under this panel). The digest is then
+    /// the first 32 bytes of the order UID that operation carries.
+    pub presigned: bool,
 }
 
 impl IntoTypedModel for OrderReview {
@@ -279,7 +286,12 @@ impl IntoTypedModel for OrderReview {
     /// done here, so the model stays render-only.
     fn to_typed_model(&self) -> TypedDataModel {
         TypedDataModel {
-            type_name: "CoW order — EIP-712 signature".to_string(),
+            type_name: if self.presigned {
+                "CoW order — approved on chain, not signed"
+            } else {
+                "CoW order — EIP-712 signature"
+            }
+            .to_string(),
             headline: Some(format!(
                 "Sell {} {} for at least {} {}",
                 self.sell_amount, self.sell_symbol, self.min_received, self.buy_symbol
@@ -533,6 +545,8 @@ pub enum SignStep {
     /// snapshotted for the overlay. The `SignAction::SafeSend` alongside it drives
     /// the execute/propose ceremony against the pinned hash.
     SafeSend(super::send::SafeSendReview),
+    /// A security-key smart account's operation (ERC-4337).
+    UserOp(Box<UserOpReview>),
     /// WalletConnect: who is asking. Leads every WC review; signs nothing.
     WcOrigin(WcOriginCard),
     /// WalletConnect `personal_sign` from an EOA.
@@ -543,6 +557,22 @@ pub enum SignStep {
     WcSafeMessage(WcSafeMessageReview),
     /// WalletConnect `eth_sendTransaction` fees (the call itself is a `RawTx`).
     WcTxFees(WcTxFeesReview),
+}
+
+/// A smart account's ERC-4337 operation: the calls it makes, recovered from the
+/// operation's own `callData`, the fee ceiling, and the hash its security key
+/// signs. Carries the prepared operation itself, so what Confirm signs is the
+/// object this card was drawn from.
+#[derive(Debug, Clone)]
+pub struct UserOpReview {
+    pub account: Address,
+    pub implementation: crate::aa::account::Implementation,
+    pub net: crate::chain::NetworkId,
+    /// One leg per call, decoded from `prepared.op.call_data`.
+    pub calls: Vec<ReviewLeg>,
+    pub prepared: crate::aa::send::Prepared,
+    /// The bundler the operation goes to, by provider name.
+    pub bundler: &'static str,
 }
 
 /// Pins the reviewed Safe artifacts so `cow_place_order_safe` signs exactly what
@@ -589,6 +619,15 @@ pub enum WcSignPlan {
         /// acknowledgement (the runtime's record, copied when the review latches onto it). Once
         /// set, Confirm only ever sends these exact bytes again: nothing is quoted or signed anew.
         unconfirmed: Option<UnconfirmedTx>,
+    },
+    /// A dapp transaction from a security-key smart account, carried by an ERC-4337 operation.
+    UserOp {
+        from: Address,
+        /// The dapp's call. Kept to prepare again; what is signed is `prepared`.
+        call: crate::aa::erc7579::Call,
+        /// The operation the review shows, pinned when its prepare lands. Confirm signs exactly
+        /// this one.
+        prepared: Option<crate::aa::send::Prepared>,
     },
     SafeTx {
         req: super::tx_builder::SafeBatchRequest,
@@ -671,6 +710,37 @@ pub enum SignAction {
         key: WcKey,
         plan: WcSignPlan,
     },
+    /// A security-key smart account's operation. `account_index` is the
+    /// account in the wallet; `prepared` is filled when the prepare task lands
+    /// and is then the one operation that can be signed.
+    UserOp {
+        account_index: usize,
+        prepared: Option<crate::aa::send::Prepared>,
+        origin: UserOpOrigin,
+    },
+}
+
+/// Which part of the wallet asked for a smart account's operation: where its
+/// result is reported once it is in a block.
+#[derive(Debug, Clone)]
+pub enum UserOpOrigin {
+    /// The Send pane.
+    Send,
+    /// The Transaction Builder: one call, or several made atomically.
+    TxBuilder,
+    /// A name-registry write from the Names app.
+    Name(NameSign),
+    /// A Privacy Pools deposit or ragequit.
+    Pool(PoolSign),
+    /// A CoW swap: the token approval and the order's pre-signature (or, selling ETH, the
+    /// on-chain order). The order is posted to the orderbook around it.
+    Cow {
+        host: CowHost,
+        draft: Box<SwapDraft>,
+        quote: Box<crate::cow::api::QuoteResponse>,
+    },
+    /// Cancelling a pre-signed CoW order on chain.
+    CowCancel { host: CowHost, uid: String },
 }
 
 /// A prepared Privacy Pools EOA transaction to sign. A deposit carries an
@@ -777,6 +847,12 @@ pub enum SigningKind {
         owners: Vec<SigningOwner>,
         hash_mode: bool,
     },
+    /// A security key is being asked to sign an operation: it blinks and waits
+    /// for a touch. It shows nothing, so the review above is all there is.
+    SecurityKey,
+    /// The operation is with the bundler; waiting for the block that includes
+    /// it. Its hash is not a transaction hash and no explorer will find it.
+    UserOpPending { hash: B256 },
 }
 
 /// Which way a netted balance change runs, relative to the signing account.
@@ -963,6 +1039,9 @@ pub struct SignReview {
     /// (`eth_sign`) instead, and the review shows what the device will. `None`
     /// everywhere else.
     pub owner_eth_sign: Option<OwnerEthSign>,
+    /// The security key's PIN, for a [`SignAction::UserOp`] review. Empty for
+    /// every other review, which never shows the field.
+    pub key_pin: crate::trace::SecretInput,
 }
 
 /// The `eth_sign` fallback a WalletConnect Safe review offers once an owner's
@@ -1034,12 +1113,25 @@ impl SignReview {
             signing_progress: None,
             armed_at: None,
             owner_eth_sign: None,
+            key_pin: "".into(),
         };
         // Coordinator-driven open: every caller assigns this straight into the
         // overlay slot (guarded by an is-already-open early return), so the
         // open transition is traced at the one construction site.
         crate::trace::state("sign_review", "phase", "closed", review.phase());
         review
+    }
+
+    /// Whether Confirm needs the security key's PIN typed first.
+    pub fn needs_pin(&self) -> bool {
+        matches!(
+            self.action,
+            SignAction::UserOp { .. }
+                | SignAction::WalletConnect {
+                    plan: WcSignPlan::UserOp { .. },
+                    ..
+                }
+        )
     }
 
     /// Whether Confirm / Secondary may act at `now`: always, unless the review
@@ -1106,6 +1198,7 @@ fn confirm_enabled(review: &SignReview, now: Instant) -> bool {
         && !review.confirm_disabled
         && review.broadcast.is_none()
         && review.confirm_ready(now)
+        && (!review.needs_pin() || !review.key_pin.expose().is_empty())
 }
 
 /// Whether the Secondary action is live at `now`: as Confirm, except that one marked
@@ -1244,6 +1337,10 @@ pub fn view<'a>(t: KaoTheme, review: &'a SignReview, progress: f32) -> Element<'
         // is a new transaction at a new nonce and has to go through a new
         // review — not a second press of a button whose numbers are now stale.
         let broadcast = review.broadcast.is_some();
+        if review.needs_pin() && !review.legs_loading && !broadcast && !review.confirm_disabled {
+            body = body.push(pin_field(t, review.key_pin.expose()));
+            body = body.push(Space::new().height(12));
+        }
         let label = if broadcast {
             "Already broadcast"
         } else {
@@ -1383,6 +1480,8 @@ fn waiting_card<'a>(
     );
     let title = if plural {
         "Waiting for signatures"
+    } else if matches!(progress, Some(SigningKind::UserOpPending { .. })) {
+        "Waiting for a block"
     } else {
         "Waiting for a signature"
     };
@@ -1487,6 +1586,28 @@ fn waiting_card<'a>(
         Some(SigningKind::WcMessage { owners, hash_mode }) => {
             col = col.push(wc::waiting_body(t, owners, *hash_mode));
         }
+        Some(SigningKind::SecurityKey) => {
+            col = col.push(Space::new().height(4));
+            col = col.push(
+                text(
+                    "Touch your security key when it blinks. It shows nothing itself: what you approve is the operation above.",
+                )
+                .size(12)
+                .color(t.sub)
+                .font(mono()),
+            );
+        }
+        Some(SigningKind::UserOpPending { hash }) => {
+            col = col.push(Space::new().height(4));
+            col = col.push(
+                text("Signed and sent to the bundler — waiting for it to reach a block.")
+                    .size(12)
+                    .color(t.sub)
+                    .font(mono()),
+            );
+            col = col.push(Space::new().height(8));
+            col = col.push(hash_row(t, "Operation", *hash));
+        }
         None => {
             col = col.push(Space::new().height(4));
             col = col.push(
@@ -1555,6 +1676,7 @@ fn step_card<'a>(
             super::send::render_send_review(t, r, show_calldata, Message::ToggleCalldata)
         }
         SignStep::SafeSend(r) => super::send::render_safe_send_review::<Message>(t, r),
+        SignStep::UserOp(r) => user_op_panel(t, r, show_calldata, show_fee_details),
         SignStep::WcOrigin(_)
         | SignStep::WcMessage(_)
         | SignStep::WcTyped(_)
@@ -1625,6 +1747,12 @@ pub(crate) fn erc8213_rows(step: &SignStep) -> Vec<(String, B256)> {
             if let Some(cd) = r.inner_calldata_digest {
                 rows.push((INNER_CALLDATA_DIGEST_LABEL.to_string(), cd));
             }
+        }
+        // The hash the key signs, then the account's own `execute` calldata
+        // that hash commits to.
+        SignStep::UserOp(r) => {
+            rows.push((USER_OP_HASH_LABEL.to_string(), r.prepared.hash));
+            push_calldata(&mut rows, CALLDATA_DIGEST_LABEL, &r.prepared.op.call_data);
         }
         SignStep::WcOrigin(_)
         | SignStep::WcMessage(_)
@@ -1698,6 +1826,138 @@ fn fingerprints_section<'a>(
         })
         .into()
 }
+
+/// The label of a user operation's hash in the fingerprints section.
+pub const USER_OP_HASH_LABEL: &str = "UserOperation Hash (ERC-4337)";
+
+/// A smart account's operation: the account, each call it makes (the same
+/// card a raw transaction gets), and what it can cost.
+fn user_op_panel<'a>(
+    t: KaoTheme,
+    r: &'a UserOpReview,
+    show_detail: bool,
+    show_fee_details: bool,
+) -> Element<'a, Message> {
+    let p = &r.prepared;
+    let mut col = column![].spacing(0).width(Length::Fill);
+
+    let mut account = column![
+        text("Smart account").size(13).color(t.text).font(bold()),
+        Space::new().height(6),
+        addr_kv(t, "From", r.account),
+        kv(t, "Contract", r.implementation.label()),
+        kv(t, "Network", r.net.display_name()),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
+    if p.deploys {
+        account = account.push(Space::new().height(6));
+        account = account.push(
+            text(
+                "First use: this operation also deploys the account, which costs more than later ones will.",
+            )
+            .size(11)
+            .color(crate::ui::kao_widgets::caution_color())
+            .font(mono()),
+        );
+    }
+    col = col.push(card(t, account.into()));
+
+    for leg in &r.calls {
+        col = col.push(Space::new().height(10));
+        col = col.push(leg_card(t, leg, show_detail));
+    }
+
+    let summary = text(format!("up to {} ETH", format_eth(p.max_cost)))
+        .size(12)
+        .color(t.text)
+        .font(mono_bold());
+    let mut fee = column![
+        fee_details_toggle(t, "Network fee", summary.into(), show_fee_details),
+        Space::new().height(4),
+        text("A ceiling: the account pays what the operation uses, and the rest stays.")
+            .size(11)
+            .color(t.sub),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
+    if let Some(short) = p.shortfall() {
+        fee = fee.push(Space::new().height(6));
+        fee = fee.push(
+            text(format!(
+                "The account is {} ETH short of what this needs.",
+                format_eth(short)
+            ))
+            .size(12)
+            .color(t.down)
+            .font(bold()),
+        );
+    }
+    if show_fee_details {
+        let gwei = |wei: u128| {
+            let whole = wei / 1_000_000_000;
+            let frac = (wei % 1_000_000_000) / 1_000_000;
+            format!("{whole}.{frac:03} gwei")
+        };
+        fee = fee.push(Space::new().height(4));
+        fee = fee.push(kv(
+            t,
+            "Account balance",
+            format!("{} ETH", format_eth(p.balance)),
+        ));
+        if !p.deposit.is_zero() {
+            fee = fee.push(kv(
+                t,
+                "EntryPoint deposit",
+                format!("{} ETH", format_eth(p.deposit)),
+            ));
+        }
+        fee = fee.push(kv(t, "Max fee per gas", gwei(p.op.max_fee_per_gas)));
+        fee = fee.push(kv(t, "Priority fee", gwei(p.op.max_priority_fee_per_gas)));
+        fee = fee.push(kv(t, "Call gas", p.op.call_gas_limit.to_string()));
+        fee = fee.push(kv(
+            t,
+            "Verification gas",
+            p.op.verification_gas_limit.to_string(),
+        ));
+        fee = fee.push(kv(
+            t,
+            "Pre-verification gas",
+            p.op.pre_verification_gas.to_string(),
+        ));
+        fee = fee.push(kv(
+            t,
+            "Nonce",
+            (p.op.nonce & U256::from(u64::MAX)).to_string(),
+        ));
+        fee = fee.push(kv(t, "Bundler", r.bundler));
+    }
+    col = col.push(Space::new().height(10));
+    col = col.push(card(t, fee.into()));
+    col.into()
+}
+
+/// The security key's PIN, asked for where the operation is reviewed.
+fn pin_field<'a>(t: KaoTheme, pin: &str) -> Element<'a, Message> {
+    column![
+        text("Security key PIN").size(12).color(t.sub),
+        Space::new().height(4),
+        iced::widget::text_input("FIDO2 PIN", pin)
+            .id(PIN_INPUT_ID)
+            .secure(true)
+            .on_input(|s| Message::PinInput(s.into()))
+            .on_submit(Message::Confirm)
+            .padding(Padding::from([11, 13]))
+            .size(13)
+            .font(mono())
+            .style(move |_theme, status| crate::ui::kao_widgets::text_input_style(t, status)),
+    ]
+    .spacing(0)
+    .width(Length::Fill)
+    .into()
+}
+
+pub const PIN_INPUT_ID: &str = "sign_review_key_pin";
 
 /// A Safe `execTransaction` step: the ceremony header (N-of-M owners, Safe
 /// address, nonce), the decoded inner call (via the shared `leg_card`), and the
@@ -2961,6 +3221,7 @@ mod tests {
         // this mapping is exactly what `typed_panel` renders — so it doubles as the
         // pixel-identical guard for the panel refactor.
         let o = OrderReview {
+            presigned: false,
             chain: Chain::Mainnet,
             sell_amount: "1.5".into(),
             sell_symbol: "WETH".into(),
@@ -3031,6 +3292,7 @@ mod tests {
     /// A minimal `OrderReview` carrying `eip712` (the only field the mapping reads).
     fn order_with(eip712: Eip712Digests) -> OrderReview {
         OrderReview {
+            presigned: false,
             chain: Chain::Mainnet,
             sell_amount: "1".into(),
             sell_symbol: "A".into(),
@@ -3631,5 +3893,212 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("still failing"));
         assert!(r.confirm_ready(Instant::now()));
         assert!(!r.arming(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod user_op_tests {
+    use iced::widget::column;
+
+    use super::*;
+    use crate::aa::EntryPoint;
+    use crate::aa::account::Implementation;
+    use crate::aa::erc7579::{Call, encode_execute};
+    use crate::aa::send::Prepared;
+    use crate::aa::userop::UserOp;
+
+    const ACCOUNT: Address = Address::repeat_byte(0xAA);
+
+    fn prepared(balance: u128, deploys: bool) -> Prepared {
+        let value = U256::from(250_000_000_000_000_000u128);
+        let call = Call {
+            to: Address::repeat_byte(0x42),
+            value,
+            data: Bytes::new(),
+        };
+        let op = UserOp {
+            sender: ACCOUNT,
+            nonce: U256::from(3u8),
+            factory: None,
+            call_data: encode_execute(&[call]).unwrap(),
+            call_gas_limit: 60_000,
+            verification_gas_limit: 240_000,
+            pre_verification_gas: U256::from(52_000u64),
+            max_fee_per_gas: 2_400_000_000,
+            max_priority_fee_per_gas: 125_000_000,
+            paymaster: None,
+            signature: Bytes::new(),
+        };
+        Prepared {
+            hash: op.hash(EntryPoint::V07, 1).unwrap(),
+            max_cost: op.max_cost(),
+            op,
+            chain_id: 1,
+            entry_point: EntryPoint::V07,
+            deploys,
+            value,
+            balance: U256::from(balance),
+            deposit: U256::ZERO,
+        }
+    }
+
+    fn step(p: Prepared) -> SignStep {
+        let calls = crate::aa::erc7579::decode_execute(&p.op.call_data)
+            .unwrap()
+            .into_iter()
+            .map(|c| ReviewLeg {
+                title: "Call".into(),
+                to: c.to,
+                value: c.value,
+                net: crate::chain::NetworkId::Builtin(Chain::Mainnet),
+                calldata: c.data,
+                decoded: Box::new(DecodeResult::Empty),
+                sub_legs: Vec::new(),
+                self_admin: None,
+            })
+            .collect();
+        SignStep::UserOp(Box::new(UserOpReview {
+            account: ACCOUNT,
+            implementation: Implementation::Kernel,
+            net: crate::chain::NetworkId::Builtin(Chain::Mainnet),
+            calls,
+            prepared: p,
+            bundler: "Pimlico",
+        }))
+    }
+
+    fn review(p: Prepared) -> SignReview {
+        let mut r = SignReview::pending(
+            "Send 0.25 ETH".into(),
+            Some("to 0x4242…4242".into()),
+            vec![step(p.clone())],
+            Some(
+                "Your security key signs this operation's hash. It can't show you what it \
+                 signs, so this screen is the check."
+                    .into(),
+            ),
+            0,
+            SignAction::UserOp {
+                account_index: 0,
+                prepared: Some(p),
+                origin: UserOpOrigin::Send,
+            },
+        );
+        r.legs_loading = false;
+        r.confirm_label = Some("Sign & send".into());
+        r
+    }
+
+    const ETH: u128 = 1_000_000_000_000_000_000;
+
+    #[test]
+    fn the_fingerprints_lead_with_the_hash_the_key_signs() {
+        let p = prepared(ETH, false);
+        let rows = erc8213_rows(&step(p.clone()));
+        assert_eq!(rows[0], (USER_OP_HASH_LABEL.to_string(), p.hash));
+        assert_eq!(
+            rows[1],
+            (
+                CALLDATA_DIGEST_LABEL.to_string(),
+                digest::calldata_digest(&p.op.call_data)
+            )
+        );
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn confirm_waits_for_the_pin() {
+        let mut r = review(prepared(ETH, false));
+        let now = Instant::now();
+        assert!(r.needs_pin());
+        assert!(!confirm_enabled(&r, now), "no PIN typed yet");
+        r.key_pin = "1234".into();
+        assert!(confirm_enabled(&r, now));
+        assert!(
+            !format!("{r:?}").contains("1234"),
+            "the PIN stays out of logs"
+        );
+        assert!(!format!("{:?}", Message::PinInput("1234".into())).contains("1234"));
+    }
+
+    #[test]
+    fn the_card_shows_the_ceiling_and_names_a_shortfall() {
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint);
+        let texts = |r: &SignReview| super::super::test_support::texts(view(t, r, 1.0)).join("\n");
+
+        let mut funded = review(prepared(ETH, true));
+        let shown = texts(&funded);
+        assert!(shown.contains("Smart account"), "{shown}");
+        assert!(shown.contains("First use"), "{shown}");
+        assert!(shown.contains("up to"), "{shown}");
+        assert!(!shown.contains("short of"), "{shown}");
+        assert!(!shown.contains("Bundler"), "details are folded: {shown}");
+        funded.show_fee_details = true;
+        let open = texts(&funded);
+        assert!(open.contains("Pimlico"), "{open}");
+        assert!(open.contains("Verification gas"), "{open}");
+
+        let short = texts(&review(prepared(ETH / 10, false)));
+        assert!(short.contains("short of what this needs"), "{short}");
+        assert!(!short.contains("First use"), "{short}");
+    }
+
+    /// Writes the review as PNGs into `KAO_SNAPSHOT_DIR`, for looking at.
+    #[test]
+    #[ignore = "writes images for visual review; set KAO_SNAPSHOT_DIR"]
+    fn render_the_review() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("KAO_SNAPSHOT_DIR").expect("set KAO_SNAPSHOT_DIR"),
+        );
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Mint);
+        let mut typed = review(prepared(ETH, true));
+        typed.key_pin = "123456".into();
+        typed.show_fee_details = true;
+        typed.show_fingerprints = true;
+        let touch_kind = SigningKind::SecurityKey;
+        let pending_kind = SigningKind::UserOpPending {
+            hash: B256::repeat_byte(0x5a),
+        };
+        let first = step(prepared(ETH, true));
+        let poor = step(prepared(ETH / 10, false));
+        let pages: Vec<(&str, Element<'_, Message>)> = vec![
+            ("userop-1-review", view(t, &typed, 1.0)),
+            (
+                "userop-2-card",
+                column![
+                    step_card(t, &first, false, true, true, false, false),
+                    Space::new().height(12),
+                    pin_field(t, "123456"),
+                ]
+                .padding(24)
+                .into(),
+            ),
+            (
+                "userop-3-states",
+                column![
+                    step_card(t, &poor, false, false, false, false, false),
+                    Space::new().height(12),
+                    waiting_card(t, 1.0, Some(&touch_kind)),
+                    Space::new().height(12),
+                    waiting_card(t, 1.0, Some(&pending_kind)),
+                ]
+                .padding(24)
+                .into(),
+            ),
+        ];
+        for (name, page) in pages {
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(760.0, 1200.0),
+                container(page).style(move |_| container::Style {
+                    background: Some(iced::Background::Color(t.bg)),
+                    ..container::Style::default()
+                }),
+            );
+            let _ = ui
+                .snapshot(&iced::Theme::Dark)
+                .unwrap()
+                .matches_image(dir.join(name));
+        }
     }
 }

@@ -26,6 +26,11 @@ const SETTINGS_ROWS: &[(&str, &str, &str)] = &[
         "(・ω・)ノ",
         "Dapps you connected with WalletConnect",
     ),
+    (
+        "Bundler",
+        "(^_^)/",
+        "Smart-account operations · provider · API key",
+    ),
     ("Appearance", "(｡◕‿◕｡)", "Theme · palette"),
 ];
 
@@ -38,6 +43,7 @@ fn row_message(label: &str) -> Message {
         "Contacts" => Message::OpenContactsSettings,
         "Signed messages" => Message::OpenSignedMessagesSettings,
         "Connection history" => Message::OpenConnectionHistorySettings,
+        "Bundler" => Message::OpenBundlerSettings,
         "Appearance" => Message::OpenAppearanceSettings,
         other => unreachable!("settings row {other:?} has no pane"),
     }
@@ -208,5 +214,94 @@ mod tests {
                 "{label} opened the wrong settings pane"
             );
         }
+    }
+
+    /// The Bundler row is a real root entry: it sits between Connection history and Appearance,
+    /// carries its own kaomoji and subtitle, maps to the Bundler pane, and renders both lines.
+    #[test]
+    fn bundler_row_sits_between_connection_history_and_appearance() {
+        const SUBTITLE: &str = "Smart-account operations · provider · API key";
+
+        let labels = SETTINGS_ROWS
+            .iter()
+            .map(|(label, _, _)| *label)
+            .collect::<Vec<_>>();
+        let bundler = labels
+            .iter()
+            .position(|label| *label == "Bundler")
+            .unwrap_or_else(|| panic!("no Bundler row: {labels:?}"));
+
+        assert!(bundler > 0, "Bundler must not be the first row: {labels:?}");
+        assert_eq!(
+            labels[bundler - 1],
+            "Connection history",
+            "Bundler must follow Connection history: {labels:?}"
+        );
+        assert_eq!(
+            labels.get(bundler + 1).copied(),
+            Some("Appearance"),
+            "Bundler must precede Appearance: {labels:?}"
+        );
+
+        assert_eq!(
+            SETTINGS_ROWS[bundler],
+            ("Bundler", "(^_^)/", SUBTITLE),
+            "Bundler row's exact label, kaomoji and subtitle"
+        );
+        assert_eq!(
+            format!("{:?}", row_message("Bundler")),
+            format!("{:?}", Message::OpenBundlerSettings),
+            "the Bundler row must open the Bundler pane"
+        );
+
+        let texts = super::super::test_support::texts(view(theme()));
+        assert!(
+            texts.iter().any(|text| text == "Bundler"),
+            "the rendered settings root must draw the Bundler label: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == SUBTITLE),
+            "the rendered settings root must draw the Bundler subtitle: {texts:?}"
+        );
+    }
+
+    /// Clicking the Bundler card opens exactly one pane. The label and the subtitle are both part
+    /// of the card's button, so either hit publishes `OpenBundlerSettings` and nothing else.
+    #[test]
+    fn clicking_the_bundler_row_opens_only_the_bundler_pane() {
+        const SUBTITLE: &str = "Smart-account operations · provider · API key";
+        let expected = format!("{:?}", Message::OpenBundlerSettings);
+
+        let mut ui = simulator(view(theme()));
+        ui.click("Bundler")
+            .unwrap_or_else(|error| panic!("Bundler row is not clickable: {error}"));
+        let messages = ui.into_messages().collect::<Vec<_>>();
+        assert_eq!(
+            messages.len(),
+            1,
+            "clicking the Bundler label should publish exactly one message: {messages:?}"
+        );
+        assert_eq!(
+            format!("{:?}", messages[0]),
+            expected,
+            "clicking the Bundler label opened the wrong settings pane"
+        );
+
+        // The subtitle is inside the same button: a click there is another hit on the card, not
+        // another pane, so it publishes the same single message.
+        let mut ui = simulator(view(theme()));
+        ui.click(SUBTITLE)
+            .unwrap_or_else(|error| panic!("Bundler subtitle is not clickable: {error}"));
+        let messages = ui.into_messages().collect::<Vec<_>>();
+        assert_eq!(
+            messages.len(),
+            1,
+            "clicking the Bundler subtitle should publish exactly one message: {messages:?}"
+        );
+        assert_eq!(
+            format!("{:?}", messages[0]),
+            expected,
+            "clicking the subtitle must open Bundler, not a different pane"
+        );
     }
 }

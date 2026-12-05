@@ -91,6 +91,7 @@ enum Kind {
     Ledger,
     Trezor,
     ViewOnly,
+    SecurityKey,
 }
 
 impl Kind {
@@ -100,6 +101,7 @@ impl Kind {
             AccountDescriptor::Ledger { .. } => Kind::Ledger,
             AccountDescriptor::Trezor { .. } => Kind::Trezor,
             AccountDescriptor::ViewOnly { .. } => Kind::ViewOnly,
+            AccountDescriptor::SecurityKey { .. } => Kind::SecurityKey,
         }
     }
 
@@ -109,6 +111,7 @@ impl Kind {
             Kind::Ledger => "Ledger",
             Kind::Trezor => "Trezor",
             Kind::ViewOnly => "View only",
+            Kind::SecurityKey => "Security key",
         }
     }
 
@@ -136,6 +139,13 @@ impl Kind {
             ),
             Kind::ViewOnly => (
                 "Kao only watches this address — you can add it again any time.",
+                "Remove",
+            ),
+            // The key stores the credential, and the security-key screen can
+            // list it and rebuild the account (same key, same address).
+            Kind::SecurityKey => (
+                "The credential stays on your security key. To add the account back, choose \
+                 \"Use a Security Key\" when adding an account, then \"Add it back\".",
                 "Remove",
             ),
         }
@@ -738,6 +748,17 @@ mod tests {
         }
     }
 
+    /// `&str` selectors match a whole text widget; this matches one that
+    /// merely contains `needle`, so a long wrapped paragraph can be checked
+    /// for a phrase.
+    fn text_containing(needle: &'static str) -> impl FnMut(Candidate<'_>) -> Option<Target> {
+        move |candidate| {
+            let found =
+                matches!(&candidate, Candidate::Text { content, .. } if content.contains(needle));
+            found.then(|| Target::from(candidate))
+        }
+    }
+
     /// Dispatch the messages a widget interaction produced. At most one
     /// outcome is emitted per batch; return it.
     fn apply(p: &mut AccountsPane, messages: Vec<Message>) -> Option<Outcome> {
@@ -771,6 +792,21 @@ mod tests {
         AccountDescriptor::Ledger {
             name: None,
             path: LedgerHdPath::LedgerLive(0),
+            address: [byte; 20],
+        }
+    }
+
+    /// A security-key account. The key material is deliberately distinctive
+    /// to prove the pane renders none of it. Display only needs the stored
+    /// address, so the coordinates need not derive one.
+    fn security_key(byte: u8) -> AccountDescriptor {
+        AccountDescriptor::SecurityKey {
+            name: None,
+            implementation: crate::aa::account::Implementation::Kernel,
+            index: 0,
+            public_key_x: [0xAB; 32],
+            public_key_y: [0xCD; 32],
+            credential_id: b"credential-id-must-not-render".to_vec(),
             address: [byte; 20],
         }
     }
@@ -893,6 +929,71 @@ mod tests {
         }
         let (watch_says, _) = Kind::ViewOnly.removal_terms();
         assert!(watch_says.contains("add it again"));
+        // Adding it back needs the key, so it is not "any time".
+        let (key_says, _) = Kind::SecurityKey.removal_terms();
+        assert!(key_says.contains("stays on your security key"));
+        assert!(key_says.contains("Add it back"));
+        assert!(!key_says.contains("any time"));
+    }
+
+    /// The security-key prompt promises the re-add path the security-key
+    /// screen now offers — named exactly as the user will see it.
+    #[test]
+    fn security_key_removal_terms_name_the_exact_way_back() {
+        let (consequence, confirm) = Kind::SecurityKey.removal_terms();
+        assert_eq!(confirm, "Remove");
+        assert_eq!(
+            consequence,
+            "The credential stays on your security key. To add the account back, choose \
+             \"Use a Security Key\" when adding an account, then \"Add it back\"."
+        );
+        for phrase in [
+            "credential stays on your security key",
+            "\"Use a Security Key\"",
+            "\"Add it back\"",
+        ] {
+            assert!(
+                consequence.contains(phrase),
+                "{phrase:?} missing from {consequence:?}"
+            );
+        }
+        for gone in ["can't yet", "cannot", "any time", "  "] {
+            assert!(
+                !consequence.contains(gone),
+                "{gone:?} should be gone from {consequence:?}"
+            );
+        }
+    }
+
+    /// The copy table has no blank cells, and the "key is at risk" confirm
+    /// is reserved for the one kind whose key Kao itself holds.
+    #[test]
+    fn every_removal_kind_has_copy_and_only_local_forgets_the_key() {
+        let kinds = [
+            Kind::Local,
+            Kind::Ledger,
+            Kind::Trezor,
+            Kind::ViewOnly,
+            Kind::SecurityKey,
+        ];
+        for kind in kinds {
+            let (consequence, confirm) = kind.removal_terms();
+            assert!(!consequence.trim().is_empty(), "{kind:?} consequence");
+            assert!(!confirm.trim().is_empty(), "{kind:?} confirm label");
+            if kind == Kind::Local {
+                assert_eq!(confirm, "Forget key & remove");
+            } else {
+                assert_eq!(confirm, "Remove", "{kind:?}");
+            }
+        }
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| kind.removal_terms().1 == "Forget key & remove")
+                .count(),
+            1,
+            "only Local forgets a key"
+        );
     }
 
     #[test]
@@ -1143,5 +1244,112 @@ mod tests {
             }
             other => panic!("expected Rename, got {other:?}"),
         }
+    }
+
+    // ── Security-key removal copy ──────────────────────────────────────
+    // The key keeps the credential; the card must say how to add the
+    // account back, and must not reuse the Local key's danger copy.
+
+    /// Staging a security-key removal puts the whole add-it-back sentence on
+    /// its card, with the security-key screen's actual link labels.
+    #[test]
+    fn security_key_confirm_card_shows_the_way_back() {
+        let key = security_key(0x22);
+        let key_address = account_address(&key).unwrap();
+        let mut p = pane(&[watch(0x11), key]);
+        let t = theme();
+        let (_, outcome) = p.update(Message::RemoveRequested(key_address));
+        assert!(outcome.is_none());
+        assert_eq!(p.pending_remove, Some(key_address));
+
+        let (consequence, _) = Kind::SecurityKey.removal_terms();
+        let mut ui = simulator(p.view(t));
+        assert!(
+            ui.find(consequence).is_ok(),
+            "the whole consequence should be on the card"
+        );
+        assert!(ui.find(text_containing("Use a Security Key")).is_ok());
+        assert!(ui.find(text_containing("Add it back")).is_ok());
+        assert!(
+            ui.find(text_containing("can't yet")).is_err(),
+            "the old no-re-add copy must not come back"
+        );
+    }
+
+    /// The staged security-key card's confirm button is wired like every
+    /// other kind's: it emits the address, and applying it removes that
+    /// account at the index the pane saw.
+    #[test]
+    fn security_key_removal_confirms_through_the_widgets() {
+        let key = security_key(0x22);
+        let key_address = account_address(&key).unwrap();
+        let mut p = pane(&[watch(0x11), key]);
+        let t = theme();
+        let _ = p.update(Message::RemoveRequested(key_address));
+
+        let messages = {
+            let mut ui = simulator(p.view(t));
+            assert!(ui.find("Security key").is_ok());
+            assert!(
+                ui.find("Remove Account 2 from Kao?").is_ok(),
+                "the second card should show the staged confirm"
+            );
+            ui.click("Remove").expect("confirm button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::RemoveConfirmed(a)] if *a == key_address),
+            "got {messages:?}"
+        );
+        match apply(&mut p, messages) {
+            Some(Outcome::Remove { index, address }) => {
+                assert_eq!((index, address), (1, key_address));
+            }
+            other => panic!("expected Remove, got {other:?}"),
+        }
+    }
+
+    /// A security-key removal is re-addable, so its prompt must not carry
+    /// the Local-only "funds are lost for good" warning.
+    #[test]
+    fn security_key_prompt_omits_the_local_key_danger_copy() {
+        let key = security_key(0x22);
+        let key_address = account_address(&key).unwrap();
+        let mut p = pane(&[watch(0x11), key]);
+        let t = theme();
+        let _ = p.update(Message::RemoveRequested(key_address));
+
+        let mut ui = simulator(p.view(t));
+        assert!(ui.find("Remove Account 2 from Kao?").is_ok());
+        assert!(
+            ui.find(text_containing("stays on your security key"))
+                .is_ok()
+        );
+        assert!(ui.find(text_containing("lost for good")).is_err());
+        assert!(ui.find("Forget key & remove").is_err());
+    }
+
+    /// The prompt is user-facing copy only: the stored credential id and
+    /// public key stay out of the widget tree.
+    #[test]
+    fn security_key_prompt_never_renders_the_stored_key_material() {
+        let key = security_key(0x22);
+        let key_address = account_address(&key).unwrap();
+        let mut p = pane(&[watch(0x11), key]);
+        let t = theme();
+        let _ = p.update(Message::RemoveRequested(key_address));
+
+        let mut ui = simulator(p.view(t));
+        assert!(ui.find("Remove Account 2 from Kao?").is_ok());
+        assert!(ui.find("Security key").is_ok());
+        assert!(
+            ui.find(text_containing("credential-id-must-not-render"))
+                .is_err(),
+            "the credential id must not be rendered"
+        );
+        assert!(
+            ui.find(text_containing("171, 171, 171, 171")).is_err(),
+            "the public key's debug bytes must not be rendered"
+        );
     }
 }

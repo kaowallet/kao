@@ -1590,6 +1590,29 @@ mod tests {
         assert!(full.serves_chain(1) && !full.serves_chain(8453));
     }
 
+    /// A security-key account is a contract: transactions always, messages only when its
+    /// contract ties the signature to the account, and never any device-screen affordance.
+    #[test]
+    fn security_key_caps_follow_whether_the_contract_binds_message_signatures() {
+        let binds = eoa(EoaKind::SecurityKey { messages: true }, false);
+        assert!(binds.messages().is_ok());
+        assert!(binds.typed_data().is_ok());
+        assert!(binds.transactions().is_ok());
+
+        let unbound = eoa(EoaKind::SecurityKey { messages: false }, false);
+        let e = unbound.messages().unwrap_err();
+        assert_eq!(e.code, codes::UNSUPPORTED_METHOD);
+        assert_eq!(e.message, "This account can't sign messages.");
+        assert!(e.detail.contains("one account"), "{}", e.detail);
+        // Typed data is a message too, refused for the same reason.
+        assert_eq!(unbound.typed_data().unwrap_err(), e);
+        assert!(unbound.transactions().is_ok());
+
+        for c in [&binds, &unbound] {
+            assert!(!c.hardware() && !c.typed_hash_mode());
+        }
+    }
+
     #[test]
     fn safe_messages_refused_below_threshold() {
         let c = caps(IdentityKind::Safe(safe_caps(2, 1)));

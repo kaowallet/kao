@@ -11083,6 +11083,184 @@ mod tests {
         }
     }
 
+    /// Refusing messages takes nothing from a Nexus account's transactions.
+    #[tokio::test]
+    async fn a_nexus_account_still_reviews_a_dapps_transaction_as_an_operation() {
+        let rig = start_rig().await;
+        let account = security_key_account_under(crate::aa::account::Implementation::Nexus);
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let r = review(&s);
+        assert!(matches!(
+            &r.action,
+            SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared: None, .. },
+                ..
+            }
+        ));
+        assert!(r.needs_pin());
+        assert_unanswered(&mut call).await;
+    }
+
+    /// Enter in the empty PIN field is a Confirm: it must ask for the PIN and leave the review
+    /// as it was, so that typing one and confirming again signs.
+    #[tokio::test]
+    async fn enter_on_an_empty_pin_leaves_a_smart_account_message_confirmable() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "personal_sign", personal_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        disarm(&mut s);
+        let key = review_key(&s);
+
+        for _ in 0..3 {
+            let _ = s.update(Message::SignReview(sign_review::Message::Confirm));
+            let r = review(&s);
+            assert!(r.error.as_deref().is_some_and(|e| e.contains("PIN")));
+            assert!(!r.confirm_disabled && r.signing_since.is_none());
+            assert!(matches!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::InReview { .. })
+            ));
+            assert!(!s.is_signing_busy());
+        }
+        assert_unanswered(&mut call).await;
+
+        let _ = s.update(Message::SignReview(sign_review::Message::PinInput(
+            "123456".into(),
+        )));
+        let _ = s.update(Message::SignReview(sign_review::Message::Confirm));
+        let r = review(&s);
+        assert!(r.signing_since.is_some() && r.error.is_none());
+        assert!(matches!(
+            state(&rig.rt, &key),
+            Some(wc::QueueState::Signing { .. })
+        ));
+        // Typing during the touch changes nothing: the PIN already left the field.
+        let _ = s.update(Message::SignReview(sign_review::Message::PinInput(
+            "999999".into(),
+        )));
+        assert!(review(&s).key_pin.expose().is_empty());
+    }
+
+    /// A verdict that can't change on a retry (the contract refused the signature, or what
+    /// would be signed moved since the review) blocks Confirm: only Cancel is left, and it
+    /// tells the dapp.
+    #[tokio::test]
+    async fn a_smart_account_signature_the_chain_refused_cannot_be_confirmed_again() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "personal_sign", personal_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        disarm(&mut s);
+        let key = review_key(&s);
+        s.sign_review.as_mut().unwrap().key_pin = "123456".into();
+        let _ = s.dispatch_wc(true);
+
+        rig.rt.note_failure(&key, wc::FailureClass::Stale);
+        let _ = s.update(Message::Signed {
+            tag: SignTag::WalletConnect {
+                key: key.clone(),
+                kind: WcSignKind::KeyMessage,
+            },
+            signer: None,
+            result: Err("the account's contract didn't accept this signature".into()),
+        });
+        let r = review(&s);
+        assert!(r.confirm_disabled, "nothing to retry");
+        assert!(r.signing_since.is_none());
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("didn't accept"))
+        );
+        assert!(
+            !s.is_signing_busy(),
+            "the busy flag came down with the result"
+        );
+        assert_unanswered(&mut call).await;
+
+        let _ = s.wc_on_cancel();
+        assert!(peer_code(&answered(&mut call).await).is_some());
+        assert!(s.sign_review.is_none());
+    }
+
+    /// The result of a smart account's signature that lands with no dashboard on screen is
+    /// still the dapp's answer, at whatever length the contract's signature has.
+    #[tokio::test]
+    async fn an_orphaned_smart_account_signature_is_answered() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let (key, mut call) = signing_request(&mut s, &rig, me).await;
+        drop(s);
+        let sig = Bytes::from(vec![0x6a; 1248]);
+        handle_orphan_message(
+            Message::Signed {
+                tag: SignTag::WalletConnect {
+                    key: key.clone(),
+                    kind: WcSignKind::KeyMessage,
+                },
+                signer: None,
+                result: Ok(SignOutcome::Signature(sig.clone())),
+            },
+            &rig.slot,
+        );
+        assert_eq!(
+            answered(&mut call).await.expect("a result"),
+            json!(format!("0x{}", alloy::hex::encode(&sig)))
+        );
+        assert_eq!(state(&rig.rt, &key), None);
+    }
+
+    /// An EOA-shaped answer for a smart account's request is a wiring bug, never something to
+    /// send: the dapp hears a failure, not 65 bytes that verify for nobody.
+    #[tokio::test]
+    async fn a_65_byte_answer_to_a_smart_account_request_is_not_sent_as_its_signature() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let (key, mut call) = signing_request(&mut s, &rig, me).await;
+        drop(s);
+        handle_orphan_message(
+            Message::Signed {
+                tag: SignTag::WalletConnect {
+                    key,
+                    kind: WcSignKind::KeyMessage,
+                },
+                signer: None,
+                result: Ok(SignOutcome::Signature(Bytes::from(vec![0x1b; 65]))),
+            },
+            &rig.slot,
+        );
+        assert_eq!(
+            peer_code(&answered(&mut call).await),
+            Some(wc::codes::INTERNAL)
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_smart_account_signature_keeps_the_review_for_another_pin() {
         let rig = start_rig().await;

@@ -299,6 +299,18 @@ mod tests {
         );
     }
 
+    /// A security-key account is added through the hardware card, so the card has to say so:
+    /// with only "Ledger or Trezor" on it, nobody looked there.
+    #[test]
+    fn the_hardware_card_mentions_security_keys() {
+        let screen = SetupMethodScreen::default();
+        assert!(
+            simulator(screen.view())
+                .find("Connect a Ledger, Trezor or security key")
+                .is_ok()
+        );
+    }
+
     /// The Back link is the add-account escape hatch: it must emit the
     /// message the parent turns into `Outcome::Cancel`.
     #[test]

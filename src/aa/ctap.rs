@@ -83,12 +83,21 @@ impl Device {
 /// Ledger connected first would otherwise tie it to one of its own short-lived threads.
 pub fn anchor_hid() {
     #[cfg(target_os = "macos")]
-    {
-        static ANCHORED: std::sync::Once = std::sync::Once::new();
-        ANCHORED.call_once(|| {
+    hid_anchor();
+}
+
+/// The parked thread that made the process's first use of hidapi, started on the first call.
+/// `None` if the system refused a new thread: HID work then goes on unanchored, as before.
+/// Callers arriving while it starts wait for it, so nobody reaches hidapi ahead of it.
+#[cfg(target_os = "macos")]
+fn hid_anchor() -> Option<&'static std::thread::JoinHandle<()>> {
+    static ANCHOR: std::sync::OnceLock<Option<std::thread::JoinHandle<()>>> =
+        std::sync::OnceLock::new();
+    ANCHOR
+        .get_or_init(|| {
             let (done, wait) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new()
-                .name("hid-anchor".into())
+            let anchor = std::thread::Builder::new()
+                .name(HID_ANCHOR_THREAD.into())
                 .spawn(move || {
                     // Listing keys is the library's lightest call that initializes hidapi.
                     let _ = guarded(ctap_hid_fido2::get_fidokey_devices);
@@ -96,14 +105,16 @@ pub fn anchor_hid() {
                     loop {
                         std::thread::park();
                     }
-                });
-            // Nobody may reach hidapi before the anchor has: wait for it.
-            if spawned.is_ok() {
-                let _ = wait.recv();
-            }
-        });
-    }
+                })
+                .ok()?;
+            let _ = wait.recv();
+            Some(anchor)
+        })
+        .as_ref()
 }
+
+#[cfg(target_os = "macos")]
+const HID_ANCHOR_THREAD: &str = "hid-anchor";
 
 /// The FIDO security keys plugged in right now.
 pub fn devices() -> Vec<Device> {
@@ -706,5 +717,56 @@ mod tests {
         // An assertion is bound to the hash it was made for.
         assert!(zerodev::signature(&assertion, B256::repeat_byte(0x43), 1).is_err());
         println!("OK");
+    }
+
+    /// The crash this guards against can't be staged here (it takes a device arriving after
+    /// the first scan's thread has exited), so these pin what prevents it: hidapi's first use
+    /// is made by one named thread that is not the caller's and never ends.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_hid_anchor_is_one_parked_thread_that_outlives_its_callers() {
+        anchor_hid();
+        let anchor = hid_anchor().expect("the anchor thread started");
+        assert_eq!(anchor.thread().name(), Some(HID_ANCHOR_THREAD));
+        assert_ne!(anchor.thread().id(), std::thread::current().id());
+
+        // Every later call, from any thread, finds the same one.
+        let id = anchor.thread().id();
+        let seen: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    anchor_hid();
+                    hid_anchor().map(|a| a.thread().id())
+                })
+            })
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert!(seen.iter().all(|s| *s == Some(id)), "{seen:?}");
+
+        // Parked, not finished: its run loop is what the HID manager is scheduled on.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!anchor.is_finished());
+        // A stray wake-up doesn't end it either.
+        anchor.thread().unpark();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!anchor.is_finished());
+    }
+
+    /// Every way into the key goes through the anchor first, whichever thread asks and
+    /// however many of those threads have come and gone since.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scans_from_threads_that_come_and_go_all_go_through_the_anchor() {
+        for _ in 0..5 {
+            let anchored = std::thread::spawn(|| {
+                let _ = devices();
+                // A device that isn't there: `open` fails, after anchoring.
+                assert!(pin_retries(&Device::fake("gone")).is_err());
+                hid_anchor().is_some_and(|a| !a.is_finished())
+            })
+            .join()
+            .unwrap();
+            assert!(anchored);
+        }
     }
 }

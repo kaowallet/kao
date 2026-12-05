@@ -284,6 +284,33 @@ mod tests {
         assert_eq!(nonce_bytes[4..24], WEBAUTHN_VALIDATOR[..]);
     }
 
+    /// The layout the fork accepted: the validator's address, then its signature. A zero
+    /// address there selected the default lane, which refused.
+    #[test]
+    fn message_signature_names_the_validator() {
+        let account = fork_account();
+        let signature = account.message_signature(&[0xde, 0xad]);
+        assert_eq!(signature.len(), 22);
+        assert_eq!(signature[..20], WEBAUTHN_VALIDATOR[..]);
+        assert_eq!(signature[20..], [0xde, 0xad]);
+        assert_ne!(signature[..20], [0u8; 20]);
+    }
+
+    /// Nothing about the account or the chain goes into what a Nexus key would sign, which is
+    /// why Kao signs no messages from one.
+    #[test]
+    fn message_challenge_binds_neither_account_nor_chain() {
+        let digest = b256!("0xc4528d5dd71a841f504c57396eba42fc59d9708d6a77dd1e94383e03617c0a18");
+        let first = fork_account();
+        let second = NexusAccount::new(fork_key(), U256::from(1u8)).unwrap();
+        assert_ne!(first.address(), second.address());
+        for chain_id in [1, 10, 8453] {
+            assert_eq!(first.message_challenge(digest, chain_id), digest);
+            assert_eq!(second.message_challenge(digest, chain_id), digest);
+        }
+        assert!(!super::super::account::Implementation::Nexus.signs_messages());
+    }
+
     /// The whole first operation of the fork run, assembled from this module: its hash is the
     /// one mainnet's `EntryPoint` computed, and the one the key signed.
     #[test]

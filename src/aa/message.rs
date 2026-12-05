@@ -440,6 +440,71 @@ mod tests {
         }
     }
 
+    /// The wrapping read back the way a verifier reads it: strip the magic, decode
+    /// `(address, bytes, bytes)`.
+    #[test]
+    fn an_erc6492_wrapping_decodes_to_its_factory_call_and_signature() {
+        let factory = Factory {
+            address: address!("0x00000000000000000000000000000000000Fac70"),
+            data: bytes!("c5265d5d0011"),
+        };
+        for inner in [&[][..], &[0x00, 0x01, 0x02][..], &[0x6a; 481][..]] {
+            let wrapped = wrap_erc6492(&factory, inner);
+            let (body, suffix) = wrapped.split_at(wrapped.len() - 32);
+            assert_eq!(suffix, ERC6492_SUFFIX.as_slice());
+            assert_eq!(body.len() % 32, 0);
+            let (address, data, signature) =
+                <(Address, Bytes, Bytes)>::abi_decode_params(body).expect("decodes");
+            assert_eq!(address, factory.address);
+            assert_eq!(data, factory.data);
+            assert_eq!(signature.as_ref(), inner);
+        }
+    }
+
+    /// A signature is the same for an account whether or not it has code, apart from the
+    /// wrapping: the key is asked for the same challenge either way.
+    #[test]
+    fn deployment_changes_the_wrapping_and_not_what_the_key_signs() {
+        let kernel = account(Implementation::Kernel);
+        let assertion = fork_assertion(Implementation::Kernel);
+        let bare = signature(kernel.as_ref(), &assertion, DIGEST, 1, true).unwrap();
+        let wrapped = signature(kernel.as_ref(), &assertion, DIGEST, 1, false).unwrap();
+        assert_eq!(wrapped, wrap_erc6492(&kernel.factory(), &bare));
+        assert_ne!(bare[bare.len() - 32..], ERC6492_SUFFIX[..]);
+    }
+
+    /// A node's error can quote its own URL, API key and all: it is redacted before it can
+    /// reach the review.
+    #[tokio::test]
+    async fn a_failed_check_does_not_leak_the_nodes_url() {
+        let (result, _) = verified(Err(json!({
+            "code": -32000,
+            "message": "upstream https://rpc.example/v2/SECRETKEY123 timed out",
+        })))
+        .await;
+        let Err(Unverified::Unreachable(text)) = result else {
+            panic!("unreachable, got {result:?}");
+        };
+        // The node's own words are there, so the redaction had something to work on.
+        assert!(text.contains("timed out"), "{text}");
+        assert!(!text.contains("SECRETKEY123"), "{text}");
+        assert!(text.len() <= MAX_REMOTE_TEXT + 8, "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_be_asked_leaves_deployment_unknown() {
+        let (url, _) = serve(|method, _| match method {
+            "eth_getCode" => Err(json!({"code": -32000, "message": "busy"})),
+            other => unreachable!("{other}"),
+        })
+        .await;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(url);
+        let who = account(Implementation::Kernel).address();
+        assert!(is_deployed(&provider, who).await.is_err());
+    }
+
     #[test]
     fn the_validator_is_the_reference_bytecode() {
         assert_eq!(

@@ -3141,6 +3141,53 @@ mod tests {
         }
     }
 
+    fn wc_key_message_action() -> SignAction {
+        SignAction::WalletConnect {
+            key: WcKey {
+                topic: crate::walletconnect::Topic::new("ab".repeat(32)),
+                id: 8,
+            },
+            plan: WcSignPlan::KeyMessage {
+                from: Address::repeat_byte(0x11),
+                chain_id: 1,
+                source: KeyMessageSource::Personal {
+                    message: Bytes::from_static(b"hello"),
+                },
+                digest: B256::repeat_byte(0x01),
+                challenge: B256::repeat_byte(0x02),
+            },
+        }
+    }
+
+    /// A smart account's message is signed on its security key, so the review asks for the
+    /// PIN and Confirm waits for one; an EOA's message never does.
+    #[test]
+    fn a_security_key_message_review_waits_for_the_pin() {
+        let now = Instant::now();
+        let eoa = ready(wc_action());
+        assert!(!eoa.needs_pin());
+        assert!(confirm_enabled(&eoa, now));
+
+        let mut key = ready(wc_key_message_action());
+        assert!(key.needs_pin());
+        assert!(!confirm_enabled(&key, now), "no PIN typed yet");
+        key.key_pin = "123456".into();
+        assert!(confirm_enabled(&key, now));
+        // The PIN doesn't lift any other block.
+        key.confirm_disabled = true;
+        assert!(!confirm_enabled(&key, now));
+        key.confirm_disabled = false;
+        key.armed_at = Some(now);
+        assert!(
+            !confirm_enabled(&key, now),
+            "still inside the arming window"
+        );
+        assert!(
+            !format!("{key:?}").contains("123456"),
+            "the PIN stays out of logs"
+        );
+    }
+
     fn cow_cancel() -> SignAction {
         SignAction::CowCancel {
             host: CowHost::Apps,

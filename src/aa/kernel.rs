@@ -298,6 +298,63 @@ mod tests {
         assert_eq!(WRAPPER_TYPE_HASH, keccak256("Kernel(bytes32 hash)"));
     }
 
+    /// The hand-assembled challenge against alloy's own EIP-712 hashing of the same struct
+    /// under the same domain: two derivations, one hash.
+    #[test]
+    fn message_challenge_is_the_eip712_hash_of_the_kernel_wrapper() {
+        use alloy::sol_types::SolStruct;
+        alloy::sol! {
+            struct Kernel {
+                bytes32 hash;
+            }
+        }
+        let account = fork_account();
+        for (digest, chain_id) in [
+            (B256::ZERO, 1u64),
+            (B256::repeat_byte(0xab), 1),
+            (FORK_HASH, 10),
+            (B256::repeat_byte(0xff), 8453),
+        ] {
+            let domain = eip712_domain! {
+                name: "Kernel",
+                version: "0.3.3",
+                chain_id: chain_id,
+                verifying_contract: account.address(),
+            };
+            assert_eq!(
+                account.message_challenge(digest, chain_id),
+                Kernel { hash: digest }.eip712_signing_hash(&domain),
+                "{digest} on {chain_id}"
+            );
+        }
+    }
+
+    /// One byte ahead of the validator's signature, and it is the root-validator byte: the
+    /// fork refused the signature without it, and accepted `0x01 ‖ validator ‖ …` too, which
+    /// this never produces.
+    #[test]
+    fn message_signature_prefixes_the_root_validator_byte() {
+        let account = fork_account();
+        let inner = bytes!("deadbeef");
+        assert_eq!(account.message_signature(&inner), bytes!("00deadbeef"));
+        assert_eq!(account.message_signature(&[]), bytes!("00"));
+    }
+
+    /// A message challenge is never an operation hash and the other way round: the same key
+    /// signs both, and one must not stand in for the other.
+    #[test]
+    fn a_message_challenge_differs_from_the_digest_it_wraps() {
+        let account = fork_account();
+        for digest in [B256::ZERO, FORK_HASH, B256::repeat_byte(0x11)] {
+            assert_ne!(account.message_challenge(digest, 1), digest);
+        }
+        // Distinct digests, distinct challenges.
+        assert_ne!(
+            account.message_challenge(B256::ZERO, 1),
+            account.message_challenge(B256::repeat_byte(0x01), 1)
+        );
+    }
+
     /// The key `getNonce` was called with on the fork, and the nonce it returned for the
     /// account's first operation (sequence 0).
     #[test]

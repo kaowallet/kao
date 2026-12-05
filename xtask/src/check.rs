@@ -4,6 +4,9 @@ use std::process::Command;
 use anyhow::Result;
 
 pub fn check(workspace_root: &Path) -> Result<()> {
+    // Every step runs through `cargo gc` so each invocation collects build
+    // artifacts the current lockfile/toolchain can no longer use, keeping
+    // `target/` near the size of a clean build.
     let steps: &[(&str, &[&str])] = &[
         ("fmt", &["fmt", "--all", "--", "--check"]),
         (
@@ -36,6 +39,7 @@ pub fn check(workspace_root: &Path) -> Result<()> {
     for (name, args) in steps {
         eprintln!("\n::: {name} :::");
         let status = Command::new("cargo")
+            .arg("gc")
             .args(*args)
             .current_dir(workspace_root)
             .status();
@@ -46,7 +50,7 @@ pub fn check(workspace_root: &Path) -> Result<()> {
                 failures.push(name);
             }
             Err(e) => {
-                eprintln!("  FAILED to spawn cargo: {e}");
+                eprintln!("  FAILED to spawn cargo-gc: {e}");
                 failures.push(name);
             }
         }

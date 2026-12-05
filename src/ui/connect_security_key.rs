@@ -148,6 +148,42 @@ fn candidates(stored: Vec<StoredCredential>) -> Vec<Candidate> {
     out
 }
 
+/// Said under a contract's limitation while the contract can still be chosen. The address
+/// comes from the contract, so the choice is for the life of the account.
+const CHOOSE_KERNEL_INSTEAD: &str =
+    "Choose Kernel if you need those: the contract can't be changed later.";
+
+/// Beside an account in a list, when its contract signs no messages.
+const CANT_SIGN_MESSAGES: &str = "Can't sign messages";
+
+/// A contract's limitation as an amber box, with `advice` under it where there is still
+/// something to do about it.
+fn limitation_box<'a>(
+    t: KaoTheme,
+    implementation: Implementation,
+    advice: Option<&'a str>,
+) -> Option<Element<'a, Message>> {
+    let (heading, detail) = implementation.limitation()?;
+    let amber = caution_color();
+    let mut lines = column![
+        text(heading).size(12).color(t.text).font(black()),
+        text(detail).size(12).color(t.sub),
+    ]
+    .spacing(3);
+    if let Some(advice) = advice {
+        lines = lines.push(text(advice).size(12).color(t.sub));
+    }
+    Some(
+        tinted(
+            lines,
+            with_alpha(amber, 0.08),
+            with_alpha(amber, 0.45),
+            Padding::from([11, 13]),
+        )
+        .into(),
+    )
+}
+
 /// The name stored on the key beside a credential; key-management tools list it, and
 /// [`candidates`] reads it back.
 fn credential_name(implementation: Implementation) -> String {
@@ -958,19 +994,9 @@ fn form_body<'a>(t: KaoTheme, form: &'a Form) -> Element<'a, Message> {
         choices,
     ]
     .width(Length::Fill);
-    // What the chosen contract can't do, said where it can still be changed: the address
-    // comes from the contract, so the choice is for the life of the account.
-    if let Some((heading, detail)) = form.implementation.limitation() {
-        body = body.push(vspace(8)).push(tinted(
-            column![
-                text(heading).size(12).color(t.text).font(black()),
-                text(detail).size(12).color(t.sub),
-            ]
-            .spacing(3),
-            with_alpha(amber, 0.08),
-            with_alpha(amber, 0.45),
-            Padding::from([11, 13]),
-        ));
+    // What the chosen contract can't do, said where it can still be changed.
+    if let Some(warning) = limitation_box(t, form.implementation, Some(CHOOSE_KERNEL_INSTEAD)) {
+        body = body.push(vspace(8)).push(warning);
     }
     let mut body = body.push(column![
         vspace(16),
@@ -1113,19 +1139,27 @@ fn finding_body<'a>(t: KaoTheme, device: &'a str) -> Element<'a, Message> {
 fn choosing_body<'a>(t: KaoTheme, found: &'a [Candidate]) -> Element<'a, Message> {
     let mut list = column![].spacing(8);
     for (i, c) in found.iter().enumerate() {
-        let line = row![
-            column![
-                text(c.implementation.label()).size(11).color(t.sub),
-                vspace(4),
-                text(c.address.to_string())
-                    .size(12)
-                    .color(t.text)
-                    .font(mono()),
-            ]
-            .width(Length::Fill),
-            text("→").size(18).color(t.a3).font(bold()),
+        let mut account = column![
+            text(c.implementation.label()).size(11).color(t.sub),
+            vspace(4),
+            text(c.address.to_string())
+                .size(12)
+                .color(t.text)
+                .font(mono()),
         ]
-        .align_y(Alignment::Center);
+        .width(Length::Fill);
+        // One credential can be offered under both contracts: say which one is the lesser
+        // before it is picked. The Done screen says the rest.
+        if !c.implementation.signs_messages() {
+            account = account.push(vspace(4)).push(
+                text(CANT_SIGN_MESSAGES)
+                    .size(11)
+                    .color(caution_color())
+                    .font(bold()),
+            );
+        }
+        let line =
+            row![account, text("→").size(18).color(t.a3).font(bold()),].align_y(Alignment::Center);
         list = list.push(
             mouse_area(tinted(
                 line,
@@ -1228,7 +1262,7 @@ fn done_body<'a>(
         t.border,
         Padding::from([12, 14]),
     );
-    column![
+    let mut body = column![
         kao_hero(t, "\\(^o^)/", 56.0),
         vspace(12),
         screen_title(
@@ -1247,12 +1281,22 @@ fn done_body<'a>(
         screen_subtitle(t, chain),
         vspace(4),
         screen_subtitle(t, funds),
-        vspace(20),
-        primary_button(t, "Continue", true).on_press(Message::Continue),
     ]
     .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .into()
+    .align_x(Alignment::Center);
+    // An account made before Kao said so, or picked from a list by its address: the form's
+    // warning was never seen. Nothing is left to choose, so no advice goes with it.
+    let warning = if restored {
+        limitation_box(t, implementation, None)
+    } else {
+        None
+    };
+    if let Some(warning) = warning {
+        body = body.push(vspace(14)).push(warning);
+    }
+    body.push(vspace(20))
+        .push(primary_button(t, "Continue", true).on_press(Message::Continue))
+        .into()
 }
 
 #[cfg(test)]
@@ -1668,6 +1712,10 @@ mod tests {
         restored.update(Message::PickAccount(0));
         restored.update(Message::Proved(Ok(())));
         stages.push(("12-restored", restored));
+        let mut restored_nexus = at_choosing(vec![stored("Kao (Nexus)", fork_key())]);
+        restored_nexus.update(Message::PickAccount(0));
+        restored_nexus.update(Message::Proved(Ok(())));
+        stages.push(("13-restored-nexus", restored_nexus));
 
         for (name, s) in &stages {
             let mut ui = iced_test::Simulator::with_size(

@@ -253,3 +253,36 @@ fn choosing_keeps_its_own_back_link_and_escape_hint() {
         "the back link is the screen's, not a row press: {messages:?}"
     );
 }
+
+/// A credential without a recognizable name is offered under both contracts, so the list is a
+/// choice of contract: the one that signs no messages says so on its own row, and only there.
+#[test]
+fn a_nexus_row_says_it_cant_sign_messages() {
+    let both = at_choosing(vec![stored("Kao manual test", fork_key())]);
+    let Stage::Choosing { found, .. } = &both.stage else {
+        panic!("not choosing: {}", both.stage.name());
+    };
+    let offered: Vec<Implementation> = found.iter().map(|c| c.implementation).collect();
+    assert_eq!(offered, Implementation::ALL);
+    assert!(simulator(both.view()).find(CANT_SIGN_MESSAGES).is_ok());
+
+    let kernel_only = at_choosing(vec![stored("Kao (Kernel)", fork_key())]);
+    assert!(
+        simulator(kernel_only.view())
+            .find(CANT_SIGN_MESSAGES)
+            .is_err()
+    );
+
+    // Picking by the row's address still works with the extra line on it.
+    let nexus_only = at_choosing(vec![stored("Kao (Nexus)", fork_key())]);
+    assert!(
+        simulator(nexus_only.view())
+            .find(CANT_SIGN_MESSAGES)
+            .is_ok()
+    );
+    let Stage::Choosing { found, .. } = &nexus_only.stage else {
+        panic!("not choosing: {}", nexus_only.stage.name());
+    };
+    let address = found[0].address.to_string();
+    assert_eq!(only_pick(click_only(&nexus_only, &address)), 0);
+}

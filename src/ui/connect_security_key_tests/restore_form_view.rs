@@ -71,7 +71,8 @@ fn choosing_nexus_warns_that_it_cant_sign_messages() {
         .limitation()
         .expect("Nexus has a limitation to state");
     assert!(warning.contains("can't sign messages"));
-    assert!(detail.contains("Kernel") && detail.contains("can't be changed"));
+    assert!(detail.contains("Transactions work"));
+    assert!(CHOOSE_KERNEL_INSTEAD.contains("Kernel"));
 
     let mut s = at_form("123456");
     assert_eq!(form(&s).implementation, Implementation::Kernel);
@@ -86,6 +87,10 @@ fn choosing_nexus_warns_that_it_cant_sign_messages() {
         "the warning shows as soon as Nexus is chosen"
     );
     assert!(simulator(s.view()).find(detail).is_ok());
+    assert!(
+        simulator(s.view()).find(CHOOSE_KERNEL_INSTEAD).is_ok(),
+        "while it can still be chosen, the way out is named"
+    );
 
     s.update(Message::Choose(Implementation::Kernel));
     assert!(simulator(s.view()).find(warning).is_err());

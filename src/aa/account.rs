@@ -98,16 +98,16 @@ impl Implementation {
         }
     }
 
-    /// What choosing this implementation costs, as a heading and a sentence or two, for the
-    /// screen where the choice is made. `None` when there is nothing to warn about.
+    /// What an account under this implementation can't do, as a heading and a sentence or two,
+    /// for the screens where one is chosen or added back. `None` when there is nothing to warn
+    /// about.
     pub const fn limitation(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Kernel => None,
             Self::Nexus => Some((
                 "A Nexus account can't sign messages",
                 "Signing in to a dapp, permits and other typed data will be refused. \
-                 Transactions work. Choose Kernel if you need those: the contract can't be \
-                 changed later.",
+                 Transactions work.",
             )),
         }
     }

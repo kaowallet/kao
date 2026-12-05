@@ -380,3 +380,29 @@ fn continue_hands_a_done_account_over_only_once() {
     assert!(second.is_none(), "there is nothing left to hand over");
     assert!(matches!(s.stage, Stage::Looking));
 }
+
+/// Whoever adds a Nexus account back never saw the creation form's warning, so the Done screen
+/// carries it. There is nothing left to choose, so it comes without the advice; and a new
+/// account, whose form already said it, isn't told twice.
+#[test]
+fn a_restored_nexus_account_is_told_it_cant_sign_messages() {
+    let (heading, detail) = Implementation::Nexus
+        .limitation()
+        .expect("Nexus has a limitation to state");
+
+    let restored = at_restored_done(Implementation::Nexus);
+    assert!(simulator(restored.view()).find(heading).is_ok());
+    assert!(simulator(restored.view()).find(detail).is_ok());
+    assert!(
+        simulator(restored.view())
+            .find(CHOOSE_KERNEL_INSTEAD)
+            .is_err()
+    );
+    assert!(simulator(restored.view()).find("Continue").is_ok());
+
+    let kernel = at_restored_done(Implementation::Kernel);
+    assert!(simulator(kernel.view()).find(heading).is_err());
+
+    let new = at_new_done(Implementation::Nexus);
+    assert!(simulator(new.view()).find(heading).is_err());
+}

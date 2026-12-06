@@ -29,11 +29,8 @@ use alloy::primitives::{Address, B256, Bytes, FixedBytes, U256, address, b256, k
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue, eip712_domain};
 
-use super::erc7579::{Call, encode_execute};
 use super::owner::Owner;
 use super::userop::Factory;
-use super::webauthn::Assertion;
-use super::zerodev;
 use super::{AaError, EntryPoint};
 
 sol! {
@@ -59,6 +56,11 @@ sol! {
 pub const ENTRY_POINT: EntryPoint = EntryPoint::V07;
 
 /// The Kernel v3.3 implementation (`accountId() == "kernel.advanced.v0.3.3"`).
+#[expect(
+    dead_code,
+    reason = "recorded with the addresses it was checked against; an account's address comes \
+              from FACTORY and INIT_CODE_HASH, which already commit to it"
+)]
 pub const IMPLEMENTATION: Address = address!("0xd6CEDDe84be40893d153Be9d467CD6aD37875b28");
 /// The factory that clones [`IMPLEMENTATION`]. Accounts are CREATE2-deployed *by* this address.
 pub const FACTORY: Address = address!("0x2577507b78c2008Ff367261CB6285d44ba5eF2E9");
@@ -182,40 +184,16 @@ impl KernelAccount {
             .concat()
             .into()
     }
-
-    /// `call_data` for an operation making `calls`.
-    pub fn call_data(&self, calls: &[Call]) -> Result<Bytes, AaError> {
-        encode_execute(calls)
-    }
-
-    /// The `clientDataJSON` to have the key sign for an operation hash.
-    pub fn client_data(&self, user_op_hash: B256) -> Result<String, AaError> {
-        zerodev::client_data(user_op_hash)
-    }
-
-    /// The operation's `signature` from the key's assertion over [`Self::client_data`].
-    pub fn signature(
-        &self,
-        assertion: &Assertion,
-        user_op_hash: B256,
-        chain_id: u64,
-    ) -> Result<Bytes, AaError> {
-        zerodev::signature(assertion, user_op_hash, chain_id)
-    }
-
-    /// A placeholder with the size and shape of a real signature, for gas estimation.
-    pub fn dummy_signature(&self, chain_id: u64) -> Bytes {
-        self.owner.dummy_signature(chain_id)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::erc7579::encode_execute;
     use super::super::erc7579::tests::transfer;
     use super::super::userop::UserOp;
     use super::super::webauthn::tests::{FORK_HASH, FORK_ORIGIN, fork_assertion};
-    use super::super::webauthn::{P256_HALF_N, P256_N};
-    use super::super::zerodev::{ORIGIN, WebAuthnKey};
+    use super::super::webauthn::{Assertion, P256_HALF_N, P256_N};
+    use super::super::zerodev::{self, ORIGIN, WebAuthnKey};
     use super::*;
     use alloy::primitives::{bytes, uint};
 
@@ -377,9 +355,7 @@ mod tests {
     /// The signature `handleOps` accepted on the fork, by hash of `cast abi-encode`'s output.
     #[test]
     fn signature_is_what_the_validator_accepted() {
-        let signature = fork_account()
-            .signature(&fork_assertion(), FORK_HASH, 1)
-            .unwrap();
+        let signature = zerodev::signature(&fork_assertion(), FORK_HASH, 1).unwrap();
         // The fork run's client data used its own origin; the layout doesn't depend on it.
         assert_ne!(FORK_ORIGIN, ORIGIN);
         assert_eq!(signature.len(), 480);
@@ -390,9 +366,7 @@ mod tests {
         // Sixth head word: usePrecompiled. True on mainnet, false on a chain without the
         // precompile, and nothing else differs.
         assert_eq!(signature[191], 1);
-        let elsewhere = fork_account()
-            .signature(&fork_assertion(), FORK_HASH, 100)
-            .unwrap();
+        let elsewhere = zerodev::signature(&fork_assertion(), FORK_HASH, 100).unwrap();
         assert_eq!(elsewhere[191], 0);
         assert_eq!(elsewhere[..191], signature[..191]);
         assert_eq!(elsewhere[192..], signature[192..]);
@@ -402,7 +376,7 @@ mod tests {
     fn signature_refuses_an_assertion_for_another_operation() {
         let other = B256::repeat_byte(0x42);
         assert!(matches!(
-            fork_account().signature(&fork_assertion(), other, 1),
+            zerodev::signature(&fork_assertion(), other, 1),
             Err(AaError::Signer(_))
         ));
     }
@@ -413,12 +387,12 @@ mod tests {
         let hash = B256::repeat_byte(0x77);
         let real = Assertion {
             authenticator_data: Bytes::from([&[0xaau8; 32][..], &[0x05, 0, 0, 0, 9]].concat()),
-            client_data_json: account.client_data(hash).unwrap(),
+            client_data_json: zerodev::client_data(hash).unwrap(),
             r: U256::from(1u8),
             s: U256::from(1u8),
         };
-        let real = account.signature(&real, hash, 1).unwrap();
-        let dummy = account.dummy_signature(1);
+        let real = zerodev::signature(&real, hash, 1).unwrap();
+        let dummy = account.owner().dummy_signature(1);
         assert_eq!(dummy.len(), real.len());
         // Same head: offsets, type location and the precompile flag.
         assert_eq!(dummy[..64], real[..64]);
@@ -431,7 +405,7 @@ mod tests {
         assert!(!r.is_zero() && r < P256_N);
         assert!(!s.is_zero() && s <= P256_HALF_N);
 
-        assert_eq!(account.dummy_signature(100)[191], 0);
+        assert_eq!(account.owner().dummy_signature(100)[191], 0);
     }
 
     /// The whole first operation of the fork run, assembled from this module: its hash is the
@@ -443,7 +417,7 @@ mod tests {
             sender: account.address(),
             nonce: U256::from(account.nonce_key()) << 64,
             factory: Some(account.factory()),
-            call_data: account.call_data(&[transfer()]).unwrap(),
+            call_data: encode_execute(&[transfer()]).unwrap(),
             call_gas_limit: 300_000,
             verification_gas_limit: 2_000_000,
             pre_verification_gas: U256::from(100_000u64),

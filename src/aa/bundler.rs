@@ -160,9 +160,10 @@ impl Bundler {
 
     /// Ask the bundler to simulate `op` and size its gas limits.
     ///
-    /// `op.signature` must be the signer's
-    /// [`dummy_signature`](super::UserOpSigner::dummy_signature): validation is simulated with
-    /// it, and its length sets the calldata cost.
+    /// `op.signature` must be the owner's
+    /// [`dummy_signature`](super::owner::Owner::dummy_signature): validation is simulated with
+    /// it, and its length sets the calldata cost (post-quantum signatures run to kilobytes, so an
+    /// empty placeholder would badly underestimate).
     pub async fn estimate_gas(&self, op: &UserOp) -> Result<GasEstimate, AaError> {
         self.request(
             "eth_estimateUserOperationGas",

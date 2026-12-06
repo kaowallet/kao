@@ -11,15 +11,11 @@ use crate::aa::pq::Verifier;
 use crate::settings;
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
-    auth_background, auth_card, black, bold, hint_pill, kao_hero, kao_scrollable_style, kao_toggle,
-    link_button, mono, mono_bold, primary_button, screen_subtitle, screen_title, secondary_button,
-    vspace,
+    auth_background, auth_card, bold, hint_pill, kao_hero, kao_scrollable_style, link_button, mono,
+    mono_bold, primary_button, screen_subtitle, screen_title, secondary_button, vspace,
 };
+use crate::ui::post_quantum_choice::{PostQuantumChoice, Purpose};
 use crate::wallet;
-
-/// The account implementation a post-quantum account is created under.
-pub const POST_QUANTUM_IMPLEMENTATION: crate::aa::account::Implementation =
-    crate::aa::account::Implementation::Kernel;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -68,10 +64,7 @@ pub struct ShowSeedScreen {
     did_copy: bool,
     /// The post-quantum toggle: create an ERC-4337 account owned by a
     /// post-quantum key from this seed, instead of the seed's first address.
-    post_quantum: bool,
-    /// The verifier picked under the toggle. Kept while the toggle is off, so
-    /// turning it back on shows the same choice.
-    verifier: Verifier,
+    post_quantum: PostQuantumChoice,
 }
 
 impl ShowSeedScreen {
@@ -85,8 +78,7 @@ impl ShowSeedScreen {
             key_bytes,
             address,
             did_copy: false,
-            post_quantum: false,
-            verifier: Verifier::MlDsa44,
+            post_quantum: PostQuantumChoice::default(),
         })
     }
 
@@ -101,38 +93,25 @@ impl ShowSeedScreen {
             key_bytes,
             address,
             did_copy: false,
-            post_quantum: false,
-            verifier: Verifier::MlDsa44,
+            post_quantum: PostQuantumChoice::default(),
         }
     }
 
     /// Restore the toggle as it was when the user left, coming back from the
     /// verify screen.
     pub fn with_post_quantum(mut self, choice: Option<Verifier>) -> Self {
-        self.post_quantum = choice.is_some();
-        if let Some(verifier) = choice {
-            self.verifier = verifier;
-        }
+        self.post_quantum = PostQuantumChoice::from_chosen(choice);
         self
     }
 
     /// The post-quantum account to create, if the toggle is on.
     pub fn post_quantum(&self) -> Option<Verifier> {
-        self.post_quantum.then_some(self.verifier)
+        self.post_quantum.chosen()
     }
 
-    /// Why Continue is unavailable, if it is: a post-quantum account under a
-    /// verifier whose validator isn't deployed has no address that could ever
-    /// be opened.
+    /// Why Continue is unavailable, if it is.
     fn blocked(&self) -> Option<String> {
-        let verifier = self.post_quantum()?;
-        verifier.validator().is_none().then(|| {
-            format!(
-                "Kao's {} validator isn't deployed yet, so this account can't be created. \
-                 Turn the toggle off to create a regular wallet from this seed.",
-                verifier.label()
-            )
-        })
+        self.post_quantum.blocked(Purpose::Create)
     }
 
     /// Consume the screen and return data needed by the verify screen.
@@ -217,11 +196,11 @@ impl ShowSeedScreen {
             Message::Continue => self.continue_outcome(),
             Message::BackPressed => self.back_outcome(),
             Message::TogglePostQuantum => {
-                self.post_quantum = !self.post_quantum;
+                self.post_quantum.toggle();
                 (Task::none(), None)
             }
             Message::ChooseVerifier(verifier) => {
-                self.verifier = verifier;
+                self.post_quantum.choose(verifier);
                 (Task::none(), None)
             }
             Message::KeyboardEvent(keyboard::Event::KeyPressed { key, .. }) => match key {
@@ -308,7 +287,15 @@ impl ShowSeedScreen {
         .center_x(Length::Fill);
 
         let mut content = column![
-            kao_hero(t, "(¬‿¬)", if self.post_quantum { 40.0 } else { 56.0 }),
+            kao_hero(
+                t,
+                "(¬‿¬)",
+                if self.post_quantum.is_on() {
+                    40.0
+                } else {
+                    56.0
+                }
+            ),
             vspace(10),
             screen_title(t, "Your Seed Phrase"),
             vspace(6),
@@ -318,15 +305,15 @@ impl ShowSeedScreen {
             vspace(16),
             warning,
             vspace(14),
-            post_quantum_toggle(t, self.post_quantum),
+            self.post_quantum.view(
+                t,
+                Purpose::Create,
+                Message::TogglePostQuantum,
+                Message::ChooseVerifier
+            ),
         ]
         .width(Length::Fill)
         .align_x(Alignment::Center);
-        if self.post_quantum {
-            content = content
-                .push(vspace(10))
-                .push(post_quantum_panel(t, self.verifier));
-        }
         if let Some(why) = blocked {
             content = content
                 .push(vspace(10))
@@ -340,7 +327,7 @@ impl ShowSeedScreen {
 
         let card = auth_card(t, 560.0, content.into());
         // The verifier list makes the card taller than a small window.
-        let card: Element<'_, Message> = if self.post_quantum {
+        let card: Element<'_, Message> = if self.post_quantum.is_on() {
             iced::widget::scrollable(card)
                 .style(move |_, status| kao_scrollable_style(t, status))
                 .into()
@@ -358,146 +345,6 @@ impl ShowSeedScreen {
 
         auth_background(t, layout.into())
     }
-}
-
-/// The toggle row: switch, label, and what the switch makes.
-fn post_quantum_toggle<'a>(t: KaoTheme, on: bool) -> Element<'a, Message> {
-    let label = iced::widget::mouse_area(
-        column![
-            text("Post-quantum account")
-                .size(13)
-                .color(t.text)
-                .font(bold()),
-            text("An ERC-4337 smart account owned by a post-quantum key from this seed")
-                .size(11)
-                .color(t.sub),
-        ]
-        .spacing(2),
-    )
-    .on_press(Message::TogglePostQuantum)
-    .interaction(iced::mouse::Interaction::Pointer);
-    row![
-        kao_toggle(t, on, Message::TogglePostQuantum),
-        Space::new().width(12),
-        label,
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
-}
-
-/// What the toggle shows: the 4337 note, then one card per verifier.
-fn post_quantum_panel<'a>(t: KaoTheme, chosen: Verifier) -> Element<'a, Message> {
-    let note = container(
-        column![
-            text("This creates an ERC-4337 account, not a regular address")
-                .size(12)
-                .color(t.text)
-                .font(bold()),
-            text(format!(
-                "A smart contract wallet ({}) whose only owner is the post-quantum key below. \
-                 No secp256k1 key controls it, so nothing on-chain can be forged from a \
-                 broken ECDSA key. Transactions go through the bundler set in Settings, \
-                 and it can't own a Safe or connect to dapps yet.",
-                POST_QUANTUM_IMPLEMENTATION.label()
-            ))
-            .size(11)
-            .color(t.sub),
-        ]
-        .spacing(4),
-    )
-    .padding(Padding::from([10, 14]))
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(with_alpha(t.a1, 0.08))),
-        border: Border {
-            color: with_alpha(t.a1, 0.35),
-            width: 1.0,
-            radius: Radius::from(12),
-        },
-        text_color: Some(t.text),
-        ..container::Style::default()
-    });
-    let mut cards = column![note].spacing(8).width(Length::Fill);
-    for verifier in Verifier::ALL {
-        cards = cards.push(verifier_card(t, verifier, verifier == chosen));
-    }
-    cards.into()
-}
-
-/// One verifier: name, scheme, who checks it on-chain, cost, and whether it
-/// can be used yet.
-fn verifier_card<'a>(t: KaoTheme, verifier: Verifier, selected: bool) -> Element<'a, Message> {
-    let (bg, border, dot) = if selected {
-        (t.ab3, t.a3, t.a3)
-    } else {
-        (t.card_alt, t.border, iced::Color::TRANSPARENT)
-    };
-    let radio =
-        container(
-            container(Space::new().width(8).height(8)).style(move |_| container::Style {
-                background: Some(Background::Color(dot)),
-                border: Border {
-                    radius: Radius::from(4),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            }),
-        )
-        .padding(3)
-        .style(move |_| container::Style {
-            border: Border {
-                color: if selected { t.a3 } else { t.sub },
-                width: 1.5,
-                radius: Radius::from(8),
-            },
-            ..container::Style::default()
-        });
-    let status = match verifier.validator() {
-        Some(_) => text("Available").size(10).color(t.up).font(bold()),
-        None => text("Validator not deployed yet")
-            .size(10)
-            .color(t.down)
-            .font(bold()),
-    };
-    let body = column![
-        row![
-            text(verifier.label()).size(14).color(t.text).font(black()),
-            Space::new().width(Length::Fill),
-            status,
-        ]
-        .align_y(Alignment::Center),
-        text(verifier.standard()).size(11).color(t.sub),
-        text(format!(
-            "Verifier: {} · ~{:.1}M gas per transaction",
-            verifier.maker(),
-            verifier.verify_gas() as f64 / 1e6
-        ))
-        .size(11)
-        .color(t.sub)
-        .font(mono()),
-        text(verifier.note()).size(11).color(t.text),
-    ]
-    .spacing(3)
-    .width(Length::Fill);
-    let content = row![radio, Space::new().width(10), body].align_y(Alignment::Start);
-    iced::widget::mouse_area(
-        container(content)
-            .padding(Padding::from([11, 13]))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                border: Border {
-                    color: border,
-                    width: 1.5,
-                    radius: Radius::from(13),
-                },
-                ..container::Style::default()
-            }),
-    )
-    .on_press(Message::ChooseVerifier(verifier))
-    .interaction(iced::mouse::Interaction::Pointer)
-    .into()
 }
 
 fn word_cell<'a>(t: KaoTheme, num: usize, word: Option<&'a str>) -> Element<'a, Message> {

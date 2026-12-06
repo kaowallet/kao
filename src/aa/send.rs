@@ -185,6 +185,13 @@ pub enum Credential<'a> {
     /// The security key's PIN; the key itself must be plugged in.
     Pin(&'a SecretString),
     /// The post-quantum signing key, from the vault.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "signing from a post-quantum account isn't wired up yet"
+        )
+    )]
     PostQuantum(&'a PqSecret),
 }
 

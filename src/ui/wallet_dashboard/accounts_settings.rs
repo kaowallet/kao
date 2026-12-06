@@ -151,13 +151,12 @@ impl Kind {
                  \"Use a Security Key\" when adding an account, then \"Add it back\".",
                 "Remove",
             ),
-            // The key lives in Kao, derived from the seed phrase at creation,
-            // and nothing in Kao rebuilds a post-quantum account from a phrase
-            // yet.
+            // The key lives in Kao, derived from the seed phrase at creation;
+            // importing that phrase with the toggle on rebuilds the account.
             Kind::PostQuantum => (
-                "Kao forgets this account's post-quantum key. It came from the seed phrase \
-                 you wrote down, but Kao can't add a post-quantum account back from a phrase \
-                 yet, so the funds are out of reach until it can.",
+                "Kao forgets this account's post-quantum key. To add it back, import the seed \
+                 phrase it was created from with \"Post-quantum account\" on and the same \
+                 verifier. Without that phrase, the funds are lost for good.",
                 "Forget key & remove",
             ),
         }

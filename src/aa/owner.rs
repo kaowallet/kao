@@ -129,6 +129,7 @@ impl Owner {
     }
 
     /// The security key, if this owner is one.
+    #[cfg(test)]
     pub fn security_key(&self) -> Option<&WebAuthnKey> {
         match self {
             Self::SecurityKey(key) => Some(key),

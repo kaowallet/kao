@@ -1661,11 +1661,23 @@ fn post_quantum_account_with(
 /// The post-quantum account number 0 of `phrase` under `verifier` and
 /// `implementation`: the key derived as `aa::pq::derive_seed` describes, from
 /// the phrase's BIP-39 seed with no passphrase.
+///
+/// Creating a wallet and importing its phrase both come here, which is what
+/// makes an import add back the account the creation made.
 pub fn post_quantum_account_from_phrase(
     phrase: &str,
     verifier: crate::aa::pq::Verifier,
     implementation: crate::aa::account::Implementation,
 ) -> Result<AccountDescriptor, String> {
+    let secret = post_quantum_secret_from_phrase(phrase, verifier)?;
+    post_quantum_account(implementation, 0, &secret).map_err(|e| e.to_string())
+}
+
+/// The post-quantum key number 0 of `phrase` under `verifier`.
+fn post_quantum_secret_from_phrase(
+    phrase: &str,
+    verifier: crate::aa::pq::Verifier,
+) -> Result<crate::aa::pq::PqSecret, String> {
     let mnemonic = coins_bip39::Mnemonic::<English>::new_from_phrase(phrase)
         .map_err(|e| WalletError::Mnemonic(e.to_string()).to_string())?;
     let seed = mnemonic
@@ -1673,11 +1685,10 @@ pub fn post_quantum_account_from_phrase(
         .map_err(|e| WalletError::Mnemonic(e.to_string()).to_string())?;
     let mut bip39_seed = Zeroizing::new([0u8; 64]);
     bip39_seed.copy_from_slice(&seed[..]);
-    let secret = crate::aa::pq::PqSecret::from_seed(
+    Ok(crate::aa::pq::PqSecret::from_seed(
         verifier,
         crate::aa::pq::derive_seed(verifier, &bip39_seed, 0),
-    );
-    post_quantum_account(implementation, 0, &secret).map_err(|e| e.to_string())
+    ))
 }
 
 /// A post-quantum account and the key that signs for it.
@@ -2005,6 +2016,37 @@ mod tests {
                 "edit {i}"
             );
         }
+    }
+
+    /// The phrase alone fixes the key: the seed is ZKNOX's vector for "abandon … about", and
+    /// the same phrase typed again (as an import does) gives the same key.
+    #[test]
+    fn a_phrase_gives_back_the_same_post_quantum_key() {
+        use crate::aa::pq::Verifier;
+        const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                               abandon abandon abandon about";
+        let secret = post_quantum_secret_from_phrase(ABANDON, Verifier::MlDsa44).unwrap();
+        assert_eq!(
+            alloy::primitives::B256::from(*secret.seed()),
+            alloy::primitives::b256!(
+                "0x0f2e6178b06ddff10673dd4e02f5579cd7faf0a6cea4f1cb8b195ea778e67578"
+            )
+        );
+        for verifier in Verifier::ALL {
+            let a = post_quantum_secret_from_phrase(ABANDON, verifier).unwrap();
+            let b = post_quantum_secret_from_phrase(ABANDON, verifier).unwrap();
+            assert_eq!(a.public_key(), b.public_key());
+        }
+        assert!(post_quantum_secret_from_phrase("not a phrase", Verifier::MlDsa44).is_err());
+        // And it goes no further while no validator is deployed.
+        assert!(
+            post_quantum_account_from_phrase(
+                ABANDON,
+                Verifier::MlDsa44,
+                crate::aa::account::Implementation::Kernel
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

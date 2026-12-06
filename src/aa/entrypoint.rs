@@ -28,6 +28,8 @@ sol! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryPoint {
     V07,
+    /// No account Kao supports uses v0.8; it is kept with the address and hash vector checked
+    /// against mainnet, so a later account doesn't have to recall them.
     V08,
     V09,
 }
@@ -45,6 +47,13 @@ impl EntryPoint {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the tests walk every version or look one up by address"
+        )
+    )]
     pub fn from_address(address: Address) -> Option<Self> {
         Self::ALL.into_iter().find(|e| e.address() == address)
     }
@@ -78,6 +87,13 @@ pub fn decode_nonce(ret: &[u8]) -> Result<U256, AaError> {
 
 /// Calldata for `getSenderAddress(initCode)`, which answers through a revert: see
 /// [`decode_sender_address`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing yet asks the chain's factory to confirm a new account's address"
+    )
+)]
 pub fn get_sender_address_call(init_code: Bytes) -> Bytes {
     IEntryPoint::getSenderAddressCall {
         initCode: init_code,
@@ -91,6 +107,13 @@ pub fn get_sender_address_call(init_code: Bytes) -> Bytes {
 /// The `EntryPoint` runs the factory and always reverts with `SenderAddressResult(address)`, so
 /// asking never deploys anything. This is how an account gets an address it can receive funds
 /// at before it exists on-chain. A zero address means the factory call itself failed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing yet asks the chain's factory to confirm a new account's address"
+    )
+)]
 pub fn decode_sender_address(revert_data: &[u8]) -> Result<Address, AaError> {
     let sender = IEntryPoint::SenderAddressResult::abi_decode_validate(revert_data)
         .map_err(|e| AaError::Decode(format!("getSenderAddress did not return an address: {e}")))?

@@ -9,8 +9,8 @@
 //! is unlike EIP-7702 (`txbuilder::eip7702`), where the account is still an EOA and its
 //! secp256k1 key stays in control whatever it delegates to.
 //!
-//! The engine is scheme-agnostic: to it a signature is opaque bytes produced by a
-//! [`UserOpSigner`]. It holds
+//! The engine is scheme-agnostic: to it a signature is opaque bytes, which the account's owner
+//! ([`owner`]) produces in its validator's format. It holds
 //! - [`userop`]: the operation, its packed on-chain form, and the hash an account signs,
 //! - [`entrypoint`]: the `EntryPoint` deployments and the read calls a wallet makes against them
 //!   (nonce, counterfactual address, deposit),
@@ -27,14 +27,6 @@
 //! - [`provider`]: which bundler the user chose, and its URL,
 //! - [`send`]: one operation from a list of calls to its receipt,
 //! - [`message`]: message signatures (ERC-1271, and ERC-6492 before the account is deployed).
-//!
-//! Not here yet: a post-quantum validator, the review of a `UserOp` before signing, and any UI.
-//! Nothing in the app calls this module until those exist, hence the `dead_code` allowance.
-
-#![allow(
-    dead_code,
-    reason = "engine only: the account model and UI that call it are not written yet"
-)]
 
 pub mod account;
 pub mod bundler;
@@ -55,26 +47,8 @@ pub mod zerodev;
 #[cfg(test)]
 mod tests_edge;
 
-use alloy::primitives::{B256, Bytes};
-
 pub use entrypoint::EntryPoint;
 pub use userop::UserOp;
-
-/// Produces the `signature` field of a [`UserOp`] for one account.
-///
-/// The bytes are whatever the account's `validateUserOp` expects: a single signature, or a
-/// validator-module prefix followed by one. Nothing in this module interprets them.
-pub trait UserOpSigner {
-    /// A placeholder of the same length and shape as a real signature, for gas estimation.
-    ///
-    /// The bundler simulates validation before the operation is signed, and both the calldata
-    /// cost and the verifier's gas depend on the signature's size. Post-quantum signatures run
-    /// to kilobytes, so an empty placeholder would badly underestimate.
-    fn dummy_signature(&self) -> Bytes;
-
-    /// Sign the operation hash from [`UserOp::hash`].
-    fn sign(&self, user_op_hash: B256) -> Result<Bytes, AaError>;
-}
 
 /// Errors from the account-abstraction layer. `Display` text is safe to show: anything a remote
 /// service supplied has been escaped and clamped, and bundler URLs (which often embed an API key)

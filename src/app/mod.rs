@@ -565,8 +565,10 @@ impl App {
     /// wallet — the user is dropped back at the dashboard with the previous
     /// active account.
     /// Create the post-quantum account chosen on the seed screen from the
-    /// verified `phrase`, and enter it. The seed's own EOA is not saved: the
-    /// point of the account is that no secp256k1 key controls it.
+    /// verified `phrase`, or add it back from an imported one (the same phrase
+    /// and verifier give the same account), and enter it. The phrase's EOA is
+    /// not saved: the point of the account is that no secp256k1 key controls
+    /// it. An account already in the wallet is refused when saving.
     fn create_post_quantum_account(
         &mut self,
         phrase: &secrecy::SecretString,
@@ -576,7 +578,7 @@ impl App {
         match wallet::post_quantum_account_from_phrase(
             phrase.expose_secret(),
             verifier,
-            crate::ui::show_seed::POST_QUANTUM_IMPLEMENTATION,
+            crate::ui::post_quantum_choice::IMPLEMENTATION,
         ) {
             Ok(account) => {
                 let address = wallet::account_address(&account).unwrap_or_default();
@@ -2284,7 +2286,14 @@ impl App {
                 };
                 let (cmd, outcome) = screen.update(msg);
                 match outcome {
-                    Some(ImportSeedPhraseOutcome::Confirmed { phrase }) => {
+                    Some(ImportSeedPhraseOutcome::Confirmed {
+                        phrase,
+                        post_quantum: Some(verifier),
+                    }) => self.create_post_quantum_account(&phrase, verifier),
+                    Some(ImportSeedPhraseOutcome::Confirmed {
+                        phrase,
+                        post_quantum: None,
+                    }) => {
                         let skip = self
                             .wallet
                             .as_ref()

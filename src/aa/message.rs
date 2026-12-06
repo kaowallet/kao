@@ -39,8 +39,7 @@
 use super::account::Account;
 use super::send::Credential;
 use super::userop::Factory;
-use super::webauthn::Assertion;
-use super::{AaError, send, zerodev};
+use super::{AaError, send};
 use crate::net::redact_urls;
 use crate::sanitize::escape_and_clamp;
 use alloy::network::Ethereum;
@@ -133,21 +132,24 @@ pub fn wrap_erc6492(factory: &Factory, signature: &[u8]) -> Bytes {
     out.into()
 }
 
-/// The signature to answer a dapp with, from the key's assertion over
-/// [`Account::message_challenge`] for `digest`.
+/// The signature to answer a dapp with, from a security key's assertion over
+/// [`Account::message_challenge`] for `digest`: what [`sign`] produces, with the assertion in
+/// hand.
 ///
 /// `deployed` is whether the account has code on `chain_id` ([`is_deployed`]). A deployed
 /// account answers with the bare ERC-1271 form, which contracts that know nothing of ERC-6492
 /// (a token's `permit`, an order book) can check; an undeployed one has only the wrapped form.
+#[cfg(test)]
 pub fn signature(
     account: &dyn Account,
-    assertion: &Assertion,
+    assertion: &super::webauthn::Assertion,
     digest: B256,
     chain_id: u64,
     deployed: bool,
 ) -> Result<Bytes, AaError> {
     let challenge = account.message_challenge(digest, chain_id);
-    let inner = account.message_signature(&zerodev::signature(assertion, challenge, chain_id)?);
+    let inner =
+        account.message_signature(&super::zerodev::signature(assertion, challenge, chain_id)?);
     Ok(frame(account, inner, deployed))
 }
 
@@ -253,7 +255,8 @@ mod tests {
 
     use super::super::account::Implementation;
     use super::super::bundler::tests::serve;
-    use super::super::zerodev::{WEBAUTHN_VALIDATOR, WebAuthnKey};
+    use super::super::webauthn::Assertion;
+    use super::super::zerodev::{self, WEBAUTHN_VALIDATOR, WebAuthnKey};
     use super::*;
 
     /// The P-256 key of the message-signature fork run (its private half was a fixed test

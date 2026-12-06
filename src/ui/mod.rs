@@ -8,6 +8,7 @@ pub mod import_seed_phrase;
 pub mod kao_theme;
 pub mod kao_widgets;
 pub mod network_setup;
+pub mod post_quantum_choice;
 pub mod safe_onboarding;
 pub mod select_hardware_wallet;
 pub mod select_hd_account;

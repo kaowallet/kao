@@ -7257,11 +7257,13 @@ impl WalletScreen {
                             Some(sign_review::SignAction::TxBuilder { .. }) => {
                                 return (self.dispatch_txbuilder(false), None);
                             }
-                            // A dapp's transaction whose prepare failed — or a Safe one
-                            // reopened on its execution already sent: "Re-check".
+                            // A dapp's transaction whose prepare failed (from an EOA or a
+                            // smart account) — or a Safe one reopened on its execution
+                            // already sent: "Re-check".
                             Some(sign_review::SignAction::WalletConnect {
                                 plan:
                                     sign_review::WcSignPlan::EoaTx { .. }
+                                    | sign_review::WcSignPlan::UserOp { .. }
                                     | sign_review::WcSignPlan::SafeTx {
                                         unconfirmed: Some(_),
                                         ..

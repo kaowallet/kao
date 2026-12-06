@@ -1720,13 +1720,16 @@ impl WalletScreen {
     /// A dapp transaction's prepare failed (the overlay already shows why, with Confirm blocked):
     /// offer "Re-check", which runs it again in place. Kao's node may simply lag the dapp's, and
     /// the request is still answerable — Cancel stays the way to give up. A Safe review reopened
-    /// on an execution already sent describes that transaction from the node too.
+    /// on an execution already sent describes that transaction from the node too. A smart
+    /// account's operation fails its prepare at the bundler as often as at the node (a busy
+    /// endpoint, a rejected estimate), and nothing was signed for it, so it is prepared afresh.
     pub(super) fn wc_on_prepare_failed(&mut self) {
         if let Some(review) = self.sign_review.as_mut()
             && matches!(
                 review.action,
                 SignAction::WalletConnect {
                     plan: WcSignPlan::EoaTx { .. }
+                        | WcSignPlan::UserOp { .. }
                         | WcSignPlan::SafeTx {
                             unconfirmed: Some(_),
                             ..
@@ -1743,16 +1746,21 @@ impl WalletScreen {
 
     /// "Re-check": re-run a failed dapp-transaction prepare in place (`wc_requote`: a fresh seq,
     /// the request InReview under it; `wc_reprepare_safe_resend` for a Safe execution already
-    /// sent). Signs nothing.
+    /// sent; `wc_reprepare_user_op` for a smart account's operation). Signs nothing.
     pub(super) fn wc_recheck(&mut self) -> Task<Message> {
+        enum Again {
+            EoaTx,
+            SafeResend,
+            UserOp,
+        }
         let Some(review) = self.sign_review.as_ref() else {
             return Task::none();
         };
-        let (key, safe_resend) = match &review.action {
+        let (key, again) = match &review.action {
             SignAction::WalletConnect {
                 key,
                 plan: WcSignPlan::EoaTx { .. },
-            } => (key.clone(), false),
+            } => (key.clone(), Again::EoaTx),
             SignAction::WalletConnect {
                 key,
                 plan:
@@ -1760,7 +1768,11 @@ impl WalletScreen {
                         unconfirmed: Some(_),
                         ..
                     },
-            } => (key.clone(), true),
+            } => (key.clone(), Again::SafeResend),
+            SignAction::WalletConnect {
+                key,
+                plan: WcSignPlan::UserOp { .. },
+            } => (key.clone(), Again::UserOp),
             _ => return Task::none(),
         };
         if !review.secondary_unblocked || review.legs_loading || review.signing_since.is_some() {
@@ -1771,10 +1783,10 @@ impl WalletScreen {
             return Task::none();
         };
         info!("wc: re-checking a dapp transaction whose prepare failed");
-        if safe_resend {
-            self.wc_reprepare_safe_resend(&rt, &key)
-        } else {
-            self.wc_requote(&rt, &key, RECHECK_NOTE.to_string())
+        match again {
+            Again::EoaTx => self.wc_requote(&rt, &key, RECHECK_NOTE.to_string()),
+            Again::SafeResend => self.wc_reprepare_safe_resend(&rt, &key),
+            Again::UserOp => self.wc_reprepare_user_op(&rt, &key),
         }
     }
 
@@ -3597,6 +3609,101 @@ impl WalletScreen {
             review.note = join_notes(Some(note), ignored_note(&ignored));
         }
         self.wc_spawn_eoa_prepare(seq, plan, dapp_gas, sent)
+    }
+
+    /// Prepare a smart account's operation for the dapp's call again, in place: a fresh seq, the
+    /// request InReview under it, the prepared steps and the pinned operation dropped (the origin
+    /// card and the PIN typed so far stay). Only reached before anything was signed; the new
+    /// operation reads its nonce from the chain again, so at most one of two can ever land.
+    /// The account is looked up again from the request's identity, as Confirm would.
+    fn wc_reprepare_user_op(&mut self, rt: &WcRuntime, key: &wc::WcKey) -> Task<Message> {
+        if self.wc.gone.as_ref() == Some(key) {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        }
+        let current = self.sign_review.as_ref().and_then(|r| {
+            let SignAction::WalletConnect {
+                key: k,
+                plan: WcSignPlan::UserOp { from, call, .. },
+            } = &r.action
+            else {
+                return None;
+            };
+            let net = r.steps.iter().find_map(|s| match s {
+                SignStep::WcOrigin(card) => Some(card.net),
+                _ => None,
+            })?;
+            (k == key).then(|| (*from, call.clone(), net))
+        });
+        let Some((from, call, net)) = current else {
+            return Task::none();
+        };
+        let Some(identity) = rt.with_book(|b| b.request(key).map(|r| r.identity)) else {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        };
+        let desc = match self.wc_signer_context(&identity) {
+            Ok(WcSignerCtx::Eoa {
+                address,
+                desc,
+                kind: wc::EoaKind::SecurityKey { .. },
+            }) if address == from => desc,
+            Ok(_) => {
+                self.wc_review_error(
+                    "the session's account is not the security-key account it was bound to"
+                        .to_string(),
+                    true,
+                );
+                return Task::none();
+            }
+            Err(r) => {
+                self.wc_review_error(r.detail, true);
+                return Task::none();
+            }
+        };
+        let seq = next_task_seq();
+        if !rt.with_book(|b| b.mark_in_review(key, seq)) {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        }
+        if let Some(review) = self.sign_review.as_mut() {
+            if let SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared, .. },
+                ..
+            } = &mut review.action
+            {
+                *prepared = None;
+            }
+            review.seq = seq;
+            review.legs_loading = true;
+            review.steps.retain(|s| matches!(s, SignStep::WcOrigin(_)));
+            review.signing_since = None;
+            review.signing_progress = None;
+            review.error = None;
+            review.confirm_label = None;
+            review.confirm_disabled = false;
+            review.secondary_label = None;
+            review.secondary_unblocked = false;
+            review.economics = None;
+            review.armed_at = None;
+            // Once: a second Re-check doesn't say it twice.
+            if !review
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains(RECHECK_NOTE))
+            {
+                review.note = join_notes(Some(RECHECK_NOTE.to_string()), review.note.take());
+            }
+        }
+        spawn_user_op_prepare(
+            self.network.clone(),
+            seq,
+            desc,
+            net,
+            from,
+            vec![call],
+            build_local_names(&self.accounts, &self.safes, &self.contacts),
+        )
     }
 
     /// Describe the execution already sent for a reopened Safe review again, in place: a fresh seq,
@@ -10895,6 +11002,105 @@ mod tests {
             "typing the PIN is all it takes"
         );
         assert_unanswered(&mut call).await;
+    }
+
+    /// A smart account's operation whose prepare failed (the bundler busy, its estimate refused)
+    /// gets "Re-check" too: a new seq, the request still InReview and unanswered, the PIN typed
+    /// so far kept, and the operation signable once the second prepare lands.
+    #[tokio::test]
+    async fn a_failed_operation_prepare_offers_a_recheck_that_prepares_again() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+        let mut call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let key = review_key(&s);
+        let seq = review(&s).seq;
+        s.sign_review.as_mut().unwrap().key_pin = "1234".into();
+        s.update(Message::SignReviewPrepared {
+            seq,
+            steps: Err("bundler unreachable: connection refused".into()),
+        });
+        let r = review(&s);
+        assert!(r.confirm_disabled && !r.legs_loading);
+        assert_eq!(r.secondary_label.as_deref(), Some(RECHECK_LABEL));
+        assert!(r.secondary_unblocked);
+        assert_eq!(s.dispatch_wc(true).units(), 0, "Confirm stays blocked");
+
+        for round in 0..2 {
+            let before = review(&s).seq;
+            s.update(Message::SignReview(sign_review::Message::Secondary));
+            let r = review(&s);
+            assert_ne!(r.seq, before, "a new seq retires the failed prepare");
+            assert!(r.legs_loading && !r.confirm_disabled && r.error.is_none());
+            assert!(r.secondary_label.is_none() && !r.secondary_unblocked);
+            assert_eq!(
+                r.note.as_deref().unwrap().matches(RECHECK_NOTE).count(),
+                1,
+                "said once"
+            );
+            assert!(matches!(
+                &r.action,
+                SignAction::WalletConnect {
+                    plan: WcSignPlan::UserOp { prepared: None, .. },
+                    ..
+                }
+            ));
+            assert!(r.steps.iter().all(|s| matches!(s, SignStep::WcOrigin(_))));
+            assert_eq!(r.key_pin.expose(), "1234", "the PIN typed so far stays");
+            assert_eq!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::InReview { seq: r.seq })
+            );
+            if round == 0 {
+                let seq = r.seq;
+                s.update(Message::SignReviewPrepared {
+                    seq,
+                    steps: Err("bundler error -32521: AA21".into()),
+                });
+                assert!(review(&s).secondary_unblocked, "offered again");
+            }
+        }
+        deliver_prepared(&mut s, vec![user_op_step(me, dapp_call(), ONE_ETH)]);
+        let r = review(&s);
+        assert!(!r.confirm_disabled, "{:?}", r.error);
+        assert_eq!(r.confirm_label.as_deref(), Some("Sign & send"));
+        assert_unanswered(&mut call).await;
+    }
+
+    /// The account moved away while the failed review stayed open: Re-check prepares nothing
+    /// for an account the session isn't bound to any more.
+    #[tokio::test]
+    async fn an_operation_recheck_refuses_once_the_account_moved() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let other = local_account(&PrivateKeySigner::random());
+        let mut s = screen(vec![account, other], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+        let _call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let seq = review(&s).seq;
+        s.update(Message::SignReviewPrepared {
+            seq,
+            steps: Err("bundler unreachable".into()),
+        });
+        s.address = Address::repeat_byte(0x99);
+        assert_eq!(s.wc_recheck().units(), 0);
+        let r = review(&s);
+        assert_eq!(r.seq, seq, "nothing was prepared again");
+        assert!(r.confirm_disabled);
+        assert_ne!(
+            r.error.as_deref(),
+            Some("bundler unreachable"),
+            "says why it can't"
+        );
     }
 
     #[tokio::test]

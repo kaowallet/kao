@@ -859,7 +859,11 @@ async fn send_user_op(
     still_live(&live)?;
     let hash = prepared.hash;
     let signed = tokio::task::spawn_blocking(move || {
-        crate::aa::send::sign(&prepared, account.as_ref(), &pin)
+        crate::aa::send::sign(
+            &prepared,
+            account.as_ref(),
+            &crate::aa::send::Credential::Pin(&pin),
+        )
     })
     .await
     .map_err(|_| Failure::retry("signing with the security key stopped unexpectedly"))?
@@ -964,7 +968,13 @@ pub(super) fn spawn_sign_key_message(
                 Some(provider) => {
                     let ask_key: KeyMessageSigner =
                         Box::new(move |account, digest, chain_id, deployed| {
-                            crate::aa::message::sign(account, digest, chain_id, deployed, &pin)
+                            crate::aa::message::sign(
+                                account,
+                                digest,
+                                chain_id,
+                                deployed,
+                                &crate::aa::send::Credential::Pin(&pin),
+                            )
                         });
                     sign_key_message(&provider, account, job, &live, ask_key).await
                 }

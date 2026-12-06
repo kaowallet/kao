@@ -188,6 +188,14 @@ zeroize = { version = "1.9", features = ["derive"] }
 # it is patched to hidapi's pure-Rust `linux-native` backend: see [patch.crates-io].
 # Re-check a Linux build whenever either is bumped: `cargo xtask check` only builds the host.
 ctap-hid-fido2 = { version = "3.6.1", default-features = false, features = ["aws-lc-rs"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+hmac = "0.12.1"
+sha2 = "0.10.9"
+sha3 = "0.10.9"
+tectonic-fn-dsa-comm = { version = "0.3.0", features = ["eth_falcon"] }
+tectonic-fn-dsa-kgen = "0.3.0"
+tectonic-fn-dsa-sign = { version = "0.3.0", features = ["eth_falcon"] }
+tectonic-fn-dsa-vrfy = { version = "0.3.0", features = ["eth_falcon"] }
 
 [dev-dependencies]
 iced_test = "0.14"
@@ -209,6 +217,13 @@ tempfile = "3"
 # Drop when: ctap-hid-fido2 lets callers pick the hidapi backend, or the
 # Ledger stack stops compiling hidapi's C sources.
 ctap-hid-fido2 = { path = "vendor/ctap-hid-fido2" }
+# tectonic-fn-dsa-sign 0.3.0's ETHFALCON signer (`eth_falcon::sign_eth`) gives the
+# Gaussian sampler a random source that yields only zeros: every signature samples
+# from the same seed, and a rejected attempt is retried identically, forever. The
+# vendored copy adds `EthFalconSigningKeyRandomized::sign_eth_randomized`, the same
+# call with OS randomness, and changes nothing else (see its manifest header).
+# Drop when: upstream signs ETHFALCON with real sampler randomness.
+tectonic-fn-dsa-sign = { path = "vendor/tectonic-fn-dsa-sign" }
 # helios-opstack -> libp2p 0.51.3 -> multiaddr 0.17 -> multihash 0.17 ->
 # core2 ^0.4.0 (yanked from crates.io). The unmodified upstream source of
 # 0.4.0 still lives at this commit on bbqsrc/core2, so we point cargo

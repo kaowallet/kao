@@ -94,6 +94,7 @@ impl ContactsView {
                 AccountDescriptor::Trezor { .. } => "Trezor",
                 AccountDescriptor::ViewOnly { .. } => "View only",
                 AccountDescriptor::SecurityKey { .. } => "Security key",
+                AccountDescriptor::PostQuantum { .. } => "Post-quantum",
             };
             entries.push(PickerEntry {
                 name: acc.display_name(idx),
@@ -384,6 +385,9 @@ impl SendPane {
                 // only keeps a hand-edited wallet from being offered to sign.
                 Some(AccountDescriptor::SecurityKey { .. }) => {
                     unsupported_owner_kinds.push("Security key")
+                }
+                Some(AccountDescriptor::PostQuantum { .. }) => {
+                    unsupported_owner_kinds.push("Post-quantum")
                 }
                 None => {}
             }

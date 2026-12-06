@@ -92,6 +92,7 @@ enum Kind {
     Trezor,
     ViewOnly,
     SecurityKey,
+    PostQuantum,
 }
 
 impl Kind {
@@ -102,6 +103,7 @@ impl Kind {
             AccountDescriptor::Trezor { .. } => Kind::Trezor,
             AccountDescriptor::ViewOnly { .. } => Kind::ViewOnly,
             AccountDescriptor::SecurityKey { .. } => Kind::SecurityKey,
+            AccountDescriptor::PostQuantum { .. } => Kind::PostQuantum,
         }
     }
 
@@ -112,6 +114,7 @@ impl Kind {
             Kind::Trezor => "Trezor",
             Kind::ViewOnly => "View only",
             Kind::SecurityKey => "Security key",
+            Kind::PostQuantum => "Post-quantum",
         }
     }
 
@@ -147,6 +150,15 @@ impl Kind {
                 "The credential stays on your security key. To add the account back, choose \
                  \"Use a Security Key\" when adding an account, then \"Add it back\".",
                 "Remove",
+            ),
+            // The key lives in Kao, derived from the seed phrase at creation,
+            // and nothing in Kao rebuilds a post-quantum account from a phrase
+            // yet.
+            Kind::PostQuantum => (
+                "Kao forgets this account's post-quantum key. It came from the seed phrase \
+                 you wrote down, but Kao can't add a post-quantum account back from a phrase \
+                 yet, so the funds are out of reach until it can.",
+                "Forget key & remove",
             ),
         }
     }

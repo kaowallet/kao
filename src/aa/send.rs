@@ -22,16 +22,12 @@ use secrecy::SecretString;
 use super::account::Account;
 use super::bundler::{Bundler, UserOpReceipt};
 use super::erc7579::{Call, encode_execute};
+use super::owner::Owner;
+use super::pq::PqSecret;
 use super::userop::UserOp;
 use super::{AaError, EntryPoint, ctap, entrypoint, zerodev};
 use crate::net::redact_urls;
 use crate::sanitize::escape_and_clamp;
-
-/// Added to the bundler's verification estimate. The estimate runs with a placeholder
-/// signature, which the validator rejects at its first check (the challenge in the client data)
-/// before it ever verifies a P-256 signature; a real signature goes on to do that work. Unused
-/// verification gas is refunded, so erring high costs nothing.
-const VERIFICATION_GAS_MARGIN: u128 = 40_000;
 
 /// The priority fee is raised by a quarter over the node's suggestion: bundlers refuse an
 /// operation whose fees are below what they need to include it profitably, and a refusal costs
@@ -112,7 +108,7 @@ pub async fn prepare<P: Provider<Ethereum>>(
     for (what, address) in [
         ("EntryPoint", entry_point.address()),
         ("account factory", factory.address),
-        ("WebAuthn validator", zerodev::WEBAUTHN_VALIDATOR),
+        ("validator", account.owner().validator()),
     ] {
         if code(provider, address).await?.is_empty() {
             return Err(AaError::Unsupported(format!(
@@ -160,12 +156,12 @@ pub async fn prepare<P: Provider<Ethereum>>(
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: priority,
         paymaster: None,
-        signature: zerodev::dummy_signature(chain_id),
+        signature: account.owner().dummy_signature(chain_id),
     };
     bundler.estimate_gas(&op).await?.apply(&mut op)?;
     op.verification_gas_limit = op
         .verification_gas_limit
-        .saturating_add(VERIFICATION_GAS_MARGIN);
+        .saturating_add(account.owner().verification_gas_margin());
 
     let hash = op.hash(entry_point, chain_id)?;
     let value = calls
@@ -184,14 +180,52 @@ pub async fn prepare<P: Provider<Ethereum>>(
     })
 }
 
-/// Have the account's security key sign `prepared`, returning the operation ready to submit.
+/// What unlocks the account's key for one signature.
+pub enum Credential<'a> {
+    /// The security key's PIN; the key itself must be plugged in.
+    Pin(&'a SecretString),
+    /// The post-quantum signing key, from the vault.
+    PostQuantum(&'a PqSecret),
+}
+
+/// The owner's signature over `hash`, in its validator's format.
 ///
-/// Blocks on USB and on the user's touch: call it from a blocking task. Exactly one security
-/// key must be plugged in, so there is never a question of which one is blinking.
+/// For a security key this blocks on USB and on the user's touch. Exactly one security key must
+/// be plugged in, so there is never a question of which one is blinking.
+pub fn owner_signature(
+    owner: &Owner,
+    hash: B256,
+    chain_id: u64,
+    credential: &Credential<'_>,
+) -> Result<Bytes, AaError> {
+    match (owner, credential) {
+        (Owner::SecurityKey(key), Credential::Pin(pin)) => {
+            let assertion = ctap::sign(&only_device()?, key, hash, pin)?;
+            zerodev::signature(&assertion, hash, chain_id)
+        }
+        (Owner::PostQuantum(owner), Credential::PostQuantum(secret)) => {
+            if secret.public_key() != *owner.key() {
+                return Err(AaError::Mismatch(
+                    "the post-quantum key in the vault is not this account's".into(),
+                ));
+            }
+            secret.sign(hash)
+        }
+        _ => Err(AaError::Signer(format!(
+            "a {} account can't be signed with that",
+            owner.kind()
+        ))),
+    }
+}
+
+/// Have the account's key sign `prepared`, returning the operation ready to submit.
+///
+/// For a security key this blocks on USB and on the user's touch: call it from a blocking
+/// task.
 pub fn sign(
     prepared: &Prepared,
     account: &dyn Account,
-    pin: &SecretString,
+    credential: &Credential<'_>,
 ) -> Result<UserOp, AaError> {
     if prepared.op.sender != account.address() {
         return Err(AaError::Mismatch(
@@ -206,9 +240,8 @@ pub fn sign(
             "the operation no longer matches the hash that was reviewed".into(),
         ));
     }
-    let assertion = ctap::sign(&only_device()?, account.key(), hash, pin)?;
     let mut op = prepared.op.clone();
-    op.signature = zerodev::signature(&assertion, hash, prepared.chain_id)?;
+    op.signature = owner_signature(account.owner(), hash, prepared.chain_id, credential)?;
     Ok(op)
 }
 
@@ -401,7 +434,7 @@ mod tests {
         assert_eq!(p.op.call_gas_limit, 100_000);
         assert_eq!(
             p.op.verification_gas_limit,
-            200_000 + VERIFICATION_GAS_MARGIN
+            200_000 + account().owner().verification_gas_margin()
         );
         // The tip is raised, and the cap keeps the node's headroom above it.
         assert!(p.op.max_priority_fee_per_gas > 0);
@@ -453,6 +486,7 @@ mod tests {
     #[tokio::test]
     async fn signing_refuses_an_operation_that_was_altered_after_review() {
         let pin: SecretString = "0000".to_string().into();
+        let pin = Credential::Pin(&pin);
         let good = prepared(true, u64::MAX, &[transfer(7)]).await.unwrap();
 
         let mut redirected = good.clone();

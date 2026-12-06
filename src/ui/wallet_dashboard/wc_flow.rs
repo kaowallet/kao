@@ -545,7 +545,8 @@ fn eoa_kind(desc: &AccountDescriptor) -> Option<wc::EoaKind> {
         AccountDescriptor::SecurityKey { implementation, .. } => Some(wc::EoaKind::SecurityKey {
             messages: implementation.signs_messages(),
         }),
-        AccountDescriptor::ViewOnly { .. } => None,
+        // Signing from one isn't wired up yet: until it is, it is watched like a view-only one.
+        AccountDescriptor::ViewOnly { .. } | AccountDescriptor::PostQuantum { .. } => None,
     }
 }
 

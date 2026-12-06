@@ -1154,6 +1154,10 @@ criteria = "safe-to-deploy"
 version = "0.3.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.der]]
+version = "0.8.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.der-parser]]
 version = "8.2.0"
 criteria = "safe-to-deploy"
@@ -2298,12 +2302,20 @@ criteria = "safe-to-deploy"
 version = "1.2.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.ml-dsa]]
+version = "0.1.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.modular-bitfield]]
 version = "0.13.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.modular-bitfield-impl]]
 version = "0.13.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.module-lattice]]
+version = "0.2.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.moka]]
@@ -2764,6 +2776,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.pkcs8]]
 version = "0.10.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.pkcs8]]
+version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.plain]]
@@ -3498,6 +3514,10 @@ criteria = "safe-to-deploy"
 version = "0.1.9"
 criteria = "safe-to-deploy"
 
+[[exemptions.shake]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.signal-hook-registry]]
 version = "1.4.8"
 criteria = "safe-to-deploy"
@@ -3594,6 +3614,14 @@ criteria = "safe-to-deploy"
 version = "0.7.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.spki]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.sponge-cursor]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.ssz_types]]
 version = "0.11.0"
 criteria = "safe-to-deploy"
@@ -3684,6 +3712,18 @@ criteria = "safe-to-deploy"
 
 [[exemptions.tar]]
 version = "0.4.45"
+criteria = "safe-to-deploy"
+
+[[exemptions.tectonic-fn-dsa-comm]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.tectonic-fn-dsa-kgen]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.tectonic-fn-dsa-vrfy]]
+version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tempfile]]

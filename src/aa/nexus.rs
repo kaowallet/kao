@@ -33,8 +33,8 @@ use alloy::primitives::{Address, B256, Bytes, U256, address, hex, keccak256};
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue};
 
+use super::owner::Owner;
 use super::userop::Factory;
-use super::zerodev::{WEBAUTHN_VALIDATOR, WebAuthnKey};
 use super::{AaError, EntryPoint};
 
 sol! {
@@ -86,29 +86,30 @@ const PROXY_CREATION_CODE: [u8; 671] = hex!(
     "f43d5f803e15604d573d5ff35b3d5ffd5b00fea164736f6c634300081b000a"
 );
 
-/// A Nexus 1.3.3 account whose one validator holds one [`WebAuthnKey`].
+/// A Nexus 1.3.3 account whose one validator holds one [`Owner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NexusAccount {
-    key: WebAuthnKey,
+    owner: Owner,
     index: U256,
 }
 
 impl NexusAccount {
     /// `index` distinguishes several accounts on the same key; `0` is the first.
-    pub fn new(key: WebAuthnKey, index: U256) -> Result<Self, AaError> {
-        key.validate()?;
-        Ok(Self { key, index })
+    pub fn new(owner: impl Into<Owner>, index: U256) -> Result<Self, AaError> {
+        let owner = owner.into();
+        owner.validate()?;
+        Ok(Self { owner, index })
     }
 
-    pub fn key(&self) -> &WebAuthnKey {
-        &self.key
+    pub fn owner(&self) -> &Owner {
+        &self.owner
     }
 
     /// `abi.encode(bootstrap, bootstrapCall)`: what `initializeAccount` takes.
     fn init_data(&self) -> Bytes {
         let bootstrap_call = INexusBootstrap::initNexusWithSingleValidatorNoRegistryCall {
-            validator: WEBAUTHN_VALIDATOR,
-            data: self.key.install_data(),
+            validator: self.owner.validator(),
+            data: self.owner.install_data(),
         }
         .abi_encode();
         (BOOTSTRAP, Bytes::from(bootstrap_call))
@@ -172,7 +173,7 @@ impl NexusAccount {
     /// `isValidSignature`'s `signature`: the validator's address, then its own signature. The
     /// validator must be named: a zero address would select the built-in default (K1) one.
     pub fn message_signature(&self, validator_signature: &[u8]) -> Bytes {
-        [WEBAUTHN_VALIDATOR.as_slice(), validator_signature]
+        [self.owner.validator().as_slice(), validator_signature]
             .concat()
             .into()
     }
@@ -184,7 +185,7 @@ impl NexusAccount {
     /// the built-in default (K1) validator instead.
     pub fn nonce_key(&self) -> U192 {
         let mut key = [0u8; 24];
-        key[4..].copy_from_slice(WEBAUTHN_VALIDATOR.as_slice());
+        key[4..].copy_from_slice(self.owner.validator().as_slice());
         U192::from_be_bytes(key)
     }
 }
@@ -193,6 +194,7 @@ impl NexusAccount {
 mod tests {
     use super::super::erc7579::{encode_execute, tests::transfer};
     use super::super::userop::UserOp;
+    use super::super::zerodev::WEBAUTHN_VALIDATOR;
     use super::super::zerodev::tests::fork_key;
     use super::*;
     use alloy::primitives::b256;

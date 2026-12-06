@@ -30,9 +30,10 @@ use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue, eip712_domain};
 
 use super::erc7579::{Call, encode_execute};
+use super::owner::Owner;
 use super::userop::Factory;
 use super::webauthn::Assertion;
-use super::zerodev::{self, WEBAUTHN_VALIDATOR, WebAuthnKey};
+use super::zerodev;
 use super::{AaError, EntryPoint};
 
 sol! {
@@ -77,36 +78,37 @@ const VALIDATION_TYPE_ROOT: u8 = 0x00;
 const WRAPPER_TYPE_HASH: B256 =
     b256!("0x1547321c374afde8a591d972a084b071c594c275e36724931ff96c25f2999c83");
 
-/// A Kernel v3.3 account rooted in one [`WebAuthnKey`].
+/// A Kernel v3.3 account rooted in one [`Owner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelAccount {
-    key: WebAuthnKey,
+    owner: Owner,
     index: U256,
 }
 
 impl KernelAccount {
     /// `index` distinguishes several accounts on the same key; `0` is the first.
     ///
-    /// Refuses a zero coordinate, which the validator rejects at install: such an account could
-    /// be given an address but never deployed.
-    pub fn new(key: WebAuthnKey, index: U256) -> Result<Self, AaError> {
-        key.validate()?;
-        Ok(Self { key, index })
+    /// Refuses an owner the validator rejects at install (a zero coordinate, a missing
+    /// validator): such an account could be given an address but never deployed.
+    pub fn new(owner: impl Into<Owner>, index: U256) -> Result<Self, AaError> {
+        let owner = owner.into();
+        owner.validate()?;
+        Ok(Self { owner, index })
     }
 
-    pub fn key(&self) -> &WebAuthnKey {
-        &self.key
+    pub fn owner(&self) -> &Owner {
+        &self.owner
     }
 
-    /// `Kernel.initialize(...)`: root validator = the WebAuthn validator, installed with this key.
+    /// `Kernel.initialize(...)`: root validator = the owner's validator, installed with its key.
     fn init_data(&self) -> Bytes {
         let mut root = [0u8; 21];
         root[0] = VALIDATION_TYPE_VALIDATOR;
-        root[1..].copy_from_slice(WEBAUTHN_VALIDATOR.as_slice());
+        root[1..].copy_from_slice(self.owner.validator().as_slice());
         IKernel::initializeCall {
             rootValidator: FixedBytes(root),
             hook: Address::ZERO,
-            validatorData: self.key.install_data(),
+            validatorData: self.owner.install_data(),
             hookData: Bytes::new(),
             initConfig: Vec::new(),
         }
@@ -149,7 +151,7 @@ impl KernelAccount {
     /// zero mean "validate with the root validator"; lane 0 is the single default sequence.
     pub fn nonce_key(&self) -> U192 {
         let mut key = [0u8; 24];
-        key[2..22].copy_from_slice(WEBAUTHN_VALIDATOR.as_slice());
+        key[2..22].copy_from_slice(self.owner.validator().as_slice());
         U192::from_be_bytes(key)
     }
 
@@ -203,7 +205,7 @@ impl KernelAccount {
 
     /// A placeholder with the size and shape of a real signature, for gas estimation.
     pub fn dummy_signature(&self, chain_id: u64) -> Bytes {
-        zerodev::dummy_signature(chain_id)
+        self.owner.dummy_signature(chain_id)
     }
 }
 
@@ -213,7 +215,7 @@ mod tests {
     use super::super::userop::UserOp;
     use super::super::webauthn::tests::{FORK_HASH, FORK_ORIGIN, fork_assertion};
     use super::super::webauthn::{P256_HALF_N, P256_N};
-    use super::super::zerodev::ORIGIN;
+    use super::super::zerodev::{ORIGIN, WebAuthnKey};
     use super::*;
     use alloy::primitives::{bytes, uint};
 
@@ -264,14 +266,15 @@ mod tests {
     #[test]
     fn address_depends_on_key_credential_and_index() {
         let base = fork_account();
-        let mut other_key = base.key().clone();
+        let key = base.owner().security_key().unwrap().clone();
+        let mut other_key = key.clone();
         other_key.x += U256::from(1u8);
-        let mut other_credential = base.key().clone();
+        let mut other_credential = key.clone();
         other_credential.credential_id = bytes!("00");
         let variants = [
             KernelAccount::new(other_key, U256::ZERO).unwrap(),
             KernelAccount::new(other_credential, U256::ZERO).unwrap(),
-            KernelAccount::new(base.key().clone(), U256::from(1u8)).unwrap(),
+            KernelAccount::new(key, U256::from(1u8)).unwrap(),
         ];
         for variant in variants {
             assert_ne!(variant.address(), base.address());

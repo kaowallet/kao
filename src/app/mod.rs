@@ -564,6 +564,28 @@ impl App {
     /// In `AddAccount`, refuses to add an address that's already in the
     /// wallet — the user is dropped back at the dashboard with the previous
     /// active account.
+    /// Create the post-quantum account chosen on the seed screen from the
+    /// verified `phrase`, and enter it. The seed's own EOA is not saved: the
+    /// point of the account is that no secp256k1 key controls it.
+    fn create_post_quantum_account(
+        &mut self,
+        phrase: &secrecy::SecretString,
+        verifier: crate::aa::pq::Verifier,
+    ) -> iced::Task<Message> {
+        use secrecy::ExposeSecret;
+        match wallet::post_quantum_account_from_phrase(
+            phrase.expose_secret(),
+            verifier,
+            crate::ui::show_seed::POST_QUANTUM_IMPLEMENTATION,
+        ) {
+            Ok(account) => {
+                let address = wallet::account_address(&account).unwrap_or_default();
+                self.save_account_and_enter_dashboard(account, KaoSigner::ViewOnly(address))
+            }
+            Err(e) => iced::Task::perform(async move { e }, Message::WalletError),
+        }
+    }
+
     fn save_account_and_enter_dashboard(
         &mut self,
         account: AccountDescriptor,
@@ -1078,7 +1100,8 @@ impl App {
             AccountDescriptor::Ledger { address, .. }
             | AccountDescriptor::Trezor { address, .. }
             | AccountDescriptor::ViewOnly { address, .. }
-            | AccountDescriptor::SecurityKey { address, .. } => {
+            | AccountDescriptor::SecurityKey { address, .. }
+            | AccountDescriptor::PostQuantum { address, .. } => {
                 let addr = alloy::primitives::Address::from(address);
                 self.enter_dashboard(KaoSigner::ViewOnly(addr), initial_nav)
             }
@@ -2416,8 +2439,10 @@ impl App {
                             Screen::SetupMethod(SetupMethodScreen::default()),
                         );
                         if let Screen::ShowSeed(show_screen) = current {
+                            let post_quantum = show_screen.post_quantum();
                             let (phrase, key_bytes, address) = show_screen.into_wallet_data();
-                            let verify_screen = VerifySeedScreen::new(phrase, key_bytes, address);
+                            let verify_screen = VerifySeedScreen::new(phrase, key_bytes, address)
+                                .with_post_quantum(post_quantum);
                             let focus_cmd =
                                 verify_screen.focus_initial_task().map(Message::VerifySeed);
                             self.screen = Screen::VerifySeed(verify_screen);
@@ -2446,6 +2471,10 @@ impl App {
                             Screen::SetupMethod(SetupMethodScreen::default()),
                         );
                         if let Screen::VerifySeed(verify_screen) = current {
+                            if let Some(verifier) = verify_screen.post_quantum() {
+                                return self
+                                    .create_post_quantum_account(verify_screen.phrase(), verifier);
+                            }
                             let (key_bytes, _address) = verify_screen.into_wallet_data();
                             let b256 = alloy::primitives::B256::from_slice(key_bytes.as_slice());
                             match wallet::signer_from_bytes(&b256) {
@@ -2469,10 +2498,12 @@ impl App {
                         phrase,
                         key_bytes,
                         address,
+                        post_quantum,
                     }) => {
-                        self.screen = Screen::ShowSeed(ShowSeedScreen::from_existing(
-                            phrase, key_bytes, address,
-                        ));
+                        self.screen = Screen::ShowSeed(
+                            ShowSeedScreen::from_existing(phrase, key_bytes, address)
+                                .with_post_quantum(post_quantum),
+                        );
                         iced::Task::none()
                     }
                     None => cmd.map(Message::VerifySeed),

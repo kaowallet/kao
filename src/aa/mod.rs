@@ -44,6 +44,8 @@ pub mod erc7579;
 pub mod kernel;
 pub mod message;
 pub mod nexus;
+pub mod owner;
+pub mod pq;
 pub mod provider;
 pub mod send;
 pub mod userop;

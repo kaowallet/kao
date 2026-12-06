@@ -20,8 +20,8 @@ use alloy::primitives::{Address, B256, Bytes, U256};
 
 use super::kernel::{self, KernelAccount};
 use super::nexus::{self, NexusAccount};
+use super::owner::Owner;
 use super::userop::Factory;
-use super::zerodev::WebAuthnKey;
 use super::{AaError, EntryPoint};
 
 /// One account, under one implementation.
@@ -33,10 +33,10 @@ pub trait Account: std::fmt::Debug + Send + Sync {
     fn address(&self) -> Address;
     /// The factory fields for the first operation, which deploys the account.
     fn factory(&self) -> Factory;
-    /// The nonce key under which the account's security-key validator is used.
+    /// The nonce key under which the account's validator is used.
     fn nonce_key(&self) -> U192;
-    /// The security key the account belongs to.
-    fn key(&self) -> &WebAuthnKey;
+    /// The key the account belongs to.
+    fn owner(&self) -> &Owner;
     /// What the key signs so that the account's `isValidSignature(digest, …)` accepts on
     /// `chain_id`: the hash the contract hands its validator, which is not always `digest`.
     fn message_challenge(&self, digest: B256, chain_id: u64) -> B256;
@@ -112,12 +112,16 @@ impl Implementation {
         }
     }
 
-    /// The account `key` owns under this implementation. `index` distinguishes several accounts
-    /// on the same key; `0` is the first.
-    pub fn account(self, key: WebAuthnKey, index: U256) -> Result<Box<dyn Account>, AaError> {
+    /// The account `owner` owns under this implementation. `index` distinguishes several
+    /// accounts on the same key; `0` is the first.
+    pub fn account(
+        self,
+        owner: impl Into<Owner>,
+        index: U256,
+    ) -> Result<Box<dyn Account>, AaError> {
         Ok(match self {
-            Self::Kernel => Box::new(KernelAccount::new(key, index)?),
-            Self::Nexus => Box::new(NexusAccount::new(key, index)?),
+            Self::Kernel => Box::new(KernelAccount::new(owner, index)?),
+            Self::Nexus => Box::new(NexusAccount::new(owner, index)?),
         })
     }
 }
@@ -138,8 +142,8 @@ impl Account for KernelAccount {
     fn nonce_key(&self) -> U192 {
         KernelAccount::nonce_key(self)
     }
-    fn key(&self) -> &WebAuthnKey {
-        KernelAccount::key(self)
+    fn owner(&self) -> &Owner {
+        KernelAccount::owner(self)
     }
     fn message_challenge(&self, digest: B256, chain_id: u64) -> B256 {
         KernelAccount::message_challenge(self, digest, chain_id)
@@ -165,8 +169,8 @@ impl Account for NexusAccount {
     fn nonce_key(&self) -> U192 {
         NexusAccount::nonce_key(self)
     }
-    fn key(&self) -> &WebAuthnKey {
-        NexusAccount::key(self)
+    fn owner(&self) -> &Owner {
+        NexusAccount::owner(self)
     }
     fn message_challenge(&self, digest: B256, chain_id: u64) -> B256 {
         NexusAccount::message_challenge(self, digest, chain_id)
@@ -200,7 +204,7 @@ mod tests {
             assert_eq!(account.implementation(), implementation);
             assert_eq!(account.address(), address);
             assert_eq!(account.entry_point(), EntryPoint::V07);
-            assert_eq!(account.key(), &fork_key());
+            assert_eq!(account.owner(), &Owner::from(fork_key()));
             assert_eq!(account.factory().data.len() % 32, 4);
         }
     }

@@ -202,6 +202,7 @@ fn account_row<'a>(
         AccountDescriptor::Trezor { .. } => "Trezor",
         AccountDescriptor::ViewOnly { .. } => "View Only",
         AccountDescriptor::SecurityKey { .. } => "Security Key",
+        AccountDescriptor::PostQuantum { .. } => "Post-Quantum",
     };
 
     let mut kind_row = row![

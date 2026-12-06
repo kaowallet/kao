@@ -2867,7 +2867,11 @@ impl WalletScreen {
         Task::perform(
             async move {
                 let signed = tokio::task::spawn_blocking(move || {
-                    crate::aa::send::sign(&prepared, account.as_ref(), &pin)
+                    crate::aa::send::sign(
+                        &prepared,
+                        account.as_ref(),
+                        &crate::aa::send::Credential::Pin(&pin),
+                    )
                 })
                 .await
                 .map_err(|_| "signing with the security key stopped unexpectedly".to_string())?

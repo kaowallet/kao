@@ -36,19 +36,18 @@
 //! form was accepted by viem's `verifyMessage` / `verifyTypedData` and by the ERC-6492
 //! reference validator called directly. Those values are the vectors in the tests below.
 
+use super::account::Account;
+use super::send::Credential;
+use super::userop::Factory;
+use super::webauthn::Assertion;
+use super::{AaError, send, zerodev};
+use crate::net::redact_urls;
+use crate::sanitize::escape_and_clamp;
 use alloy::network::Ethereum;
 use alloy::primitives::{Address, B256, Bytes, b256, hex};
 use alloy::providers::Provider;
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::SolValue;
-use secrecy::SecretString;
-
-use super::account::Account;
-use super::userop::Factory;
-use super::webauthn::Assertion;
-use super::{AaError, ctap, send, zerodev};
-use crate::net::redact_urls;
-use crate::sanitize::escape_and_clamp;
 
 /// The 32 bytes that end an ERC-6492 signature.
 pub const ERC6492_SUFFIX: B256 =
@@ -149,23 +148,20 @@ pub fn signature(
 ) -> Result<Bytes, AaError> {
     let challenge = account.message_challenge(digest, chain_id);
     let inner = account.message_signature(&zerodev::signature(assertion, challenge, chain_id)?);
-    Ok(if deployed {
-        inner
-    } else {
-        wrap_erc6492(&account.factory(), &inner)
-    })
+    Ok(frame(account, inner, deployed))
 }
 
-/// Have the account's security key sign a message digest, returning [`signature`].
+/// Have the account's key sign a message digest, returning the signature to answer with (see
+/// [`signature`] for its forms).
 ///
-/// Blocks on USB and on the user's touch: call it from a blocking task. Exactly one security
-/// key must be plugged in.
+/// For a security key this blocks on USB and on the user's touch: call it from a blocking
+/// task. Exactly one security key must be plugged in.
 pub fn sign(
     account: &dyn Account,
     digest: B256,
     chain_id: u64,
     deployed: bool,
-    pin: &SecretString,
+    credential: &Credential<'_>,
 ) -> Result<Bytes, AaError> {
     if !account.implementation().signs_messages() {
         return Err(AaError::Unsupported(format!(
@@ -176,12 +172,27 @@ pub fn sign(
     }
     if !send::supports_chain(chain_id) {
         return Err(AaError::Unsupported(format!(
-            "security-key accounts are not available on chain {chain_id} yet"
+            "{} accounts are not available on chain {chain_id} yet",
+            account.owner().kind()
         )));
     }
     let challenge = account.message_challenge(digest, chain_id);
-    let assertion = ctap::sign(&send::only_device()?, account.key(), challenge, pin)?;
-    signature(account, &assertion, digest, chain_id, deployed)
+    let inner = account.message_signature(&send::owner_signature(
+        account.owner(),
+        challenge,
+        chain_id,
+        credential,
+    )?);
+    Ok(frame(account, inner, deployed))
+}
+
+/// The bare ERC-1271 signature for a deployed account; wrapped in its deployment otherwise.
+fn frame(account: &dyn Account, inner: Bytes, deployed: bool) -> Bytes {
+    if deployed {
+        inner
+    } else {
+        wrap_erc6492(&account.factory(), &inner)
+    }
 }
 
 /// Why [`verify`] didn't confirm a signature.
@@ -419,7 +430,8 @@ mod tests {
 
     #[test]
     fn a_chain_without_the_checked_verifier_is_refused_before_the_key_is_asked() {
-        let pin: SecretString = "0000".to_string().into();
+        let pin: secrecy::SecretString = "0000".to_string().into();
+        let pin = Credential::Pin(&pin);
         let kernel = account(Implementation::Kernel);
         assert!(matches!(
             sign(kernel.as_ref(), DIGEST, 137, true, &pin),
@@ -430,7 +442,8 @@ mod tests {
     /// Its signature would be good for every Nexus account the key owns, so none is made.
     #[test]
     fn a_nexus_account_is_refused_before_the_key_is_asked() {
-        let pin: SecretString = "0000".to_string().into();
+        let pin: secrecy::SecretString = "0000".to_string().into();
+        let pin = Credential::Pin(&pin);
         let nexus = account(Implementation::Nexus);
         for deployed in [true, false] {
             assert!(matches!(

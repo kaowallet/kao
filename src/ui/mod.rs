@@ -1,3 +1,4 @@
+pub mod address_check;
 pub mod connect_ledger;
 pub mod connect_security_key;
 pub mod connect_trezor;

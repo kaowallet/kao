@@ -39,6 +39,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -253,6 +255,7 @@ fn a_listing_is_ignored_unless_the_stage_is_finding() {
     s.update(Message::Submit);
     s.update(Message::Created(Ok(fork_key())));
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
     assert_eq!(s.stage.name(), "Done");
     let before = match &s.stage {
         Stage::Done {
@@ -318,6 +321,7 @@ fn find_existing_is_ignored_outside_the_form() {
     s.update(Message::Submit);
     s.update(Message::Created(Ok(fork_key())));
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
     assert_eq!(s.stage.name(), "Done");
     let (_, outcome) = s.update(Message::FindExisting);
     assert!(outcome.is_none());

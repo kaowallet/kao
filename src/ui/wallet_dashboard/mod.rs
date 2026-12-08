@@ -22,7 +22,7 @@ mod activity;
 mod appearance;
 mod approvals_app;
 mod apps;
-mod bundler_settings;
+pub mod bundler_settings;
 mod connection_history_settings;
 mod contacts_settings;
 mod function_panel;
@@ -407,6 +407,8 @@ pub enum Message {
     OpenTxDetails(usize),
     AccountDropdown(account_dropdown::Message),
     Receive(receive::Message),
+    /// Each chain's answer about a smart account's address ([`crate::ui::address_check`]).
+    AddressChecked(Address, crate::ui::address_check::Answers),
     Send(send::Message),
     Swap(swap::Message),
     TxDetails(tx_details::Message),
@@ -791,6 +793,12 @@ pub enum Outcome {
         chain_id: u64,
         url: Option<String>,
     },
+    /// User saved the active smart account's bundler in Settings → Bundler. The dashboard has
+    /// already mirrored it; the App stores it with the account and persists.
+    SetBundler {
+        address: Address,
+        settings: crate::aa::provider::BundlerSettings,
+    },
     /// User renamed a Safe — from the header in Safe mode or in Settings →
     /// Safes. Applies to every chain `address` is saved on; `None` clears
     /// back to the "Safe N" default. The dashboard has already mirrored
@@ -865,6 +873,7 @@ impl Outcome {
             Outcome::SaveContacts(_) => "SaveContacts",
             Outcome::NeedsHardwareReconnect { .. } => "NeedsHardwareReconnect",
             Outcome::SetSafeServiceUrl { .. } => "SetSafeServiceUrl",
+            Outcome::SetBundler { .. } => "SetBundler",
             Outcome::RenameSafe { .. } => "RenameSafe",
             Outcome::RemoveSafe { .. } => "RemoveSafe",
             Outcome::RenameAccount { .. } => "RenameAccount",
@@ -1014,6 +1023,13 @@ pub struct WalletScreen {
     /// linked owners. Updated whenever the App pushes a new
     /// `WalletDescriptor` (e.g. after Safe onboarding completes).
     safes: Vec<SafeDescriptor>,
+    /// Each smart account's bundler, by address, as the App holds it in the wallet
+    /// ([`crate::wallet::WalletDescriptor::bundlers`]). Pushed in by [`Self::set_bundlers`];
+    /// an account without an entry uses the default.
+    bundlers: std::collections::BTreeMap<Address, crate::aa::provider::BundlerSettings>,
+    /// What each chain's account factory said about a smart account's address, by address.
+    /// Asked when Receive opens until every chain has confirmed it; kept for the session.
+    address_checks: std::collections::HashMap<Address, crate::ui::address_check::AddressChecks>,
     active_index: usize,
     theme_kind: ThemeKind,
     nav: Nav,
@@ -1255,6 +1271,8 @@ impl WalletScreen {
             address,
             accounts,
             safes,
+            bundlers: Default::default(),
+            address_checks: std::collections::HashMap::new(),
             active_index,
             theme_kind: settings::theme(),
             nav: initial_nav.unwrap_or(Nav::Home),
@@ -1871,6 +1889,46 @@ impl WalletScreen {
     }
 
     /// Whether the active account is a smart account owned by a security key.
+    /// Ask each chain about `address` if it is the active smart account's and not every chain
+    /// has confirmed it yet. Answers land as [`Message::AddressChecked`].
+    fn ask_about_address(&mut self, address: Address) -> Option<Task<Message>> {
+        if self.active_safe.is_some() {
+            return None;
+        }
+        let desc = self
+            .accounts
+            .get(self.active_index)
+            .filter(|d| d.is_smart_account() && account_address(d) == Some(address))?;
+        if self
+            .address_checks
+            .get(&address)
+            .is_some_and(|c| c.all_confirmed() || c.is_pending())
+        {
+            return None;
+        }
+        let asking = crate::ui::address_check::check(self.network.clone(), desc)?;
+        self.address_checks.insert(
+            address,
+            crate::ui::address_check::AddressChecks::pending(address),
+        );
+        Some(Task::perform(asking, |(address, answers)| {
+            Message::AddressChecked(address, answers)
+        }))
+    }
+
+    /// The wallet's per-account bundlers, from the App.
+    pub fn set_bundlers(
+        &mut self,
+        bundlers: std::collections::BTreeMap<Address, crate::aa::provider::BundlerSettings>,
+    ) {
+        self.bundlers = bundlers;
+    }
+
+    /// The bundler the smart account at `address` sends through.
+    fn bundler_for(&self, address: Address) -> crate::aa::provider::BundlerSettings {
+        self.bundlers.get(&address).cloned().unwrap_or_default()
+    }
+
     fn active_is_security_key(&self) -> bool {
         self.accounts
             .get(self.active_index)
@@ -2769,6 +2827,7 @@ impl WalletScreen {
             desc,
             net,
             from,
+            self.bundler_for(from),
             calls,
             local_names,
         )
@@ -2812,7 +2871,10 @@ impl WalletScreen {
                 "another signing operation is in progress — try again in a moment".to_string(),
             );
         }
-        let url = match crate::settings::bundler().endpoint(prepared.chain_id) {
+        let url = match self
+            .bundler_for(prepared.op.sender)
+            .endpoint(prepared.chain_id)
+        {
             Ok(u) => u,
             Err(e) => return self.user_op_error(e.to_string()),
         };
@@ -6956,8 +7018,26 @@ impl WalletScreen {
             Message::OpenReceive => {
                 // In Safe mode, hand the Safe's address to the
                 // existing Receive pane — it's address-agnostic.
-                self.modal = Modal::Receive(ReceivePane::new(self.display_address()));
+                let address = self.display_address();
+                let mut pane = ReceivePane::new(address);
+                let asking = self.ask_about_address(address);
+                if let Some(checks) = self.address_checks.get(&address) {
+                    pane.set_checks(checks.clone());
+                }
+                self.modal = Modal::Receive(pane);
+                if let Some(asking) = asking {
+                    return (asking, None);
+                }
                 self.chrome.open();
+            }
+            Message::AddressChecked(address, answers) => {
+                if let Some(checks) = self.address_checks.get_mut(&address) {
+                    checks.land(address, answers);
+                    let checks = checks.clone();
+                    if let Modal::Receive(p) = &mut self.modal {
+                        p.set_checks(checks);
+                    }
+                }
             }
             Message::Receive(child_msg) => {
                 let Modal::Receive(p) = &mut self.modal else {
@@ -8536,9 +8616,17 @@ impl WalletScreen {
                 self.settings_pane = SettingsPane::Root;
             }
             Message::OpenBundlerSettings => {
-                self.settings_pane = SettingsPane::Bundler(bundler_settings::BundlerPane::new(
-                    crate::settings::bundler(),
-                ));
+                let pane = match self.accounts.get(self.active_index) {
+                    Some(desc) if desc.is_smart_account() => {
+                        bundler_settings::BundlerPane::for_account(
+                            self.address,
+                            desc.display_name(self.active_index),
+                            self.bundler_for(self.address),
+                        )
+                    }
+                    _ => bundler_settings::BundlerPane::no_smart_account(),
+                };
+                self.settings_pane = SettingsPane::Bundler(pane);
             }
             Message::BundlerSettings(child_msg) => {
                 let SettingsPane::Bundler(pane) = &mut self.settings_pane else {
@@ -8549,7 +8637,15 @@ impl WalletScreen {
                         self.settings_pane = SettingsPane::Root;
                     }
                     Some(bundler_settings::Outcome::Save(settings)) => {
-                        crate::settings::set_bundler(settings);
+                        // Only ever the account the pane was opened for.
+                        if let Some(address) = pane.account() {
+                            let settings = settings.sanitized();
+                            self.bundlers.insert(address, settings.clone());
+                            return (
+                                Task::none(),
+                                Some(Outcome::SetBundler { address, settings }),
+                            );
+                        }
                     }
                     None => {}
                 }
@@ -11600,12 +11696,14 @@ const USER_OP_WAIT: Duration = Duration::from_secs(180);
 /// Prepare a security-key account's operation making `calls` and build its
 /// review step. The legs are decoded from the prepared operation's `callData`,
 /// not from `calls`, so the card can't show a call the hash doesn't commit to.
+#[allow(clippy::too_many_arguments)]
 fn spawn_user_op_prepare(
     network: Arc<dyn BalanceFetcher>,
     seq: u64,
     desc: AccountDescriptor,
     net: crate::chain::NetworkId,
     from: Address,
+    bundler: crate::aa::provider::BundlerSettings,
     calls: Vec<crate::aa::erc7579::Call>,
     local_names: std::collections::HashMap<Address, String>,
 ) -> Task<Message> {
@@ -11615,6 +11713,7 @@ fn spawn_user_op_prepare(
         desc,
         net,
         from,
+        bundler,
         Box::pin(async move { Ok(calls) }),
         local_names,
     )
@@ -11625,12 +11724,15 @@ type UserOpCalls = std::pin::Pin<
     Box<dyn Future<Output = Result<Vec<crate::aa::erc7579::Call>, String>> + Send + 'static>,
 >;
 
+/// `bundler` is the sending account's own ([`WalletScreen::bundler_for`]).
+#[allow(clippy::too_many_arguments)]
 fn spawn_user_op_prepare_from(
     network: Arc<dyn BalanceFetcher>,
     seq: u64,
     desc: AccountDescriptor,
     net: crate::chain::NetworkId,
     from: Address,
+    bundler: crate::aa::provider::BundlerSettings,
     calls: UserOpCalls,
     local_names: std::collections::HashMap<Address, String>,
 ) -> Task<Message> {
@@ -11651,8 +11753,8 @@ fn spawn_user_op_prepare_from(
                         net.display_name()
                     ));
                 }
-                let settings = crate::settings::bundler();
-                let url = settings.endpoint(chain_id).map_err(|e| e.to_string())?;
+                let url = bundler.endpoint(chain_id).map_err(|e| e.to_string())?;
+                let provider_label = bundler.provider.label();
                 let bundler =
                     crate::aa::bundler::Bundler::new(url, account.entry_point(), chain_id);
                 let provider = provider_for(&network, net)
@@ -11705,7 +11807,7 @@ fn spawn_user_op_prepare_from(
                         net,
                         calls: legs,
                         prepared,
-                        bundler: settings.provider.label(),
+                        bundler: provider_label,
                     },
                 ))])
             }

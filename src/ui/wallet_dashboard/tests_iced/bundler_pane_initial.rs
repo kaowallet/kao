@@ -58,7 +58,7 @@ fn saved_alchemy_settings_open_on_alchemy() {
     assert!(
         has(
             &texts,
-            "From your dashboard at the provider. Stored in settings.toml."
+            "From your dashboard at the provider. Stored encrypted in your wallet, with this account."
         ),
         "{texts:?}"
     );

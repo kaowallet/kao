@@ -2978,6 +2978,7 @@ impl WalletScreen {
             desc.clone(),
             head.net,
             address,
+            self.bundler_for(address),
             vec![call],
             local_names,
         );
@@ -3371,7 +3372,8 @@ impl WalletScreen {
                     Some(Err(e)) => return Err(e.to_string()),
                     Some(Ok(_)) | None => return Err(MISMATCH.to_string()),
                 };
-                let url = crate::settings::bundler()
+                let url = self
+                    .bundler_for(address)
                     .endpoint(prepared.chain_id)
                     .map_err(|e| e.to_string())?;
                 let bundler =
@@ -3701,6 +3703,7 @@ impl WalletScreen {
             desc,
             net,
             from,
+            self.bundler_for(from),
             vec![call],
             build_local_names(&self.accounts, &self.safes, &self.contacts),
         )

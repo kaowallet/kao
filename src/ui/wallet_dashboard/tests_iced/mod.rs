@@ -13,3 +13,4 @@ mod bundler_provider_switch;
 mod bundler_saved_settings;
 mod dashboard_bundler_open;
 mod dashboard_bundler_routing;
+mod per_account_bundler;

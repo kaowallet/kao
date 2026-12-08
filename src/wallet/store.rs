@@ -61,6 +61,10 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const ACCOUNTS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("accounts");
 const CONTACTS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("contacts");
 const SAFES_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("safes");
+/// Each smart account's bundler settings ([`WalletDescriptor::bundlers`]), one row per account,
+/// written in the same transaction as the accounts. Rows hold API keys, so they are sealed like
+/// the accounts' own.
+const BUNDLERS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("bundlers");
 // Single-row table holding the dedicated Privacy Pools 24-word mnemonic. It is
 // a keyring root shared by every pool account (not a per-account entry), so it
 // lives in its own table rather than in `accounts`. The wallet's own BIP39 seed
@@ -94,6 +98,7 @@ const HEADER_AAD: &[u8] = b"header:auth_check";
 const ACCOUNT_AAD_PREFIX: &[u8] = b"accounts:";
 const CONTACT_AAD_PREFIX: &[u8] = b"contacts:";
 const SAFE_AAD_PREFIX: &[u8] = b"safes:";
+const BUNDLER_AAD_PREFIX: &[u8] = b"bundlers:";
 // Single fixed AAD (the table has exactly one row), namespacing the Privacy
 // Pools seed against accounts/contacts/safes so its ciphertext can't be swapped
 // into another table.
@@ -1225,6 +1230,41 @@ fn save_to(
         }
     }
 
+    // Bundlers table: wiped and re-inserted like the two above. Only accounts still in the
+    // wallet keep a row, so a removed account's API key leaves the file with it.
+    {
+        let mut bundlers = txn.open_table(BUNDLERS_TABLE).map_err(redb_err)?;
+        let existing_keys: Vec<u32> = {
+            let mut acc = Vec::new();
+            for entry in bundlers.iter().map_err(redb_err)? {
+                let (k, _) = entry.map_err(redb_err)?;
+                acc.push(k.value());
+            }
+            acc
+        };
+        for k in existing_keys {
+            bundlers.remove(k).map_err(redb_err)?;
+        }
+        let held = desc.addresses();
+        let kept = desc
+            .bundlers
+            .iter()
+            .filter(|(address, _)| held.contains(address));
+        for (i, (address, settings)) in kept.enumerate() {
+            let idx = i as u32;
+            let row = BundlerRow {
+                address: address.0.0,
+                settings: settings.clone(),
+            };
+            let plaintext = Zeroizing::new(
+                postcard::to_stdvec(&row)
+                    .map_err(|e| WalletError::Encryption(format!("serialize bundler {i}: {e}")))?,
+            );
+            let blob = encrypt_blob(master_key.as_slice(), &bundler_aad(idx), &plaintext)?;
+            bundlers.insert(idx, blob.as_slice()).map_err(redb_err)?;
+        }
+    }
+
     txn.commit().map_err(redb_err)?;
     // The data key only after the descriptor is safely on disk: a broken `keys` table (or a
     // sealed table a mint can't clear) costs the session its key, never the user's edit.
@@ -1326,12 +1366,31 @@ fn read_descriptor(
         Err(e) => return Err(redb_err(e)),
     };
 
+    // A wallet saved before per-account bundlers has no table: every account uses the default.
+    let mut bundlers = std::collections::BTreeMap::new();
+    match txn.open_table(BUNDLERS_TABLE) {
+        Ok(tbl) => {
+            for entry in tbl.iter().map_err(redb_err)? {
+                let (k, v) = entry.map_err(redb_err)?;
+                let idx = k.value();
+                let plaintext = decrypt_blob(master_key.as_slice(), &bundler_aad(idx), v.value())?;
+                let row: BundlerRow = postcard::from_bytes(&plaintext).map_err(|e| {
+                    WalletError::Encryption(format!("deserialize bundler {idx}: {e}"))
+                })?;
+                bundlers.insert(Address::from(row.address), row.settings.sanitized());
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(redb_err(e)),
+    }
+
     let active_index = active_index.min(accounts.len() - 1);
     Ok(WalletDescriptor {
         accounts,
         safes,
         active_index,
         sibling_links_repaired,
+        bundlers,
     })
 }
 
@@ -1541,6 +1600,21 @@ fn safe_aad(idx: u32) -> Vec<u8> {
     out.extend_from_slice(SAFE_AAD_PREFIX);
     out.extend_from_slice(&idx.to_le_bytes());
     out
+}
+
+fn bundler_aad(idx: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BUNDLER_AAD_PREFIX.len() + 4);
+    out.extend_from_slice(BUNDLER_AAD_PREFIX);
+    out.extend_from_slice(&idx.to_le_bytes());
+    out
+}
+
+/// One row of the `bundlers` table. The account is named by address, not by its index in the
+/// accounts table: indices shift when an account is removed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BundlerRow {
+    address: [u8; 20],
+    settings: crate::aa::provider::BundlerSettings,
 }
 
 /// Persist the contacts list under the existing wallet's master key.
@@ -2091,6 +2165,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         save_to(&path, &desc, &pw("hunter2")).unwrap();
         let loaded = load_from(&path, &pw("hunter2")).unwrap();
@@ -2352,6 +2427,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         save_to(&path, &big, &pw("pw")).unwrap();
 
@@ -2392,6 +2468,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         save_to(&path, &desc, &pw("pw")).unwrap();
 
@@ -2729,6 +2806,7 @@ mod tests {
             safes,
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
     }
 
@@ -2746,6 +2824,74 @@ mod tests {
         assert_eq!(loaded.safes, desc.safes);
         // Sanity: accounts didn't get scrambled by the new safes loop.
         assert_eq!(loaded.accounts.len(), 1);
+    }
+
+    /// An account's bundler, key included, comes back from disk; one for an address that isn't
+    /// an account in the wallet (removed since) is never written.
+    #[test]
+    fn bundlers_round_trip_and_only_held_accounts_keep_a_row() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        let mut desc = wallet_with_safes(Vec::new());
+        let held = desc.addresses()[0];
+        let settings = BundlerSettings {
+            provider: BundlerProvider::Pimlico,
+            pimlico_key: Some("pim_abcdef0123456789".into()),
+            custom_url: Some("https://bundler.example/{chain_id}".into()),
+            ..BundlerSettings::default()
+        };
+        desc.set_bundler(held, settings.clone());
+        desc.set_bundler(Address::repeat_byte(0x77), BundlerSettings::default());
+        save_to(&path, &desc, &pw("pw")).unwrap();
+
+        let loaded = load_from(&path, &pw("pw")).unwrap();
+        assert_eq!(loaded.bundlers.len(), 1);
+        assert_eq!(loaded.bundler_for(held), settings);
+        assert_eq!(
+            loaded.bundler_for(Address::repeat_byte(0x77)),
+            BundlerSettings::default()
+        );
+
+        // Saving again without it drops the row.
+        let mut again = loaded.clone();
+        again.bundlers.clear();
+        save_to(&path, &again, &pw("pw")).unwrap();
+        assert!(load_from(&path, &pw("pw")).unwrap().bundlers.is_empty());
+    }
+
+    /// A wallet saved before per-account bundlers has no table: it loads, every account on the
+    /// default.
+    #[test]
+    fn bundlers_load_empty_when_table_missing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        let mut desc = wallet_with_safes(Vec::new());
+        let held = desc.addresses()[0];
+        desc.set_bundler(held, crate::aa::provider::BundlerSettings::default());
+        save_to(&path, &desc, &pw("pw")).unwrap();
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.delete_table(BUNDLERS_TABLE).unwrap();
+            txn.commit().unwrap();
+        }
+        let loaded = load_from(&path, &pw("pw")).unwrap();
+        assert!(loaded.bundlers.is_empty());
+        assert_eq!(loaded.accounts.len(), 1);
+    }
+
+    /// A bundler row can't be passed off as an account, Safe or contact row, or the reverse.
+    #[test]
+    fn bundler_aad_namespaces_against_the_other_tables() {
+        let key = [9u8; 32];
+        let plaintext = b"row";
+        let blob = encrypt_blob(&key, &bundler_aad(0), plaintext).unwrap();
+        for other in [account_aad(0), safe_aad(0), contact_aad(0), bundler_aad(1)] {
+            assert!(decrypt_blob(&key, &other, &blob).is_err());
+            let foreign = encrypt_blob(&key, &other, plaintext).unwrap();
+            assert!(decrypt_blob(&key, &bundler_aad(0), &foreign).is_err());
+        }
     }
 
     #[test]
@@ -2858,6 +3004,7 @@ mod tests {
             safes: vec![minimal_safe(0x77, 1)],
             active_index: 1,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         save_to(&path, &updated, &pw("pw")).unwrap();
 
@@ -3087,6 +3234,7 @@ mod tests {
             ],
             active_index: 3,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         save_to(&path, &desc, &pw("pw")).unwrap();
 

@@ -15,10 +15,14 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use super::AaError;
 
 /// A bundler the user can pick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+///
+/// Stored in the wallet with each smart account (postcard, by position): append variants only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum BundlerProvider {
     /// Works without a key, through its public endpoint; a key lifts the rate limit.
     #[default]
@@ -74,9 +78,12 @@ pub enum KeyNeed {
     Required,
 }
 
-/// The user's bundler settings. Each provider keeps its own key, so switching provider never
-/// sends one company's key to another.
-#[derive(Clone, PartialEq, Eq, Default)]
+/// One smart account's bundler settings. Each provider keeps its own key, so switching provider
+/// never sends one company's key to another.
+///
+/// Stored in the wallet beside the account it belongs to (postcard, by position): a field added
+/// here needs a legacy rung in the store's decoder, as `SafeDescriptor`'s have.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BundlerSettings {
     pub provider: BundlerProvider,
     pub pimlico_key: Option<String>,

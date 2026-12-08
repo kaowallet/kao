@@ -34,6 +34,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 

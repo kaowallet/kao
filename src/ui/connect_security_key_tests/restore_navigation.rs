@@ -37,6 +37,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -301,6 +303,7 @@ fn back_leaves_the_touch_stages_but_not_done() {
     // Both accounts that reached Done are kept, new and added back.
     for mut done in [at_new_proving("123456"), at_restoring_proving("123456")] {
         done.update(Message::Proved(Ok(())));
+        done.update(Message::ConfirmBundler);
         assert!(matches!(done.stage, Stage::Done { .. }));
         for message in [escape(), Message::BackPressed] {
             let (_, outcome) = done.update(message);
@@ -313,6 +316,7 @@ fn back_leaves_the_touch_stages_but_not_done() {
     }
     let mut restored = at_restoring_proving("123456");
     restored.update(Message::Proved(Ok(())));
+    restored.update(Message::ConfirmBundler);
     assert!(matches!(
         &restored.stage,
         Stage::Done { restored: true, .. }
@@ -342,9 +346,10 @@ fn enter_only_finishes_at_done() {
     let mut done_screens = [at_new_proving("123456"), at_restoring_proving("123456")];
     for (i, done) in done_screens.iter_mut().enumerate() {
         done.update(Message::Proved(Ok(())));
+        done.update(Message::ConfirmBundler);
         assert!(matches!(done.stage, Stage::Done { .. }));
         let (_, outcome) = done.update(enter());
-        let Some(Outcome::SetupComplete { account }) = outcome else {
+        let Some(Outcome::SetupComplete { account, .. }) = outcome else {
             panic!("Enter at Done should hand over the account ({i})");
         };
         assert!(wallet::account_address(&account).is_some());

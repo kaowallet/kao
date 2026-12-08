@@ -1,4 +1,8 @@
 //! Receive modal — QR code + copy-to-clipboard.
+//!
+//! For a smart account it also says what each chain's account factory answered about the
+//! address ([`AddressChecks`]); when a chain says the address is wrong, the QR code and the copy
+//! action are withheld: funds sent there could never be moved.
 
 use std::time::Duration;
 
@@ -8,6 +12,7 @@ use iced::keyboard;
 use iced::widget::{Space, button, column, container, qr_code, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task};
 
+use crate::ui::address_check::AddressChecks;
 use crate::ui::kao_theme::KaoTheme;
 use crate::ui::kao_widgets::{black, colored_address, hover_fill, kao_fit, modal_wrapper};
 
@@ -42,6 +47,8 @@ pub struct ReceivePane {
     address: Address,
     qr: Option<qr_code::Data>,
     copied: bool,
+    /// A smart account's answers from each chain; `None` for any other account.
+    checks: Option<AddressChecks>,
 }
 
 impl ReceivePane {
@@ -54,7 +61,20 @@ impl ReceivePane {
             address,
             qr,
             copied: false,
+            checks: None,
         }
+    }
+
+    /// Show the chains' answers about this address. Answers for another address are ignored.
+    pub fn set_checks(&mut self, checks: AddressChecks) {
+        if checks.address() == self.address {
+            self.checks = Some(checks);
+        }
+    }
+
+    /// Why the address must not be given out, if a chain said so.
+    fn refusal(&self) -> Option<String> {
+        self.checks.as_ref().and_then(AddressChecks::refusal)
     }
 
     pub fn update(&mut self, msg: Message) -> (Task<Message>, Option<Outcome>) {
@@ -72,6 +92,7 @@ impl ReceivePane {
 
     fn update_inner(&mut self, msg: Message) -> (Task<Message>, Option<Outcome>) {
         match msg {
+            Message::Copy if self.refusal().is_some() => (Task::none(), None),
             Message::Copy => {
                 self.copied = true;
                 // EIP-55 checksum form — the same string the click-to-copy
@@ -195,21 +216,32 @@ impl ReceivePane {
         })
         .on_press(Message::Copy);
 
-        let content = column![
+        let mut content = column![
             header_kao,
             Space::new().height(8),
             title,
             Space::new().height(4),
             sub,
             Space::new().height(22),
-            qr_box,
-            Space::new().height(20),
-            addr_box,
-            Space::new().height(14),
-            copy_btn,
         ]
         .width(Length::Fill)
         .align_x(Alignment::Center);
+        match (&self.checks, self.refusal()) {
+            // Nothing to scan, nothing to copy: only why.
+            (Some(checks), Some(_)) => content = content.push(checks.view(t)),
+            (checks, None) => {
+                content = content
+                    .push(qr_box)
+                    .push(Space::new().height(20))
+                    .push(addr_box)
+                    .push(Space::new().height(14))
+                    .push(copy_btn);
+                if let Some(checks) = checks {
+                    content = content.push(Space::new().height(14)).push(checks.view(t));
+                }
+            }
+            (None, Some(_)) => unreachable!("a refusal comes from the checks"),
+        }
 
         modal_wrapper(
             t,
@@ -443,5 +475,55 @@ mod tests {
             matches!(outcome, Some(Outcome::Closed)),
             "Escape should close the modal"
         );
+    }
+
+    /// A smart account's address a chain disagrees on: no QR code, no address to copy, and a
+    /// stray Copy writes nothing.
+    #[test]
+    fn a_refused_address_is_never_given_out() {
+        use crate::aa::confirm::Confirmation;
+        use crate::ui::address_check;
+        let mut p = pane();
+        let mut checks = AddressChecks::pending(address());
+        checks.land(
+            address(),
+            address_check::chains()
+                .into_iter()
+                .map(|c| (c, Ok(Confirmation::Refused)))
+                .collect(),
+        );
+        p.set_checks(checks);
+        let texts = crate::ui::wallet_dashboard::test_support::texts(p.view(theme(), 1.0));
+        assert!(!texts.iter().any(|s| s == COPY_LABEL), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("Don't send")), "{texts:?}");
+        let (task, _) = p.update(Message::Copy);
+        assert_eq!(task.units(), 0);
+        assert!(!p.copied);
+    }
+
+    /// Confirmed on every chain: the pane as before, with the confirmation under it.
+    #[test]
+    fn a_confirmed_address_is_shown_with_its_confirmation() {
+        use crate::aa::confirm::Confirmation;
+        use crate::ui::address_check;
+        let mut p = pane();
+        let mut checks = AddressChecks::pending(address());
+        checks.land(
+            address(),
+            address_check::chains()
+                .into_iter()
+                .map(|c| (c, Ok(Confirmation::Matches)))
+                .collect(),
+        );
+        p.set_checks(checks);
+        let texts = crate::ui::wallet_dashboard::test_support::texts(p.view(theme(), 1.0));
+        assert!(texts.iter().any(|s| s == COPY_LABEL), "{texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("confirms this address")),
+            "{texts:?}"
+        );
+        // Answers for another address change nothing.
+        p.set_checks(AddressChecks::pending(Address::repeat_byte(3)));
+        assert!(p.checks.as_ref().unwrap().all_confirmed());
     }
 }

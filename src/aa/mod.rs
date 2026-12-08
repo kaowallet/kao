@@ -25,11 +25,14 @@
 //! - [`account`]: the choice between them,
 //! - [`ctap`]: the USB conversation with the key itself,
 //! - [`provider`]: which bundler the user chose, and its URL,
+//! - [`confirm`]: asking a chain's factory where it would deploy an account, before the
+//!   address is given out to be funded,
 //! - [`send`]: one operation from a list of calls to its receipt,
 //! - [`message`]: message signatures (ERC-1271, and ERC-6492 before the account is deployed).
 
 pub mod account;
 pub mod bundler;
+pub mod confirm;
 pub mod ctap;
 pub mod entrypoint;
 pub mod erc7579;

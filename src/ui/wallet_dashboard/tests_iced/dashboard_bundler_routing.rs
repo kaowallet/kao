@@ -7,26 +7,27 @@
 
 use std::sync::{Arc, RwLock};
 
-use alloy::primitives::Address;
-
 use super::super::bundler_settings::Message as BundlerMessage;
+use super::super::test_support;
 use super::super::*;
 use crate::aa::provider::BundlerProvider;
 use crate::net::MockFetcher;
 use crate::portfolio::new_cache;
 use crate::ui::kao_theme::{KaoTheme, ThemeKind};
-use crate::wallet::{ContactsBook, KaoSigner, view_only_account};
+use crate::wallet::{ContactsBook, KaoSigner};
 
 fn theme() -> KaoTheme {
     KaoTheme::for_kind(ThemeKind::Void)
 }
 
-/// A minimal view-only dashboard: no keys, no real network, no disk.
+/// A minimal dashboard on a smart account: no keys, no real network, no disk.
 fn screen() -> WalletScreen {
-    let address = Address::from([0x42; 20]);
+    // Bundlers are per smart account: Settings → Bundler edits the active one's.
+    let account = test_support::security_key_account();
+    let address = crate::wallet::account_address(&account).expect("an address");
     WalletScreen::new(
         KaoSigner::ViewOnly(address),
-        vec![view_only_account(address)],
+        vec![account],
         Vec::new(),
         0,
         Arc::new(MockFetcher::new()),

@@ -6,9 +6,16 @@
 //! second step is the point of the screen: an address is only shown, and can only be funded,
 //! once the key has proven it can sign for it.
 //!
+//! Then the account's bundler, where its operations will be sent (Pimlico by default, no key).
+//! It is the account's own, not a system-wide setting: Settings → Bundler changes it later for
+//! this account alone. Last, the address, once each chain's account factory has been asked to
+//! confirm it ([`crate::ui::address_check`]): an address a chain disagrees on is never shown to
+//! be funded.
+//!
 //! The PIN is typed here because a security key has no keypad. It lives in a zeroizing buffer
 //! for as long as the form is open and is handed to the key once per touch.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
@@ -22,15 +29,19 @@ use zeroize::Zeroizing;
 
 use crate::aa::account::Implementation;
 use crate::aa::ctap::{self, Device, StoredCredential};
+use crate::aa::provider::BundlerSettings;
 use crate::aa::zerodev::WebAuthnKey;
+use crate::net::BalanceFetcher;
 use crate::settings;
 use crate::trace::SecretInput;
+use crate::ui::address_check::{self, AddressChecks};
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
     auth_background, auth_card, black, bold, caution_color, error_text, hint_pill, kao_hero,
-    link_button, mono, mono_bold, primary_button, screen_subtitle, screen_title, text_input_style,
-    vspace,
+    kao_scrollable_style, link_button, mono, mono_bold, primary_button, screen_subtitle,
+    screen_title, secondary_button, text_input_style, vspace,
 };
+use crate::ui::wallet_dashboard::bundler_settings::{self, BundlerPane};
 use crate::wallet::{self, AccountDescriptor};
 
 pub const PIN_INPUT_ID: &str = "security_key_pin_input";
@@ -73,6 +84,12 @@ pub enum Message {
     FindExisting,
     Listed(Result<Vec<StoredCredential>, Failure>),
     PickAccount(usize),
+    /// The bundler step's editor.
+    Bundler(bundler_settings::Message),
+    /// Go on from the bundler step with what it shows.
+    ConfirmBundler,
+    /// Each chain's answer about the new account's address.
+    Checked(Address, address_check::Answers),
     Continue,
     BackPressed,
     KeyboardEvent(keyboard::Event),
@@ -80,9 +97,11 @@ pub enum Message {
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// The account exists on the key and has signed once; the caller saves it.
+    /// The account exists on the key and has signed once; the caller saves it, with `bundler`
+    /// as its own.
     SetupComplete {
         account: AccountDescriptor,
+        bundler: Box<BundlerSettings>,
     },
     Back,
 }
@@ -228,12 +247,21 @@ enum Stage {
         key: WebAuthnKey,
         message: String,
     },
+    /// The key has signed: where should this account's operations go?
+    Bundler {
+        account: AccountDescriptor,
+        address: Address,
+        implementation: Implementation,
+        restored: bool,
+        pane: Box<BundlerPane>,
+    },
     Done {
         account: AccountDescriptor,
         address: Address,
         implementation: Implementation,
         /// Added back from the key, not newly created.
         restored: bool,
+        bundler: BundlerSettings,
     },
 }
 
@@ -248,6 +276,7 @@ impl Stage {
             Stage::Choosing { .. } => "Choosing",
             Stage::Proving { .. } => "Proving",
             Stage::ProofFailed { .. } => "ProofFailed",
+            Stage::Bundler { .. } => "Bundler",
             Stage::Done { .. } => "Done",
         }
     }
@@ -258,6 +287,11 @@ pub struct ConnectSecurityKeyScreen {
     stage: Stage,
     /// A scan is running; the timer doesn't start another on top of it.
     scanning: bool,
+    /// Where each chain is asked about the new account's address. Without one (tests), nothing
+    /// is asked and every chain stays unanswered.
+    network: Option<Arc<dyn BalanceFetcher>>,
+    /// The chains' answers about the account's address, from the moment the key has signed.
+    checks: Option<AddressChecks>,
 }
 
 impl ConnectSecurityKeyScreen {
@@ -266,9 +300,31 @@ impl ConnectSecurityKeyScreen {
             Self {
                 stage: Stage::Looking,
                 scanning: true,
+                network: None,
+                checks: None,
             },
             scan_task(),
         )
+    }
+
+    /// Ask the chains through `network` about the new account's address.
+    pub fn with_network(mut self, network: Arc<dyn BalanceFetcher>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// Start asking every chain about `account`'s address.
+    fn start_checks(&mut self, account: &AccountDescriptor, address: Address) -> Task<Message> {
+        self.checks = Some(AddressChecks::pending(address));
+        let Some(network) = self.network.clone() else {
+            return Task::none();
+        };
+        match address_check::check(network, account) {
+            Some(asking) => Task::perform(asking, |(address, answers)| {
+                Message::Checked(address, answers)
+            }),
+            None => Task::none(),
+        }
     }
 
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Outcome>) {
@@ -382,12 +438,17 @@ impl ConnectSecurityKeyScreen {
                         Ok(account) => {
                             let address =
                                 wallet::account_address(&account).unwrap_or(Address::ZERO);
-                            self.stage = Stage::Done {
+                            let checks = self.start_checks(&account, address);
+                            self.stage = Stage::Bundler {
                                 account,
                                 address,
                                 implementation: form.implementation,
                                 restored: form.restoring,
+                                // Pimlico's public endpoint, no key: nothing ties this
+                                // account to another one at the provider.
+                                pane: Box::new(BundlerPane::new(BundlerSettings::default())),
                             };
+                            return (checks, None);
                         }
                         Err(e) => {
                             form.error = Some(e.to_string());
@@ -476,11 +537,29 @@ impl ConnectSecurityKeyScreen {
                 };
                 (task, None)
             }
+            Message::Bundler(child) => {
+                let Stage::Bundler { pane, .. } = &mut self.stage else {
+                    return (Task::none(), None);
+                };
+                match pane.update(child) {
+                    // Enter in the field: go on, as the button does.
+                    Some(bundler_settings::Outcome::Save(_)) => self.confirm_bundler(),
+                    _ => (Task::none(), None),
+                }
+            }
+            Message::ConfirmBundler => self.confirm_bundler(),
+            Message::Checked(address, answers) => {
+                if let Some(checks) = self.checks.as_mut() {
+                    checks.land(address, answers);
+                }
+                (Task::none(), None)
+            }
             Message::Continue => self.finish(),
             Message::BackPressed => self.back(),
             Message::KeyboardEvent(keyboard::Event::KeyPressed { key, .. }) => match key {
                 keyboard::Key::Named(keyboard::key::Named::Escape) => self.back(),
                 keyboard::Key::Named(keyboard::key::Named::Enter) => match self.stage {
+                    Stage::Bundler { .. } => self.confirm_bundler(),
                     Stage::Done { .. } => self.finish(),
                     _ => (Task::none(), None),
                 },
@@ -514,21 +593,70 @@ impl ConnectSecurityKeyScreen {
         }
     }
 
+    /// From the bundler step to the address, with the bundler it shows. Nothing happens while
+    /// the picked provider can't be used as entered (a required key missing, a bad URL).
+    fn confirm_bundler(&mut self) -> (Task<Message>, Option<Outcome>) {
+        let Stage::Bundler { pane, .. } = &self.stage else {
+            return (Task::none(), None);
+        };
+        if pane.problem().is_some() {
+            return (Task::none(), None);
+        }
+        let Stage::Bundler {
+            account,
+            address,
+            implementation,
+            restored,
+            pane,
+        } = self.take_stage()
+        else {
+            unreachable!("checked above");
+        };
+        self.stage = Stage::Done {
+            account,
+            address,
+            implementation,
+            restored,
+            bundler: pane.draft().sanitized(),
+        };
+        (Task::none(), None)
+    }
+
+    /// Why the account must not be added, if a chain said its address is wrong.
+    fn refusal(&self) -> Option<String> {
+        self.checks.as_ref().and_then(AddressChecks::refusal)
+    }
+
     fn finish(&mut self) -> (Task<Message>, Option<Outcome>) {
         let Stage::Done { .. } = &self.stage else {
             return (Task::none(), None);
         };
-        let Stage::Done { account, .. } = self.take_stage() else {
+        // A chain says the address is wrong: the account is not added. Back is the way out.
+        if self.refusal().is_some() {
+            return (Task::none(), None);
+        }
+        let Stage::Done {
+            account, bundler, ..
+        } = self.take_stage()
+        else {
             unreachable!("checked above");
         };
-        (Task::none(), Some(Outcome::SetupComplete { account }))
+        (
+            Task::none(),
+            Some(Outcome::SetupComplete {
+                account,
+                bundler: Box::new(bundler),
+            }),
+        )
     }
 
     /// Escape and the Back link. A finished account is never dropped by a stray Escape: its
     /// record of which credential it belongs to exists only here until it is saved.
     fn back(&mut self) -> (Task<Message>, Option<Outcome>) {
         match self.stage {
-            Stage::Done { .. } => (Task::none(), None),
+            // Unless a chain refused its address: then leaving without it is the only way on.
+            Stage::Done { .. } if self.refusal().is_some() => (Task::none(), Some(Outcome::Back)),
+            Stage::Bundler { .. } | Stage::Done { .. } => (Task::none(), None),
             // From the list of found accounts, back is the form, not out of the screen.
             Stage::Choosing { .. } => {
                 if let Stage::Choosing { form, .. } = self.take_stage() {
@@ -593,12 +721,27 @@ impl ConnectSecurityKeyScreen {
             Stage::ProofFailed { message, form, .. } => {
                 (proof_failed_body(t, message, form.restoring), true)
             }
+            Stage::Bundler { pane, restored, .. } => (bundler_body(t, pane, *restored), false),
             Stage::Done {
                 address,
                 implementation,
                 restored,
+                bundler,
                 ..
-            } => (done_body(t, *address, *implementation, *restored), false),
+            } => match self.refusal() {
+                Some(_) => (refused_body(t, self.checks.as_ref()), true),
+                None => (
+                    done_body(
+                        t,
+                        *address,
+                        *implementation,
+                        *restored,
+                        bundler,
+                        self.checks.as_ref(),
+                    ),
+                    false,
+                ),
+            },
         };
         let card = auth_card(t, CARD_WIDTH, body);
         let back_bar: Element<'_, Message> = if can_go_back {
@@ -1225,11 +1368,70 @@ fn proof_failed_body<'a>(t: KaoTheme, message: &'a str, restoring: bool) -> Elem
     .into()
 }
 
+/// Where the new account's operations go: the bundler editor, Pimlico picked.
+fn bundler_body<'a>(t: KaoTheme, pane: &'a BundlerPane, restored: bool) -> Element<'a, Message> {
+    let ready = pane.problem().is_none();
+    let mut go = primary_button(t, "Continue", ready);
+    if ready {
+        go = go.on_press(Message::ConfirmBundler);
+    }
+    let body = column![
+        kao_hero(t, "(^_^)/", 44.0),
+        vspace(10),
+        screen_title(t, "Choose a bundler"),
+        vspace(6),
+        screen_subtitle(
+            t,
+            if restored {
+                "Where this account's transactions are sent. Only this account uses it."
+            } else {
+                "A smart account's transactions go through a bundler. This one is for this \
+                 account only; change it later in Settings → Bundler."
+            },
+        ),
+        vspace(16),
+        pane.editor(t).map(Message::Bundler),
+        vspace(16),
+        go,
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
+    // Room on the right for the scrollbar, so it never sits over the text.
+    let body = container(body).padding(Padding {
+        right: 14.0,
+        ..Padding::ZERO
+    });
+    iced::widget::scrollable(body)
+        .height(Length::Fixed(560.0))
+        .style(move |_, status| kao_scrollable_style(t, status))
+        .into()
+}
+
+/// A chain says the account's address is wrong: no address, why, and the way out.
+fn refused_body<'a>(t: KaoTheme, checks: Option<&AddressChecks>) -> Element<'a, Message> {
+    let mut body = column![
+        kao_hero(t, "(・_・;)", 56.0),
+        vspace(12),
+        screen_title(t, "This account can't be used"),
+        vspace(14),
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
+    if let Some(checks) = checks {
+        body = body.push(checks.view(t));
+    }
+    body.push(vspace(20))
+        .push(secondary_button(t, "Back").on_press(Message::BackPressed))
+        .into()
+}
+
 fn done_body<'a>(
     t: KaoTheme,
     address: Address,
     implementation: Implementation,
     restored: bool,
+    bundler: &BundlerSettings,
+    checks: Option<&AddressChecks>,
 ) -> Element<'a, Message> {
     let (made, chain, funds) = if restored {
         (
@@ -1294,6 +1496,22 @@ fn done_body<'a>(
     if let Some(warning) = warning {
         body = body.push(vspace(14)).push(warning);
     }
+    if let Some(checks) = checks {
+        body = body.push(vspace(14)).push(checks.view(t));
+    }
+    let keyed = if bundler.key_of(bundler.provider).is_some() {
+        " with your API key"
+    } else {
+        ""
+    };
+    body = body.push(vspace(10)).push(
+        text(format!(
+            "Sends through {}{keyed}.",
+            bundler.provider.label()
+        ))
+        .size(12)
+        .color(t.sub),
+    );
     body.push(vspace(20))
         .push(primary_button(t, "Continue", true).on_press(Message::Continue))
         .into()
@@ -1303,6 +1521,8 @@ fn done_body<'a>(
 #[allow(unused_must_use)]
 mod tests {
     use super::*;
+    use crate::aa::confirm::Confirmation;
+    use crate::chain::Chain;
     use alloy::primitives::{address, bytes, uint};
     use iced_test::simulator;
 
@@ -1328,6 +1548,8 @@ mod tests {
         ConnectSecurityKeyScreen {
             stage: Stage::Looking,
             scanning: true,
+            network: None,
+            checks: None,
         }
     }
 
@@ -1429,6 +1651,147 @@ mod tests {
         assert_eq!(form(&s).error, None);
     }
 
+    /// A new account through to its proof, at the bundler step.
+    fn at_bundler_step() -> ConnectSecurityKeyScreen {
+        let mut s = at_form("123456");
+        s.update(Message::Submit);
+        s.update(Message::Created(Ok(fork_key())));
+        s.update(Message::Proved(Ok(())));
+        assert!(
+            matches!(s.stage, Stage::Bundler { .. }),
+            "{}",
+            s.stage.name()
+        );
+        s
+    }
+
+    fn view_texts(s: &ConnectSecurityKeyScreen) -> Vec<String> {
+        crate::ui::wallet_dashboard::test_support::texts(s.view())
+    }
+
+    /// Once the key has signed, the account picks its own bundler: Pimlico's public endpoint
+    /// unless changed, nothing to go on with while the picked provider can't be used, and the
+    /// choice handed over with the account.
+    #[test]
+    fn the_account_picks_its_own_bundler_before_its_address_is_shown() {
+        use crate::aa::provider::BundlerProvider;
+        use bundler_settings::Message as B;
+        let mut s = at_bundler_step();
+        let texts = view_texts(&s);
+        assert!(texts.iter().any(|t| t == "Choose a bundler"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Pimlico"), "{texts:?}");
+        // The credential exists only here: Escape and Back don't drop it.
+        assert!(s.update(escape()).1.is_none());
+        assert!(s.update(Message::BackPressed).1.is_none());
+        assert!(matches!(s.stage, Stage::Bundler { .. }));
+        // Continue (the Done stage's) isn't this step's.
+        assert!(s.update(Message::Continue).1.is_none());
+
+        s.update(Message::Bundler(B::Pick(BundlerProvider::Alchemy)));
+        s.update(Message::ConfirmBundler);
+        assert!(
+            matches!(s.stage, Stage::Bundler { .. }),
+            "Alchemy needs a key first"
+        );
+
+        s.update(Message::Bundler(B::Pick(BundlerProvider::Pimlico)));
+        s.update(Message::Bundler(B::KeyInput("pim_abcdef0123456789".into())));
+        // Enter in the key field goes on.
+        s.update(Message::Bundler(B::Save));
+        let Stage::Done { bundler, .. } = &s.stage else {
+            panic!("not done: {}", s.stage.name());
+        };
+        assert_eq!(bundler.provider, BundlerProvider::Pimlico);
+        let texts = view_texts(&s);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Sends through Pimlico with your API key."),
+            "{texts:?}"
+        );
+        let Some(Outcome::SetupComplete { bundler, .. }) = s.update(Message::Continue).1 else {
+            panic!("not handed over");
+        };
+        assert_eq!(bundler.pimlico_key.as_deref(), Some("pim_abcdef0123456789"));
+    }
+
+    /// Untouched, the step hands over the default: Pimlico, no key.
+    #[test]
+    fn going_straight_on_keeps_pimlico_without_a_key() {
+        let mut s = at_bundler_step();
+        s.update(Message::ConfirmBundler);
+        let Some(Outcome::SetupComplete { bundler, .. }) = s.update(Message::Continue).1 else {
+            panic!("not handed over");
+        };
+        assert_eq!(*bundler, BundlerSettings::default());
+    }
+
+    /// Every chain is asked about the address as soon as the key has signed. One that says the
+    /// factory would put the account elsewhere stops it: no address shown, nothing handed over,
+    /// and Back is the way out.
+    #[test]
+    fn a_chain_that_disagrees_on_the_address_stops_the_account() {
+        let mut s = at_bundler_step();
+        let Stage::Bundler { address, .. } = &s.stage else {
+            unreachable!()
+        };
+        let address = *address;
+        assert_eq!(
+            s.checks.as_ref().map(AddressChecks::address),
+            Some(address),
+            "asked from the proof on"
+        );
+        s.update(Message::Checked(
+            address,
+            vec![(
+                Chain::Base,
+                Ok(Confirmation::Differs {
+                    reported: Address::repeat_byte(5),
+                }),
+            )],
+        ));
+        s.update(Message::ConfirmBundler);
+        assert!(matches!(s.stage, Stage::Done { .. }));
+        assert!(s.update(Message::Continue).1.is_none());
+        let texts = view_texts(&s);
+        assert!(
+            !texts.iter().any(|t| t.contains(&address.to_string())),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("Don't send")), "{texts:?}");
+        assert!(matches!(
+            s.update(Message::BackPressed).1,
+            Some(Outcome::Back)
+        ));
+    }
+
+    /// Answers that confirm the address are shown with it, and the account goes through.
+    #[test]
+    fn confirmed_answers_show_with_the_address() {
+        let mut s = at_bundler_step();
+        let Stage::Bundler { address, .. } = &s.stage else {
+            unreachable!()
+        };
+        let address = *address;
+        s.update(Message::Checked(
+            address,
+            crate::ui::address_check::chains()
+                .into_iter()
+                .map(|c| (c, Ok(Confirmation::Matches)))
+                .collect(),
+        ));
+        s.update(Message::ConfirmBundler);
+        let texts = view_texts(&s);
+        assert!(
+            texts.iter().any(|t| t.contains("confirms this address")),
+            "{texts:?}"
+        );
+        assert!(matches!(
+            s.update(Message::Continue).1,
+            Some(Outcome::SetupComplete { .. })
+        ));
+    }
+
     #[test]
     fn an_account_is_only_handed_over_after_the_key_has_signed() {
         let mut s = at_form("123456");
@@ -1448,6 +1811,7 @@ mod tests {
         assert!(matches!(s.stage, Stage::Proving { .. }));
 
         s.update(Message::Proved(Ok(())));
+        s.update(Message::ConfirmBundler);
         let want = address!("0x5fD897f9C689885D3e21b812Dda1BcE23f41Ebf3");
         assert!(matches!(&s.stage, Stage::Done { address, .. } if *address == want));
 
@@ -1457,7 +1821,7 @@ mod tests {
         assert!(matches!(s.stage, Stage::Done { .. }));
 
         let (_, outcome) = s.update(Message::Continue);
-        let Some(Outcome::SetupComplete { account }) = outcome else {
+        let Some(Outcome::SetupComplete { account, .. }) = outcome else {
             panic!("expected the account");
         };
         assert_eq!(wallet::account_address(&account), Some(want));
@@ -1559,6 +1923,7 @@ mod tests {
         assert!(outcome.is_none(), "nothing to hand over before the proof");
 
         s.update(Message::Proved(Ok(())));
+        s.update(Message::ConfirmBundler);
         let Stage::Done {
             address, restored, ..
         } = &s.stage
@@ -1568,7 +1933,7 @@ mod tests {
         assert!(*restored);
         assert_eq!(*address, wanted.address);
         let (_, outcome) = s.update(Message::Continue);
-        let Some(Outcome::SetupComplete { account }) = outcome else {
+        let Some(Outcome::SetupComplete { account, .. }) = outcome else {
             panic!("no account handed over");
         };
         let AccountDescriptor::SecurityKey {
@@ -1604,6 +1969,7 @@ mod tests {
         s.update(Message::Created(Ok(fork_key())));
         assert!(matches!(s.stage, Stage::Form(_)));
         s.update(Message::Proved(Ok(())));
+        s.update(Message::ConfirmBundler);
         assert!(matches!(s.stage, Stage::Form(_)));
         s.update(Message::RetryProof);
         assert!(matches!(s.stage, Stage::Form(_)));
@@ -1692,10 +2058,40 @@ mod tests {
             8,
         ))));
         stages.push(("7-proof-failed", proof_failed));
+        stages.push(("7b-bundler", at_bundler_step()));
+        let mut done_checked = at_bundler_step();
+        if let Stage::Bundler { address, .. } = &done_checked.stage {
+            let address = *address;
+            done_checked.update(Message::Checked(
+                address,
+                crate::ui::address_check::chains()
+                    .into_iter()
+                    .map(|c| (c, Ok(Confirmation::Matches)))
+                    .collect(),
+            ));
+        }
+        done_checked.update(Message::ConfirmBundler);
+        stages.push(("8b-done-confirmed", done_checked));
+        let mut refused = at_bundler_step();
+        if let Stage::Bundler { address, .. } = &refused.stage {
+            let address = *address;
+            refused.update(Message::Checked(
+                address,
+                vec![(
+                    Chain::Base,
+                    Ok(Confirmation::Differs {
+                        reported: Address::repeat_byte(5),
+                    }),
+                )],
+            ));
+        }
+        refused.update(Message::ConfirmBundler);
+        stages.push(("8c-refused", refused));
         let mut done = at_form("123456");
         done.update(Message::Submit);
         done.update(Message::Created(Ok(fork_key())));
         done.update(Message::Proved(Ok(())));
+        done.update(Message::ConfirmBundler);
         stages.push(("8-done", done));
         let mut finding = at_form("123456");
         finding.update(Message::FindExisting);
@@ -1711,10 +2107,12 @@ mod tests {
         let mut restored = at_choosing(vec![stored("Kao (Kernel)", fork_key())]);
         restored.update(Message::PickAccount(0));
         restored.update(Message::Proved(Ok(())));
+        restored.update(Message::ConfirmBundler);
         stages.push(("12-restored", restored));
         let mut restored_nexus = at_choosing(vec![stored("Kao (Nexus)", fork_key())]);
         restored_nexus.update(Message::PickAccount(0));
         restored_nexus.update(Message::Proved(Ok(())));
+        restored_nexus.update(Message::ConfirmBundler);
         stages.push(("13-restored-nexus", restored_nexus));
 
         for (name, s) in &stages {

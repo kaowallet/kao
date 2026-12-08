@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, RwLock};
 
-use alloy::primitives::Address;
 use iced_test::simulator;
 
 use super::super::bundler_settings;
@@ -15,17 +14,19 @@ use crate::aa::provider::BundlerProvider;
 use crate::net::MockFetcher;
 use crate::portfolio::new_cache;
 use crate::ui::kao_theme::{KaoTheme, ThemeKind};
-use crate::wallet::{ContactsBook, KaoSigner, view_only_account};
+use crate::wallet::{ContactsBook, KaoSigner};
 
 fn theme() -> KaoTheme {
     KaoTheme::for_kind(ThemeKind::Void)
 }
 
 fn screen() -> WalletScreen {
-    let address = Address::from([0x42; 20]);
+    // Bundlers are per smart account: Settings → Bundler edits the active one's.
+    let account = test_support::security_key_account();
+    let address = crate::wallet::account_address(&account).expect("an address");
     WalletScreen::new(
         KaoSigner::ViewOnly(address),
-        vec![view_only_account(address)],
+        vec![account],
         Vec::new(),
         0,
         Arc::new(MockFetcher::new()),
@@ -76,7 +77,8 @@ fn opening_bundler_settings_again_reseeds_a_usable_pane() {
 
     // Move the first pane off the saved choice. Reopening must build a fresh
     // pane from settings, not stack a second one or keep this abandoned draft.
-    let saved = crate::settings::bundler().provider;
+    // The account has no bundler of its own yet: the pane opens on the default.
+    let saved = BundlerProvider::default();
     let other = BundlerProvider::ALL
         .into_iter()
         .find(|p| *p != saved)
@@ -92,7 +94,7 @@ fn opening_bundler_settings_again_reseeds_a_usable_pane() {
     assert_eq!(
         pane_texts(&screen),
         seeded,
-        "reopening reseeds from settings"
+        "reopening reseeds from the account's bundler"
     );
     assert_provider_picker(&pane_texts(&screen));
 }

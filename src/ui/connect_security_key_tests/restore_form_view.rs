@@ -31,6 +31,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -199,6 +201,7 @@ fn the_add_back_link_is_absent_from_stages_that_cannot_offer_it() {
     done.update(Message::Submit);
     done.update(Message::Created(Ok(fork_key())));
     done.update(Message::Proved(Ok(())));
+    done.update(Message::ConfirmBundler);
 
     for (expected, s) in [
         ("Creating", creating),

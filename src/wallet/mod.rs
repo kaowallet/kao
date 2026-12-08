@@ -11,7 +11,7 @@ use alloy::signers::trezor::{HDPath as AlloyTrezorHDPath, TrezorSigner};
 use alloy::sol_types::{Eip712Domain, SolStruct};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 pub mod contacts;
@@ -296,15 +296,14 @@ impl AccountDescriptor {
     }
 
     /// Whether this is an ERC-4337 account owned by a post-quantum key.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "signing from a post-quantum account isn't wired up yet"
-        )
-    )]
     pub fn is_post_quantum(&self) -> bool {
         matches!(self, AccountDescriptor::PostQuantum { .. })
+    }
+
+    /// Whether this is an ERC-4337 smart account: it sends through a bundler of its own
+    /// ([`WalletDescriptor::bundlers`]) and its address comes from a factory.
+    pub fn is_smart_account(&self) -> bool {
+        self.is_security_key() || self.is_post_quantum()
     }
 }
 
@@ -328,6 +327,13 @@ pub struct WalletDescriptor {
     /// nothing in it was written by the old onboarding.
     #[serde(default)]
     pub sibling_links_repaired: bool,
+    /// Each smart account's bundler, by the account's address. Saved beside the accounts in the
+    /// same write, so an account and its bundler never disagree on disk. An account with no
+    /// entry uses [`BundlerSettings::default`]: Pimlico's public endpoint, no key.
+    ///
+    /// [`BundlerSettings::default`]: crate::aa::provider::BundlerSettings
+    #[serde(default)]
+    pub bundlers: BTreeMap<Address, crate::aa::provider::BundlerSettings>,
 }
 
 impl WalletDescriptor {
@@ -337,7 +343,39 @@ impl WalletDescriptor {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
+    }
+
+    /// The bundler `address`'s operations go to.
+    #[cfg(test)]
+    pub fn bundler_for(&self, address: Address) -> crate::aa::provider::BundlerSettings {
+        self.bundlers.get(&address).cloned().unwrap_or_default()
+    }
+
+    /// Give every smart account that has no bundler of its own `legacy`, the setting that used
+    /// to apply to all of them. Whether any account took it.
+    pub fn adopt_legacy_bundler(&mut self, legacy: &crate::aa::provider::BundlerSettings) -> bool {
+        let lacking: Vec<Address> = self
+            .accounts
+            .iter()
+            .filter(|a| a.is_smart_account())
+            .filter_map(account_address)
+            .filter(|a| !self.bundlers.contains_key(a))
+            .collect();
+        for address in &lacking {
+            self.set_bundler(*address, legacy.clone());
+        }
+        !lacking.is_empty()
+    }
+
+    /// Set `address`'s bundler. Sanitized, as every stored setting is.
+    pub fn set_bundler(
+        &mut self,
+        address: Address,
+        settings: crate::aa::provider::BundlerSettings,
+    ) {
+        self.bundlers.insert(address, settings.sanitized());
     }
 
     pub fn active(&self) -> &AccountDescriptor {
@@ -1704,13 +1742,6 @@ pub type PostQuantumSigner = (
 /// address derived now differs from the stored one: either means the
 /// derivation changed since creation, and nothing may be signed for an
 /// account other than the one the user funded.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "signing from a post-quantum account isn't wired up yet"
-    )
-)]
 pub fn post_quantum_account_of(
     desc: &AccountDescriptor,
 ) -> Option<Result<PostQuantumSigner, crate::aa::AaError>> {
@@ -2049,6 +2080,29 @@ mod tests {
         );
     }
 
+    /// The bundler that used to apply to every account becomes each smart account's own, for
+    /// those without one; other accounts get nothing, and one already set is left alone.
+    #[test]
+    fn smart_accounts_adopt_the_legacy_bundler_once() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = account_address(&smart).unwrap();
+        let local = view_only_account(Address::repeat_byte(0x42));
+        let mut desc = WalletDescriptor::single(smart);
+        desc.accounts.push(local);
+        let legacy = BundlerSettings {
+            provider: BundlerProvider::Alchemy,
+            alchemy_key: Some("alch_abcdef0123456789".into()),
+            ..BundlerSettings::default()
+        };
+        assert!(desc.adopt_legacy_bundler(&legacy));
+        assert_eq!(desc.bundlers.len(), 1, "only the smart account");
+        assert_eq!(desc.bundler_for(smart_address), legacy);
+        // Once it has one, nothing more is adopted.
+        assert!(!desc.adopt_legacy_bundler(&BundlerSettings::default()));
+        assert_eq!(desc.bundler_for(smart_address), legacy);
+    }
+
     #[tokio::test]
     async fn a_post_quantum_account_is_not_an_eoa_signer() {
         let desc = post_quantum_test_account(
@@ -2301,6 +2355,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 1,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         let encoded = postcard::to_stdvec(&desc).unwrap();
         let decoded: WalletDescriptor = postcard::from_bytes(&encoded).unwrap();
@@ -2428,6 +2483,7 @@ mod tests {
             // Bogus index larger than accounts.len(); active() must clamp.
             active_index: 99,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         match desc.active() {
             AccountDescriptor::Local { key_bytes, .. } => {
@@ -3008,6 +3064,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         let addrs = desc.addresses();
         assert_eq!(addrs, vec![addr_a, addr_b]);
@@ -3127,6 +3184,7 @@ mod tests {
             safes,
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
     }
 

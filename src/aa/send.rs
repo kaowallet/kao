@@ -295,11 +295,14 @@ pub async fn wait_for_receipt(
     }
 }
 
-async fn code<P: Provider<Ethereum>>(provider: &P, address: Address) -> Result<Bytes, AaError> {
+pub(super) async fn code<P: Provider<Ethereum>>(
+    provider: &P,
+    address: Address,
+) -> Result<Bytes, AaError> {
     provider.get_code_at(address).await.map_err(node_error)
 }
 
-async fn eth_call<P: Provider<Ethereum>>(
+pub(super) async fn eth_call<P: Provider<Ethereum>>(
     provider: &P,
     to: Address,
     data: Bytes,
@@ -310,7 +313,7 @@ async fn eth_call<P: Provider<Ethereum>>(
         .map_err(node_error)
 }
 
-fn node_error(e: impl std::fmt::Display) -> AaError {
+pub(super) fn node_error(e: impl std::fmt::Display) -> AaError {
     AaError::Transport(escape_and_clamp(
         &redact_urls(&e.to_string()),
         MAX_REMOTE_TEXT,

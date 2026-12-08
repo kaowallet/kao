@@ -1,8 +1,14 @@
-//! Settings → Bundler: which ERC-4337 bundler a smart account's operations are sent to.
+//! Settings → Bundler: which ERC-4337 bundler the active smart account's operations go to.
 //!
-//! The pane edits a draft and hands the whole of it back on Save; the dashboard writes it to
-//! settings. Every provider's key is kept, so trying another provider doesn't lose one.
+//! The choice is per account, not system-wide: each smart account keeps its own provider and
+//! keys, stored encrypted in the wallet beside it, so two accounts never have to share a key
+//! that would tie them together at the provider. It is first made as a step of creating the
+//! account (`connect_security_key`), through the same [`BundlerPane::editor`].
+//!
+//! The pane edits a draft and hands the whole of it back on Save; the dashboard stores it with
+//! the account. Every provider's key is kept, so trying another provider doesn't lose one.
 
+use alloy::primitives::Address;
 use iced::border::Radius;
 use iced::widget::{Space, button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -49,6 +55,8 @@ impl Outcome {
 }
 
 pub struct BundlerPane {
+    /// Whose bundler this is, as Settings shows it.
+    scope: Scope,
     provider: BundlerProvider,
     pimlico_key: Zeroizing<String>,
     alchemy_key: Zeroizing<String>,
@@ -56,6 +64,17 @@ pub struct BundlerPane {
     custom_url: Zeroizing<String>,
     /// What is on disk, to tell whether the draft differs.
     saved: BundlerSettings,
+}
+
+/// Whose bundler the pane edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    /// A draft with no account yet: the creation step, and tests of the editor alone.
+    Draft,
+    /// The active smart account's, labeled as the account list labels it.
+    Account { address: Address, label: String },
+    /// The active account isn't a smart account: it has no bundler to choose.
+    NoSmartAccount,
 }
 
 // Not derived: the buffers hold keys.
@@ -68,9 +87,25 @@ impl std::fmt::Debug for BundlerPane {
 }
 
 impl BundlerPane {
+    /// A draft seeded from `saved`, belonging to no account yet.
     pub fn new(saved: BundlerSettings) -> Self {
+        Self::with_scope(Scope::Draft, saved)
+    }
+
+    /// The bundler of the smart account at `address`, shown as `label`.
+    pub fn for_account(address: Address, label: String, saved: BundlerSettings) -> Self {
+        Self::with_scope(Scope::Account { address, label }, saved)
+    }
+
+    /// The pane for an active account that isn't a smart account: it says so, and edits nothing.
+    pub fn no_smart_account() -> Self {
+        Self::with_scope(Scope::NoSmartAccount, BundlerSettings::default())
+    }
+
+    fn with_scope(scope: Scope, saved: BundlerSettings) -> Self {
         let buffer = |v: &Option<String>| Zeroizing::new(v.clone().unwrap_or_default());
         Self {
+            scope,
             provider: saved.provider,
             pimlico_key: buffer(&saved.pimlico_key),
             alchemy_key: buffer(&saved.alchemy_key),
@@ -80,8 +115,19 @@ impl BundlerPane {
         }
     }
 
+    /// The smart account whose bundler this is, when it is one's.
+    pub fn account(&self) -> Option<Address> {
+        match &self.scope {
+            Scope::Account { address, .. } => Some(*address),
+            Scope::Draft | Scope::NoSmartAccount => None,
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Option<Outcome> {
         crate::trace_msg!("bundler_settings", &message);
+        if self.scope == Scope::NoSmartAccount && !matches!(message, Message::Back) {
+            return None;
+        }
         let outcome = match message {
             Message::Back => Some(Outcome::Closed),
             Message::Pick(provider) => {
@@ -134,7 +180,7 @@ impl BundlerPane {
 
     /// The draft as settings. Fields of providers that aren't picked are carried as typed; a
     /// malformed one is dropped by the sanitizing every save goes through.
-    fn draft(&self) -> BundlerSettings {
+    pub fn draft(&self) -> BundlerSettings {
         let value = |buffer: &Zeroizing<String>| {
             let trimmed = buffer.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -151,7 +197,7 @@ impl BundlerPane {
 
     /// What is wrong with the picked provider's own field, if anything. Other providers'
     /// fields don't block a save.
-    fn problem(&self) -> Option<&'static str> {
+    pub fn problem(&self) -> Option<&'static str> {
         match self.key_buffer() {
             Some(key) => {
                 let key = key.trim();
@@ -200,6 +246,56 @@ impl BundlerPane {
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
+        let mut body = column![header, Space::new().height(16)]
+            .spacing(0)
+            .width(Length::Fill);
+        match &self.scope {
+            Scope::NoSmartAccount => {
+                body = body.push(
+                    text(
+                        "A bundler is chosen for each smart account. The active account isn't                          one: it sends its own transactions. Switch to a smart account to see                          or change its bundler.",
+                    )
+                    .size(12)
+                    .color(t.sub),
+                );
+            }
+            scope => {
+                if let Scope::Account { label, .. } = scope {
+                    body = body
+                        .push(
+                            text(format!("For {label} only. Other accounts keep their own."))
+                                .size(12)
+                                .color(t.sub),
+                        )
+                        .push(Space::new().height(12));
+                }
+                let label = if self.dirty() { "Save" } else { "Saved" };
+                let mut save = primary_button(t, label, self.can_save());
+                if self.can_save() {
+                    save = save.on_press(Message::Save);
+                }
+                body = body
+                    .push(self.editor(t))
+                    .push(Space::new().height(16))
+                    .push(save);
+            }
+        }
+
+        iced::widget::scrollable(
+            container(body)
+                .padding(Padding::from([22, 24]))
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .style(move |_, s| kao_scrollable_style(t, s))
+        .into()
+    }
+
+    /// The choice itself: the providers, the picked one's key or URL, and what a bundler sees.
+    /// Enter in the field publishes [`Message::Save`]; a screen embedding the editor reads it as
+    /// its own "go on".
+    pub fn editor(&self, t: KaoTheme) -> Element<'_, Message> {
         let mut providers = column![].spacing(8);
         for provider in BundlerProvider::ALL {
             providers = providers.push(provider_row(t, provider, provider == self.provider));
@@ -224,7 +320,8 @@ impl BundlerPane {
                 let hint = if optional {
                     "Without a key the public endpoint is used: 20 requests a minute."
                 } else {
-                    "From your dashboard at the provider. Stored in settings.toml."
+                    "From your dashboard at the provider. Stored encrypted in your wallet, with this \
+                     account."
                 };
                 column![
                     text_input(placeholder, key.as_str())
@@ -291,34 +388,15 @@ impl BundlerPane {
             ..container::Style::default()
         });
 
-        let label = if self.dirty() { "Save" } else { "Saved" };
-        let mut save = primary_button(t, label, self.can_save());
-        if self.can_save() {
-            save = save.on_press(Message::Save);
-        }
-
-        let body = column![
-            header,
-            Space::new().height(16),
+        column![
             provider_section,
             Space::new().height(12),
             field_section,
             Space::new().height(12),
             privacy,
-            Space::new().height(16),
-            save,
         ]
         .spacing(0)
-        .width(Length::Fill);
-
-        iced::widget::scrollable(
-            container(body)
-                .padding(Padding::from([22, 24]))
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
         .width(Length::Fill)
-        .style(move |_, s| kao_scrollable_style(t, s))
         .into()
     }
 }

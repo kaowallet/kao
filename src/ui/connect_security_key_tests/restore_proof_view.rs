@@ -28,6 +28,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -211,6 +213,7 @@ fn retrying_a_failed_restore_proves_again_and_finishes_restored() {
     assert_hides(&s, "Verify");
 
     press(&mut s, Message::Proved(Ok(())));
+    press(&mut s, Message::ConfirmBundler);
     let Stage::Done {
         address, restored, ..
     } = &s.stage

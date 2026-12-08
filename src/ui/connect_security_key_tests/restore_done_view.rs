@@ -28,6 +28,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -60,6 +62,7 @@ fn at_restored_done(implementation: Implementation) -> ConnectSecurityKeyScreen 
     let mut s = at_choosing(vec![stored(&credential_name(implementation), fork_key())]);
     let _ = s.update(Message::PickAccount(0));
     let (_, outcome) = s.update(Message::Proved(Ok(())));
+    let _ = s.update(Message::ConfirmBundler);
     assert!(outcome.is_none(), "the proof only reaches Done");
     s
 }
@@ -71,6 +74,7 @@ fn at_new_done(implementation: Implementation) -> ConnectSecurityKeyScreen {
     let _ = s.update(Message::Submit);
     let _ = s.update(Message::Created(Ok(fork_key())));
     let (_, outcome) = s.update(Message::Proved(Ok(())));
+    let _ = s.update(Message::ConfirmBundler);
     assert!(outcome.is_none(), "the proof only reaches Done");
     s
 }
@@ -273,6 +277,7 @@ fn clicking_continue_hands_over_the_picked_restored_account() {
 
     let _ = s.update(Message::PickAccount(0));
     let (_, outcome) = s.update(Message::Proved(Ok(())));
+    let _ = s.update(Message::ConfirmBundler);
     assert!(outcome.is_none());
 
     let messages = {
@@ -287,7 +292,7 @@ fn clicking_continue_hands_over_the_picked_restored_account() {
     );
 
     let outcome = apply(&mut s, messages);
-    let Some(Outcome::SetupComplete { account }) = outcome else {
+    let Some(Outcome::SetupComplete { account, .. }) = outcome else {
         panic!("Continue must hand over the restored account");
     };
     let AccountDescriptor::SecurityKey {
@@ -343,7 +348,7 @@ fn enter_finishes_a_restored_done_but_does_nothing_earlier() {
     let mut done = at_restored_done(Implementation::Kernel);
     let (wanted, _, _) = done_details(&done);
     let (_, outcome) = done.update(enter());
-    let Some(Outcome::SetupComplete { account }) = outcome else {
+    let Some(Outcome::SetupComplete { account, .. }) = outcome else {
         panic!("Enter must finish a restored Done");
     };
     assert_eq!(wallet::account_address(&account), Some(wanted));

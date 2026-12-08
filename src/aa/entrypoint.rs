@@ -87,13 +87,6 @@ pub fn decode_nonce(ret: &[u8]) -> Result<U256, AaError> {
 
 /// Calldata for `getSenderAddress(initCode)`, which answers through a revert: see
 /// [`decode_sender_address`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing yet asks the chain's factory to confirm a new account's address"
-    )
-)]
 pub fn get_sender_address_call(init_code: Bytes) -> Bytes {
     IEntryPoint::getSenderAddressCall {
         initCode: init_code,
@@ -107,13 +100,6 @@ pub fn get_sender_address_call(init_code: Bytes) -> Bytes {
 /// The `EntryPoint` runs the factory and always reverts with `SenderAddressResult(address)`, so
 /// asking never deploys anything. This is how an account gets an address it can receive funds
 /// at before it exists on-chain. A zero address means the factory call itself failed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing yet asks the chain's factory to confirm a new account's address"
-    )
-)]
 pub fn decode_sender_address(revert_data: &[u8]) -> Result<Address, AaError> {
     let sender = IEntryPoint::SenderAddressResult::abi_decode_validate(revert_data)
         .map_err(|e| AaError::Decode(format!("getSenderAddress did not return an address: {e}")))?
@@ -124,6 +110,14 @@ pub fn decode_sender_address(revert_data: &[u8]) -> Result<Address, AaError> {
         ));
     }
     Ok(sender)
+}
+
+/// Whether `getSenderAddress` answered with the zero address: the `EntryPoint` ran the factory
+/// and the factory call failed, so no account can be created from that `initCode` (a validator
+/// that refuses its install data, a factory that isn't the one the account was built for).
+pub fn factory_refused(revert_data: &[u8]) -> bool {
+    IEntryPoint::SenderAddressResult::abi_decode_validate(revert_data)
+        .is_ok_and(|r| r.sender.is_zero())
 }
 
 /// Calldata for `balanceOf(account)`: the account's deposit held by the `EntryPoint`, which gas

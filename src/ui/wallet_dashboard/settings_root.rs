@@ -29,7 +29,7 @@ const SETTINGS_ROWS: &[(&str, &str, &str)] = &[
     (
         "Bundler",
         "(^_^)/",
-        "Smart-account operations · provider · API key",
+        "Per smart account · provider · API key",
     ),
     ("Appearance", "(｡◕‿◕｡)", "Theme · palette"),
 ];
@@ -220,7 +220,7 @@ mod tests {
     /// carries its own kaomoji and subtitle, maps to the Bundler pane, and renders both lines.
     #[test]
     fn bundler_row_sits_between_connection_history_and_appearance() {
-        const SUBTITLE: &str = "Smart-account operations · provider · API key";
+        const SUBTITLE: &str = "Per smart account · provider · API key";
 
         let labels = SETTINGS_ROWS
             .iter()
@@ -269,7 +269,7 @@ mod tests {
     /// of the card's button, so either hit publishes `OpenBundlerSettings` and nothing else.
     #[test]
     fn clicking_the_bundler_row_opens_only_the_bundler_pane() {
-        const SUBTITLE: &str = "Smart-account operations · provider · API key";
+        const SUBTITLE: &str = "Per smart account · provider · API key";
         let expected = format!("{:?}", Message::OpenBundlerSettings);
 
         let mut ui = simulator(view(theme()));

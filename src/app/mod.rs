@@ -309,6 +309,10 @@ pub struct App {
     /// nothing has saved it yet. Saved by the Safe-refresh completion, or
     /// by any earlier `persist_wallet`.
     safes_dirty: bool,
+    /// The bundler that used to be one system-wide setting was copied to the smart accounts
+    /// that had none at this unlock: once a wallet save carrying them lands, the old global
+    /// copy (plaintext, in `settings.toml`) is cleared.
+    bundler_adopted: bool,
     /// Where the WalletConnect runtime lives (sessions, request queue,
     /// answers). App-owned so it outlives every dashboard rebuild; each
     /// dashboard gets a clone (`set_wc_slot`). Empty until the user presses
@@ -513,6 +517,7 @@ impl App {
                 pending_add_signer: Vec::new(),
                 db: DbGate::default(),
                 safes_dirty: false,
+                bundler_adopted: false,
                 wc_slot,
                 vault,
                 closing: false,
@@ -545,6 +550,7 @@ impl App {
                 pending_add_signer: Vec::new(),
                 db: DbGate::default(),
                 safes_dirty: false,
+                bundler_adopted: false,
                 wc_slot: WcSlot::with_vault(vault.clone()),
                 vault,
                 closing: false,
@@ -593,6 +599,18 @@ impl App {
         account: AccountDescriptor,
         signer: KaoSigner,
     ) -> iced::Task<Message> {
+        self.save_account_with_bundler(account, signer, None)
+    }
+
+    /// [`Self::save_account_and_enter_dashboard`], storing `bundler` as a new smart account's
+    /// own in the same save.
+    fn save_account_with_bundler(
+        &mut self,
+        account: AccountDescriptor,
+        signer: KaoSigner,
+        bundler: Option<crate::aa::provider::BundlerSettings>,
+    ) -> iced::Task<Message> {
+        let new_address = wallet::account_address(&account);
         if self.passphrase.is_none() {
             return iced::Task::perform(
                 async { "missing passphrase; cannot save wallet".to_string() },
@@ -608,7 +626,6 @@ impl App {
                         Message::WalletError,
                     );
                 };
-                let new_address = wallet::account_address(&account);
                 if let Some(addr) = new_address
                     && wallet.contains_address(addr)
                 {
@@ -627,6 +644,10 @@ impl App {
             }
             Some(SetupContext::FreshWallet) | None => WalletDescriptor::single(account),
         };
+        let mut descriptor = descriptor;
+        if let (Some(bundler), Some(address)) = (bundler, new_address) {
+            descriptor.set_bundler(address, bundler);
+        }
 
         debug!(
             accounts = descriptor.accounts.len(),
@@ -782,12 +803,17 @@ impl App {
         signer: KaoSigner,
         initial_nav: Option<crate::ui::wallet_dashboard::Nav>,
     ) -> iced::Task<Message> {
-        let (accounts, safes, active_index) = match &self.wallet {
-            Some(w) => (w.accounts.clone(), w.safes.clone(), w.active_index),
-            None => (Vec::new(), Vec::new(), 0),
+        let (accounts, safes, active_index, bundlers) = match &self.wallet {
+            Some(w) => (
+                w.accounts.clone(),
+                w.safes.clone(),
+                w.active_index,
+                w.bundlers.clone(),
+            ),
+            None => (Vec::new(), Vec::new(), 0, Default::default()),
         };
         let started = std::time::Instant::now();
-        let screen = WalletScreen::new(
+        let mut screen = WalletScreen::new(
             signer,
             accounts.clone(),
             safes,
@@ -797,6 +823,7 @@ impl App {
             self.contacts.clone(),
             initial_nav,
         );
+        screen.set_bundlers(bundlers);
         let address = screen.address_for_log();
         let verify_task = screen
             .refresh_verification_task()
@@ -1406,6 +1433,28 @@ impl App {
     /// pencil in Safe mode, or Settings → Safes). Same shape as
     /// `set_safe_service_url`; the dashboard already mirrored the name, and
     /// the push re-syncs it with what will persist.
+    /// Store a smart account's bundler, from Settings → Bundler, and persist.
+    fn set_account_bundler(
+        &mut self,
+        address: alloy::primitives::Address,
+        settings: crate::aa::provider::BundlerSettings,
+    ) -> iced::Task<Message> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            warn!("set_account_bundler: no wallet loaded");
+            return iced::Task::none();
+        };
+        if !wallet
+            .accounts
+            .iter()
+            .any(|a| a.is_smart_account() && wallet::account_address(a) == Some(address))
+        {
+            warn!("set_account_bundler: not a smart account in this wallet");
+            return iced::Task::none();
+        }
+        wallet.set_bundler(address, settings);
+        self.persist_wallet("account bundler")
+    }
+
     fn rename_safe(&mut self, address: [u8; 20], name: Option<String>) -> iced::Task<Message> {
         let Some(wallet) = self.wallet.as_mut() else {
             warn!("rename_safe: no wallet loaded");
@@ -1731,14 +1780,20 @@ impl App {
     /// watched address is, and never offered as a Safe owner (the picker
     /// that leads here hides the option inside the add-signer flow; this
     /// refuses anyway, so a parked Safe onboarding can't be handed one).
-    fn save_security_key_account(&mut self, account: AccountDescriptor) -> iced::Task<Message> {
+    fn save_security_key_account(
+        &mut self,
+        account: AccountDescriptor,
+        bundler: crate::aa::provider::BundlerSettings,
+    ) -> iced::Task<Message> {
         if !self.pending_add_signer.is_empty() {
             return iced::Task::done(Message::WalletError(
                 "a security-key account can't be a Safe signer".to_string(),
             ));
         }
         match wallet::account_address(&account) {
-            Some(addr) => self.save_account_and_enter_dashboard(account, KaoSigner::ViewOnly(addr)),
+            Some(addr) => {
+                self.save_account_with_bundler(account, KaoSigner::ViewOnly(addr), Some(bundler))
+            }
             None => iced::Task::done(Message::WalletError(
                 "security-key account has no address".to_string(),
             )),
@@ -2005,11 +2060,27 @@ impl App {
                 true
             }
         };
+        // The bundler used to be one setting for every account. Its smart accounts take it as
+        // their own; the global copy goes once that is on disk (`WalletSaved`).
+        let legacy_bundler = crate::settings::bundler();
+        let adopt_bundler = legacy_bundler != crate::aa::provider::BundlerSettings::default();
+        let bundler_changed = adopt_bundler && descriptor.adopt_legacy_bundler(&legacy_bundler);
+        if adopt_bundler && !bundler_changed {
+            // Nothing to carry over (no smart account lacks one): nothing to wait for.
+            crate::settings::set_bundler(crate::aa::provider::BundlerSettings::default());
+        }
+        self.bundler_adopted = bundler_changed;
         self.wallet = Some(descriptor);
         // Enter first: its one synchronous pool-seed read must run before
         // the gated contacts load below opens the file.
         let enter = self.enter_active_from_wallet(None);
         let load_contacts = self.start_contacts_load();
+        let adopt = if bundler_changed {
+            info!("unlock: smart accounts take the system-wide bundler as their own");
+            self.persist_wallet("adopt the system-wide bundler")
+        } else {
+            iced::Task::none()
+        };
         // Queued behind the contacts load; it lands as `WalletSaved` with
         // the minted key, which the vault adopts.
         let mint = if mint_key {
@@ -2036,7 +2107,7 @@ impl App {
             }
             _ => iced::Task::none(),
         };
-        iced::Task::batch(vec![enter, load_contacts, mint, refresh_safes])
+        iced::Task::batch(vec![enter, load_contacts, adopt, mint, refresh_safes])
     }
 
     /// The create-password screen; `acquire` takes the instance lock before a new wallet's
@@ -2267,6 +2338,7 @@ impl App {
                     }
                     Some(SelectHardwareWalletOutcome::SecurityKey) => {
                         let (screen, task) = ConnectSecurityKeyScreen::new();
+                        let screen = screen.with_network(self.network.clone());
                         self.screen = Screen::ConnectSecurityKey(screen);
                         task.map(Message::ConnectSecurityKey)
                     }
@@ -2566,8 +2638,8 @@ impl App {
                 };
                 let (cmd, outcome) = screen.update(msg);
                 match outcome {
-                    Some(ConnectSecurityKeyOutcome::SetupComplete { account }) => {
-                        self.save_security_key_account(account)
+                    Some(ConnectSecurityKeyOutcome::SetupComplete { account, bundler }) => {
+                        self.save_security_key_account(account, *bundler)
                     }
                     Some(ConnectSecurityKeyOutcome::Back) => {
                         self.screen = Screen::SelectHardwareWallet(
@@ -2640,6 +2712,10 @@ impl App {
                         let save = self.set_safe_service_url(address, chain_id, url);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
                     }
+                    Some(WalletDashboardOutcome::SetBundler { address, settings }) => {
+                        let save = self.set_account_bundler(address, settings);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
+                    }
                     Some(WalletDashboardOutcome::RenameSafe { address, name }) => {
                         let save = self.rename_safe(address, name);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
@@ -2694,6 +2770,11 @@ impl App {
                 // made while that save ran, one save of the latest wallet
                 // covers them all.
                 let next = self.db_op_landed(DbOp::WalletSave);
+                if result.is_ok() && std::mem::take(&mut self.bundler_adopted) {
+                    // The accounts' own copies are on disk: the plaintext global one can go.
+                    info!("wallet saved: clearing the system-wide bundler setting");
+                    crate::settings::set_bundler(crate::aa::provider::BundlerSettings::default());
+                }
                 let e = match result {
                     Ok(None) => {
                         // The descriptor is on disk; the key row couldn't be
@@ -3218,6 +3299,7 @@ mod tests {
             pending_add_signer: Vec::new(),
             db: DbGate::default(),
             safes_dirty: false,
+            bundler_adopted: false,
             wc_slot: WcSlot::with_vault(vault.clone()),
             vault,
             closing: false,
@@ -3270,6 +3352,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.switch_account(1);
         assert_eq!(app.wallet.as_ref().unwrap().active_index, 1);
@@ -3401,6 +3484,55 @@ mod tests {
         app
     }
 
+    /// Settings → Bundler stores the bundler with that smart account and saves; an address
+    /// that isn't one of the wallet's smart accounts changes nothing.
+    #[test]
+    fn a_saved_bundler_is_stored_with_its_smart_account_only() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = wallet::account_address(&smart).unwrap();
+        let (_, local) = local_signer_and_account(1);
+        let local_address = wallet::account_address(&local).unwrap();
+        let mut app = unlocked_app(wallet_of(vec![smart, local], Vec::new()));
+        let settings = BundlerSettings {
+            provider: BundlerProvider::Candide,
+            candide_key: Some("cand_abcdef0123456789".into()),
+            ..BundlerSettings::default()
+        };
+
+        let _ = app.set_account_bundler(local_address, settings.clone());
+        assert!(app.wallet.as_ref().unwrap().bundlers.is_empty());
+        assert!(app.db.running.is_none(), "nothing to save");
+
+        let _ = app.set_account_bundler(smart_address, settings.clone());
+        let w = app.wallet.as_ref().unwrap();
+        assert_eq!(w.bundler_for(smart_address), settings);
+        assert_eq!(w.bundlers.len(), 1);
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    /// A new security-key account is saved with the bundler its creation step chose, in the
+    /// same save.
+    #[test]
+    fn a_new_security_key_account_is_saved_with_its_bundler() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let (_, local) = local_signer_and_account(1);
+        let mut app = unlocked_app(wallet_of(vec![local], Vec::new()));
+        app.setup_context = Some(SetupContext::AddAccount);
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = wallet::account_address(&smart).unwrap();
+        let settings = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            custom_url: Some("https://bundler.example/{chain_id}".into()),
+            ..BundlerSettings::default()
+        };
+        let _ = app.save_security_key_account(smart, settings.clone());
+        let w = app.wallet.as_ref().unwrap();
+        assert_eq!(w.accounts.len(), 2);
+        assert_eq!(w.bundler_for(smart_address), settings);
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
     fn wallet_of(
         accounts: Vec<AccountDescriptor>,
         safes: Vec<wallet::SafeDescriptor>,
@@ -3410,6 +3542,7 @@ mod tests {
             safes,
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
     }
 
@@ -4334,6 +4467,7 @@ mod tests {
             ],
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_dashboard(live, Some(Nav::Settings));
         dashboard_mut(&mut app).open_accounts_settings();
@@ -4376,6 +4510,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 1,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_active_from_wallet(Some(Nav::Settings));
         dashboard_mut(&mut app).open_accounts_settings();
@@ -4510,6 +4645,7 @@ mod tests {
             )],
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_dashboard(live, Some(Nav::Settings));
         dashboard_mut(&mut app).test_enter_safe_mode(0);

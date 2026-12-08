@@ -35,6 +35,8 @@ fn screen() -> ConnectSecurityKeyScreen {
     ConnectSecurityKeyScreen {
         stage: Stage::Looking,
         scanning: true,
+        network: None,
+        checks: None,
     }
 }
 
@@ -62,7 +64,7 @@ fn any_form(s: &ConnectSecurityKeyScreen) -> &Form {
         | Stage::Choosing { form, .. }
         | Stage::Proving { form, .. }
         | Stage::ProofFailed { form, .. } => form,
-        Stage::Looking | Stage::Picking(_) | Stage::Done { .. } => {
+        Stage::Looking | Stage::Picking(_) | Stage::Bundler { .. } | Stage::Done { .. } => {
             panic!("no form in stage {}", s.stage.name())
         }
     }
@@ -280,6 +282,7 @@ fn picking_outside_the_choosing_list_is_ignored() {
 
     // Once the account is done.
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
     let before = done(&s);
     let (_, outcome) = s.update(Message::PickAccount(0));
     assert!(outcome.is_none());
@@ -299,6 +302,7 @@ fn a_picked_account_is_rebuilt_as_the_candidates_security_key_account() {
     s.update(Message::PickAccount(0));
     assert_eq!(proving(&s).0.implementation, Implementation::Nexus);
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
 
     let (address, implementation, restored) = done(&s);
     assert!(restored);
@@ -315,7 +319,7 @@ fn a_picked_account_is_rebuilt_as_the_candidates_security_key_account() {
     );
 
     let (_, outcome) = s.update(Message::Continue);
-    let Some(Outcome::SetupComplete { account }) = outcome else {
+    let Some(Outcome::SetupComplete { account, .. }) = outcome else {
         panic!("expected the rebuilt account");
     };
     assert_eq!(
@@ -351,12 +355,13 @@ fn a_failed_proof_keeps_the_restore_intent_and_retry_reaches_the_same_account() 
     assert_eq!(key, &wanted.key);
 
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
     let (address, implementation, restored) = done(&s);
     assert!(restored, "a retry that succeeds still adds back");
     assert_eq!(implementation, wanted.implementation);
     assert_eq!(address, wanted.address);
     let (_, outcome) = s.update(Message::Continue);
-    let Some(Outcome::SetupComplete { account }) = outcome else {
+    let Some(Outcome::SetupComplete { account, .. }) = outcome else {
         panic!("expected the restored account");
     };
     assert_eq!(
@@ -386,6 +391,7 @@ fn an_unrecognized_stored_name_offered_under_nexus_restores_nexus_not_kernel() {
     s.update(Message::PickAccount(index));
     assert_eq!(proving(&s).0.implementation, Implementation::Nexus);
     s.update(Message::Proved(Ok(())));
+    s.update(Message::ConfirmBundler);
 
     let (address, implementation, restored) = done(&s);
     assert!(restored);
@@ -400,7 +406,7 @@ fn an_unrecognized_stored_name_offered_under_nexus_restores_nexus_not_kernel() {
     );
 
     let (_, outcome) = s.update(Message::Continue);
-    let Some(Outcome::SetupComplete { account }) = outcome else {
+    let Some(Outcome::SetupComplete { account, .. }) = outcome else {
         panic!("expected the restored account");
     };
     assert_eq!(
@@ -433,6 +439,7 @@ fn two_candidates_on_one_key_restore_each_implementations_address() {
         s.update(Message::PickAccount(index));
         assert_eq!(proving(&s).0.implementation, implementation);
         s.update(Message::Proved(Ok(())));
+        s.update(Message::ConfirmBundler);
 
         let (address, got_implementation, restored_flag) = done(&s);
         assert!(restored_flag);
@@ -440,7 +447,7 @@ fn two_candidates_on_one_key_restore_each_implementations_address() {
         assert_eq!(address, wanted.address);
 
         let (_, outcome) = s.update(Message::Continue);
-        let Some(Outcome::SetupComplete { account }) = outcome else {
+        let Some(Outcome::SetupComplete { account, .. }) = outcome else {
             panic!("expected the restored {implementation:?} account");
         };
         assert_eq!(

@@ -1486,7 +1486,9 @@ pub fn walletconnect_project_id() -> Option<String> {
         .clone()
 }
 
-/// The user's ERC-4337 bundler choice.
+/// The ERC-4337 bundler setting from before bundlers were per account. Read once at unlock, to
+/// give smart accounts without one their old choice (`WalletDescriptor::adopt_legacy_bundler`),
+/// then cleared. Each account's own lives in the wallet.
 pub fn bundler() -> BundlerSettings {
     ensure()
         .lock()

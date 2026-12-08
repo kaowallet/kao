@@ -1711,6 +1711,21 @@ pub fn post_quantum_account_from_phrase(
     post_quantum_account(implementation, 0, &secret).map_err(|e| e.to_string())
 }
 
+/// A post-quantum account from a fixed seed, under a stand-in validator: Kao's own validators
+/// aren't deployed yet.
+#[cfg(test)]
+pub(crate) fn post_quantum_test_account(
+    implementation: crate::aa::account::Implementation,
+    verifier: crate::aa::pq::Verifier,
+) -> AccountDescriptor {
+    let secret = crate::aa::pq::PqSecret::from_seed(verifier, Zeroizing::new([7u8; 32]));
+    let owner = crate::aa::owner::PqOwner::new(
+        secret.public_key(),
+        alloy::primitives::address!("0x000000000000000000000000000000000000Ba5e"),
+    );
+    post_quantum_account_with(implementation, 0, &secret, owner.into()).unwrap()
+}
+
 /// The post-quantum key number 0 of `phrase` under `verifier`.
 fn post_quantum_secret_from_phrase(
     phrase: &str,
@@ -1942,20 +1957,6 @@ mod tests {
         // variant 4, name None (0), then the implementation's own number.
         assert_eq!(kernel[..3], [4, 0, 0]);
         assert_eq!(nexus[..3], [4, 0, 1]);
-    }
-
-    /// A post-quantum account from a fixed seed, under a stand-in validator: Kao's own
-    /// validators aren't deployed yet.
-    fn post_quantum_test_account(
-        implementation: crate::aa::account::Implementation,
-        verifier: crate::aa::pq::Verifier,
-    ) -> AccountDescriptor {
-        let secret = crate::aa::pq::PqSecret::from_seed(verifier, Zeroizing::new([7u8; 32]));
-        let owner = crate::aa::owner::PqOwner::new(
-            secret.public_key(),
-            alloy::primitives::address!("0x000000000000000000000000000000000000Ba5e"),
-        );
-        post_quantum_account_with(implementation, 0, &secret, owner.into()).unwrap()
     }
 
     #[test]

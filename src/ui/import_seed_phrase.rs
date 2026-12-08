@@ -111,6 +111,18 @@ impl ImportSeedPhraseScreen {
         }
     }
 
+    /// The post-quantum verifier chosen, if the toggle is on.
+    #[cfg(test)]
+    pub fn post_quantum(&self) -> Option<Verifier> {
+        self.post_quantum.chosen()
+    }
+
+    /// Restore the toggle as it was left, coming back from the step after this one.
+    pub fn with_post_quantum(mut self, choice: Option<Verifier>) -> Self {
+        self.post_quantum = PostQuantumChoice::from_chosen(choice);
+        self
+    }
+
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Outcome>) {
         crate::trace_msg!("import_seed", &message);
         let choice_before = self.post_quantum.chosen();

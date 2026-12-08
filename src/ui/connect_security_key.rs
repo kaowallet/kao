@@ -38,8 +38,8 @@ use crate::ui::address_check::{self, AddressChecks};
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
     auth_background, auth_card, black, bold, caution_color, error_text, hint_pill, kao_hero,
-    kao_scrollable_style, link_button, mono, mono_bold, primary_button, screen_subtitle,
-    screen_title, secondary_button, text_input_style, vspace,
+    link_button, mono, mono_bold, primary_button, screen_subtitle, screen_title, secondary_button,
+    text_input_style, vspace,
 };
 use crate::ui::wallet_dashboard::bundler_settings::{self, BundlerPane};
 use crate::wallet::{self, AccountDescriptor};
@@ -721,7 +721,16 @@ impl ConnectSecurityKeyScreen {
             Stage::ProofFailed { message, form, .. } => {
                 (proof_failed_body(t, message, form.restoring), true)
             }
-            Stage::Bundler { pane, restored, .. } => (bundler_body(t, pane, *restored), false),
+            Stage::Bundler { pane, restored, .. } => (
+                crate::ui::choose_bundler::step_view(
+                    t,
+                    pane,
+                    *restored,
+                    Message::Bundler,
+                    Message::ConfirmBundler,
+                ),
+                false,
+            ),
             Stage::Done {
                 address,
                 implementation,
@@ -1366,45 +1375,6 @@ fn proof_failed_body<'a>(t: KaoTheme, message: &'a str, restoring: bool) -> Elem
     .width(Length::Fill)
     .align_x(Alignment::Center)
     .into()
-}
-
-/// Where the new account's operations go: the bundler editor, Pimlico picked.
-fn bundler_body<'a>(t: KaoTheme, pane: &'a BundlerPane, restored: bool) -> Element<'a, Message> {
-    let ready = pane.problem().is_none();
-    let mut go = primary_button(t, "Continue", ready);
-    if ready {
-        go = go.on_press(Message::ConfirmBundler);
-    }
-    let body = column![
-        kao_hero(t, "(^_^)/", 44.0),
-        vspace(10),
-        screen_title(t, "Choose a bundler"),
-        vspace(6),
-        screen_subtitle(
-            t,
-            if restored {
-                "Where this account's transactions are sent. Only this account uses it."
-            } else {
-                "A smart account's transactions go through a bundler. This one is for this \
-                 account only; change it later in Settings → Bundler."
-            },
-        ),
-        vspace(16),
-        pane.editor(t).map(Message::Bundler),
-        vspace(16),
-        go,
-    ]
-    .width(Length::Fill)
-    .align_x(Alignment::Center);
-    // Room on the right for the scrollbar, so it never sits over the text.
-    let body = container(body).padding(Padding {
-        right: 14.0,
-        ..Padding::ZERO
-    });
-    iced::widget::scrollable(body)
-        .height(Length::Fixed(560.0))
-        .style(move |_, status| kao_scrollable_style(t, status))
-        .into()
 }
 
 /// A chain says the account's address is wrong: no address, why, and the way out.

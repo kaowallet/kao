@@ -137,3 +137,32 @@ fn receive_asks_nothing_for_an_account_that_isnt_a_smart_account() {
     assert_eq!(task.units(), 0);
     assert!(!screen.address_checks.contains_key(&address));
 }
+
+/// Saving the "most private" preset in Settings → Network takes the keys off this account's
+/// bundler and asks the App to do the same in the wallet. Closing without saving changes nothing.
+#[test]
+fn saving_the_most_private_preset_drops_bundler_keys() {
+    use crate::ui::network_setup::Message as Wizard;
+    let (mut screen, address) = screen_on(test_support::security_key_account());
+    let keyed = BundlerSettings {
+        provider: BundlerProvider::Alchemy,
+        alchemy_key: Some("alch_abcdef0123456789".into()),
+        ..BundlerSettings::default()
+    };
+    screen.set_bundlers([(address, keyed.clone())].into_iter().collect());
+
+    let _ = screen.update(Message::OpenNetworksSettings);
+    let _ = screen.update(Message::NetworkWizard(Wizard::MostPrivatePreset));
+    let (_, outcome) = screen.update(Message::NetworkWizard(Wizard::Back));
+    assert!(outcome.is_none(), "closed without saving: {outcome:?}");
+    assert_eq!(screen.bundler_for(address), keyed);
+
+    let _ = screen.update(Message::OpenNetworksSettings);
+    let _ = screen.update(Message::NetworkWizard(Wizard::MostPrivatePreset));
+    let (_, outcome) = screen.update(Message::NetworkWizard(Wizard::Save));
+    assert!(
+        matches!(outcome, Some(Outcome::DropBundlerKeys)),
+        "{outcome:?}"
+    );
+    assert_eq!(screen.bundler_for(address), BundlerSettings::default());
+}

@@ -1498,6 +1498,19 @@ impl App {
         self.persist_wallet("account bundler")
     }
 
+    /// The "most private" preset: every smart account's bundler loses its API keys. Saved only
+    /// if one had any.
+    fn drop_bundler_keys(&mut self) -> iced::Task<Message> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            warn!("drop_bundler_keys: no wallet loaded");
+            return iced::Task::none();
+        };
+        if !wallet.drop_bundler_keys() {
+            return iced::Task::none();
+        }
+        self.persist_wallet("drop bundler keys")
+    }
+
     fn rename_safe(&mut self, address: [u8; 20], name: Option<String>) -> iced::Task<Message> {
         let Some(wallet) = self.wallet.as_mut() else {
             warn!("rename_safe: no wallet loaded");
@@ -2778,6 +2791,10 @@ impl App {
                         let save = self.set_safe_service_url(address, chain_id, url);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
                     }
+                    Some(WalletDashboardOutcome::DropBundlerKeys) => {
+                        let save = self.drop_bundler_keys();
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
+                    }
                     Some(WalletDashboardOutcome::SetBundler { address, settings }) => {
                         let save = self.set_account_bundler(address, settings);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
@@ -3598,6 +3615,33 @@ mod tests {
         let w = app.wallet.as_ref().unwrap();
         assert_eq!(w.accounts.len(), 2);
         assert_eq!(w.bundler_for(smart_address), settings);
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    /// The preset's save takes the keys off every smart account's bundler and persists; with no
+    /// keys anywhere there's nothing to save.
+    #[test]
+    fn the_most_private_preset_drops_every_bundler_key() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let address = wallet::account_address(&smart).unwrap();
+        let mut app = unlocked_app(wallet_of(vec![smart], Vec::new()));
+        let _ = app.drop_bundler_keys();
+        assert!(app.db.running.is_none(), "nothing to drop");
+
+        app.wallet.as_mut().unwrap().set_bundler(
+            address,
+            BundlerSettings {
+                provider: BundlerProvider::Candide,
+                candide_key: Some("cand_abcdef0123456789".into()),
+                ..BundlerSettings::default()
+            },
+        );
+        let _ = app.drop_bundler_keys();
+        assert_eq!(
+            app.wallet.as_ref().unwrap().bundler_for(address),
+            BundlerSettings::default()
+        );
         assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
     }
 

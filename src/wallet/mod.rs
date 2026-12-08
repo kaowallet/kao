@@ -378,6 +378,22 @@ impl WalletDescriptor {
         self.bundlers.insert(address, settings.sanitized());
     }
 
+    /// Every smart account's bundler with its keys dropped ([`BundlerSettings::without_keys`]),
+    /// for the "most private" preset. Whether anything changed.
+    ///
+    /// [`BundlerSettings::without_keys`]: crate::aa::provider::BundlerSettings::without_keys
+    pub fn drop_bundler_keys(&mut self) -> bool {
+        let mut changed = false;
+        for settings in self.bundlers.values_mut() {
+            let private = settings.clone().without_keys();
+            if private != *settings {
+                *settings = private;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn active(&self) -> &AccountDescriptor {
         &self.accounts[self.active_index.min(self.accounts.len().saturating_sub(1))]
     }

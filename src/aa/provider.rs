@@ -139,6 +139,24 @@ impl BundlerSettings {
         self
     }
 
+    /// The most private setting that needs neither an API key nor a server of one's own:
+    /// Pimlico's public endpoint. Every key is dropped, since a key ties each operation to an
+    /// account at the provider. A custom URL is kept as it is, along with the choice of it:
+    /// it may well be self-hosted, which is more private still.
+    pub fn without_keys(self) -> Self {
+        let provider = match self.provider {
+            BundlerProvider::Custom => BundlerProvider::Custom,
+            _ => BundlerProvider::Pimlico,
+        };
+        Self {
+            provider,
+            pimlico_key: None,
+            alchemy_key: None,
+            candide_key: None,
+            custom_url: self.custom_url,
+        }
+    }
+
     /// Why the chosen provider can't be used as configured, in words for the settings pane.
     /// `None` means [`Self::endpoint`] will produce a URL (for a chain the provider serves).
     pub fn problem(&self) -> Option<&'static str> {
@@ -248,6 +266,35 @@ pub fn valid_custom_url(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_keys_is_keyless_pimlico_unless_a_custom_url_was_chosen() {
+        let keyed = BundlerSettings {
+            provider: BundlerProvider::Alchemy,
+            pimlico_key: Some("pim_abcdef0123456789".into()),
+            alchemy_key: Some("alch_abcdef0123456789".into()),
+            candide_key: Some("cand_abcdef0123456789".into()),
+            custom_url: Some("http://127.0.0.1:4337".into()),
+        };
+        let private = keyed.clone().without_keys();
+        assert_eq!(private.provider, BundlerProvider::Pimlico);
+        assert_eq!(private.problem(), None, "usable as it is");
+        assert!(private.pimlico_key.is_none() && private.alchemy_key.is_none());
+        assert!(private.candide_key.is_none());
+
+        let own = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            ..keyed
+        }
+        .without_keys();
+        assert_eq!(own.provider, BundlerProvider::Custom);
+        assert_eq!(own.custom_url.as_deref(), Some("http://127.0.0.1:4337"));
+        assert!(own.pimlico_key.is_none() && own.alchemy_key.is_none());
+        assert_eq!(
+            BundlerSettings::default().without_keys(),
+            BundlerSettings::default()
+        );
+    }
 
     fn with(provider: BundlerProvider) -> BundlerSettings {
         BundlerSettings {

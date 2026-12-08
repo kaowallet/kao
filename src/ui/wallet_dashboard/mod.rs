@@ -799,6 +799,10 @@ pub enum Outcome {
         address: Address,
         settings: crate::aa::provider::BundlerSettings,
     },
+    /// The "most private" preset was saved in Settings → Network: every smart account's bundler
+    /// drops its API keys (keyless Pimlico, or a custom URL kept). The dashboard has already
+    /// mirrored it; the App applies it to the wallet and persists.
+    DropBundlerKeys,
     /// User renamed a Safe — from the header in Safe mode or in Settings →
     /// Safes. Applies to every chain `address` is saved on; `None` clears
     /// back to the "Safe N" default. The dashboard has already mirrored
@@ -874,6 +878,7 @@ impl Outcome {
             Outcome::NeedsHardwareReconnect { .. } => "NeedsHardwareReconnect",
             Outcome::SetSafeServiceUrl { .. } => "SetSafeServiceUrl",
             Outcome::SetBundler { .. } => "SetBundler",
+            Outcome::DropBundlerKeys => "DropBundlerKeys",
             Outcome::RenameSafe { .. } => "RenameSafe",
             Outcome::RemoveSafe { .. } => "RemoveSafe",
             Outcome::RenameAccount { .. } => "RenameAccount",
@@ -8865,6 +8870,7 @@ impl WalletScreen {
                     return (Task::none(), None);
                 };
                 let (task, outcome) = p.update(child_msg);
+                let drop_bundler_keys = p.drops_bundler_keys();
                 let task = task.map(Message::NetworkWizard);
                 match outcome {
                     Some(
@@ -8907,6 +8913,14 @@ impl WalletScreen {
                         } else {
                             Task::done(Message::RefreshPortfolio)
                         };
+                        // Saved with the preset: bundler keys go too (they're the wallet's).
+                        let applied = matches!(outcome, network_setup::Outcome::Completed);
+                        if applied && drop_bundler_keys {
+                            for settings in self.bundlers.values_mut() {
+                                *settings = settings.clone().without_keys();
+                            }
+                            return (Task::batch([task, refresh]), Some(Outcome::DropBundlerKeys));
+                        }
                         return (Task::batch([task, refresh]), None);
                     }
                     None => return (task, None),

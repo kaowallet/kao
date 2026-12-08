@@ -35,6 +35,11 @@ const RPC_KEY_INPUT_ID: &str = "nw_rpc_key_input";
 const CUSTOM_RPC_URL_INPUT_ID: &str = "nw_custom_rpc_url_input";
 const API_KEY_INPUT_ID: &str = "nw_api_key_input";
 const SAFE_API_KEY_INPUT_ID: &str = "nw_safe_api_key_input";
+
+/// On Review, after the "most private" preset in Settings.
+const BUNDLER_KEYS_NOTE: &str = "Smart accounts: each one sending through a bundler with an API \
+     key moves to Pimlico without one. Accounts on a custom bundler URL keep it, in case it's \
+     self-hosted.";
 const KAO_SERVER_INPUT_ID: &str = "nw_kao_server_input";
 const BLOCKSCOUT_URL_INPUT_ID: &str = "nw_blockscout_url_input";
 const BLOCKSCOUT_KEY_INPUT_ID: &str = "nw_blockscout_key_input";
@@ -415,6 +420,9 @@ pub struct NetworkSetupScreen {
     checkpoint_fetching: bool,
     /// The Review step's post-quantum TLS check.
     pq_check: PqCheck,
+    /// The "most private" preset was applied: on save, smart accounts' bundlers drop their API
+    /// keys too. They live in the wallet, not in the draft, so the dashboard does it.
+    drop_bundler_keys: bool,
 }
 
 /// State of the Review step's post-quantum TLS check. Results keep the endpoints they were taken
@@ -481,7 +489,13 @@ impl NetworkSetupScreen {
             error: None,
             checkpoint_fetching: false,
             pq_check: PqCheck::Idle,
+            drop_bundler_keys: false,
         }
+    }
+
+    /// Whether smart accounts' bundlers are to drop their API keys, now the draft is saved.
+    pub fn drops_bundler_keys(&self) -> bool {
+        self.drop_bundler_keys
     }
 
     // ── Update ──────────────────────────────────────────────────────────
@@ -697,6 +711,8 @@ impl NetworkSetupScreen {
                 self.draft.proxy_enabled = true;
                 self.draft.proxy_type = ProxyType::Tor;
                 self.draft.proxy_address = "127.0.0.1:9050".to_string();
+                // Bundlers are per smart account, so only there is a wallet to change.
+                self.drop_bundler_keys = matches!(self.mode, WizardMode::Settings);
                 self.error = None;
                 (Task::none(), None)
             }
@@ -2533,7 +2549,7 @@ impl NetworkSetupScreen {
             row_style,
         );
 
-        column![
+        let mut summary = column![
             rpc_row,
             vspace(6),
             api_row,
@@ -2546,8 +2562,16 @@ impl NetworkSetupScreen {
             vspace(6),
             custom_row,
         ]
-        .width(Length::Fill)
-        .into()
+        .width(Length::Fill);
+        if self.drop_bundler_keys {
+            summary = summary.push(vspace(10)).push(
+                text(BUNDLER_KEYS_NOTE)
+                    .size(12)
+                    .color(t.sub)
+                    .width(Length::Fill),
+            );
+        }
+        summary.into()
     }
 
     /// One summary tile on the Review step. It looks like the rail's step cards, so it acts like
@@ -3139,6 +3163,27 @@ mod tests {
         // Surrounding whitespace from a paste is trimmed, not an error.
         let _ = s.update(Message::SafeApiKeyInput("  abc.def-1\n".to_string().into()));
         assert!(s.can_advance());
+    }
+
+    /// In Settings the preset also takes the keys off smart accounts' bundlers, said on Review;
+    /// in setup there's no wallet yet to change.
+    #[test]
+    fn most_private_preset_drops_bundler_keys_in_settings_only() {
+        let mut onboarding = NetworkSetupScreen::new(WizardMode::Onboarding);
+        let _ = onboarding.update(Message::MostPrivatePreset);
+        assert!(!onboarding.drops_bundler_keys());
+
+        let mut s = NetworkSetupScreen::new(WizardMode::Settings);
+        assert!(!s.drops_bundler_keys());
+        let texts = |s: &NetworkSetupScreen| {
+            crate::ui::wallet_dashboard::test_support::texts(
+                s.view_review(KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void)),
+            )
+        };
+        assert!(!texts(&s).iter().any(|t| t == BUNDLER_KEYS_NOTE));
+        let _ = s.update(Message::MostPrivatePreset);
+        assert!(s.drops_bundler_keys());
+        assert!(texts(&s).iter().any(|t| t == BUNDLER_KEYS_NOTE));
     }
 
     #[test]

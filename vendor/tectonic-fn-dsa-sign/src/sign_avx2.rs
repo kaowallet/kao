@@ -2,6 +2,9 @@
 #![allow(non_upper_case_globals)]
 
 use super::*;
+// Kao: upstream leaves this import unused. As a [patch] path dependency the crate
+// is linted under CI's `-D warnings` (registry crates get --cap-lints), so allow it.
+#[allow(unused_imports)]
 use core::hash::Hash;
 use fn_dsa_comm::mq_avx2;
 

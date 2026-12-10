@@ -221,7 +221,8 @@ ctap-hid-fido2 = { path = "vendor/ctap-hid-fido2" }
 # Gaussian sampler a random source that yields only zeros: every signature samples
 # from the same seed, and a rejected attempt is retried identically, forever. The
 # vendored copy adds `EthFalconSigningKeyRandomized::sign_eth_randomized`, the same
-# call with OS randomness, and changes nothing else (see its manifest header).
+# call with OS randomness; the only other change silences an upstream unused
+# import that fails CI's x86_64 `-D warnings` build (see its manifest header).
 # Drop when: upstream signs ETHFALCON with real sampler randomness.
 tectonic-fn-dsa-sign = { path = "vendor/tectonic-fn-dsa-sign" }
 # helios-opstack -> libp2p 0.51.3 -> multiaddr 0.17 -> multihash 0.17 ->

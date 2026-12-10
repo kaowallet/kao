@@ -148,6 +148,17 @@ pub async fn prepare<P: Provider<Ethereum>>(
     let max_fee = fees
         .max_fee_per_gas
         .saturating_add(priority - fees.max_priority_fee_per_gas.min(priority));
+    // Never below the bundler's own floor, which can sit above the node's suggestion: a refusal
+    // for low fees would come after the review (and, at submission, after the PIN and touch).
+    let (max_fee, priority) = match bundler.fee_floor().await {
+        Some((floor_fee, floor_tip)) => {
+            let raised = priority.max(floor_tip);
+            // Whatever the tip rose by, the ceiling rises by too, so the base-fee headroom stays.
+            let ceiling = max_fee.saturating_add(raised - priority);
+            (ceiling.max(floor_fee), raised)
+        }
+        None => (max_fee, priority),
+    };
 
     let mut op = UserOp {
         sender,
@@ -389,15 +400,18 @@ mod tests {
         deployed: bool,
         balance: u64,
     ) -> (url::Url, super::super::bundler::tests::Calls) {
-        world_with(deployed, balance, false).await
+        world_with(deployed, balance, false, None).await
     }
 
     /// `prefund_checked`: the bundler refuses an estimate at nonzero fees with `AA21`, as one
-    /// does for an account that can't prepay them.
+    /// does for an account that can't prepay them. `floor`: the `(maxFeePerGas,
+    /// maxPriorityFeePerGas)` it answers `pimlico_getUserOperationGasPrice` with; without one it
+    /// knows neither fee method.
     async fn world_with(
         deployed: bool,
         balance: u64,
         prefund_checked: bool,
+        floor: Option<(u64, u64)>,
     ) -> (url::Url, super::super::bundler::tests::Calls) {
         let sender = format!("{:#x}", account().address());
         serve(move |method, params| match method {
@@ -432,6 +446,18 @@ mod tests {
                 "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
                 "gasUsedRatio": [0.5],
                 "reward": [["0x77359400"]],
+            })),
+            "pimlico_getUserOperationGasPrice" if floor.is_some() => {
+                let (fee, tip) = floor.unwrap();
+                let tier = json!({
+                    "maxFeePerGas": format!("{fee:#x}"),
+                    "maxPriorityFeePerGas": format!("{tip:#x}"),
+                });
+                Ok(json!({"slow": tier, "standard": tier, "fast": tier}))
+            }
+            "pimlico_getUserOperationGasPrice" | "rundler_maxPriorityFeePerGas" => Err(json!({
+                "code": -32601,
+                "message": "Method not found",
             })),
             "eth_estimateUserOperationGas"
                 if prefund_checked && params[0]["maxFeePerGas"] != json!("0x0") =>
@@ -513,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_estimate_refused_for_the_prefund_is_retried_free_and_the_shortfall_shown() {
-        let (url, calls) = world_with(true, 1_000, true).await;
+        let (url, calls) = world_with(true, 1_000, true, None).await;
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()
             .connect_http(url.clone());
@@ -543,6 +569,39 @@ mod tests {
         assert!(p.shortfall().is_some());
     }
 
+    async fn fees_with_floor(floor: Option<(u64, u64)>) -> (u128, u128) {
+        let (url, _) = world_with(true, u64::MAX, false, floor).await;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(url.clone());
+        let bundler = Bundler::new(url, EntryPoint::V07, 1);
+        let p = prepare(&provider, &bundler, account().as_ref(), &[transfer(7)])
+            .await
+            .unwrap();
+        (p.op.max_fee_per_gas, p.op.max_priority_fee_per_gas)
+    }
+
+    #[tokio::test]
+    async fn fees_never_fall_below_the_bundler_floor() {
+        let (node_fee, node_tip) = fees_with_floor(None).await;
+
+        // A floor under the node's suggestion changes nothing.
+        assert_eq!(fees_with_floor(Some((1, 1))).await, (node_fee, node_tip));
+
+        // A tip floor above it raises the tip, and the ceiling by as much.
+        let tip = node_tip as u64 * 2;
+        let (fee, raised) = fees_with_floor(Some((1, tip))).await;
+        assert_eq!(raised, tip as u128);
+        assert_eq!(fee, node_fee + (raised - node_tip));
+
+        // A ceiling floor above it raises the ceiling alone.
+        let ceiling = node_fee as u64 * 3;
+        assert_eq!(
+            fees_with_floor(Some((ceiling, 1))).await,
+            (ceiling as u128, node_tip)
+        );
+    }
+
     #[tokio::test]
     async fn another_estimate_rejection_is_not_retried() {
         let (url, calls) = serve(|method, _| match method {
@@ -556,6 +615,10 @@ mod tests {
                 "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
                 "gasUsedRatio": [0.5],
                 "reward": [["0x77359400"]],
+            })),
+            "pimlico_getUserOperationGasPrice" | "rundler_maxPriorityFeePerGas" => Err(json!({
+                "code": -32601,
+                "message": "Method not found",
             })),
             "eth_estimateUserOperationGas" => Err(json!({
                 "code": -32500,

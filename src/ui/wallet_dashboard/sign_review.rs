@@ -547,6 +547,9 @@ pub enum SignStep {
     SafeSend(super::send::SafeSendReview),
     /// A security-key smart account's operation (ERC-4337).
     UserOp(Box<UserOpReview>),
+    /// A bunker Safe's operation: the calls, plus the owner-key rotation
+    /// that rides on every one ([`crate::bunker`]).
+    Bunker(Box<BunkerReview>),
     /// WalletConnect: who is asking. Leads every WC review; signs nothing.
     WcOrigin(WcOriginCard),
     /// WalletConnect `personal_sign` from an EOA.
@@ -573,6 +576,25 @@ pub struct UserOpReview {
     pub prepared: crate::aa::send::Prepared,
     /// The bundler the operation goes to, by provider name.
     pub bundler: &'static str,
+}
+
+/// A bunker Safe's operation: its calls and on-chain message signatures,
+/// recovered from the prepared batch's own bytes, and the key handover the
+/// same transaction performs. Carries the prepared operation itself, so what
+/// Confirm executes is the object this card was drawn from.
+#[derive(Debug, Clone)]
+pub struct BunkerReview {
+    pub net: crate::chain::NetworkId,
+    /// One leg per call the batch makes for the user (rotation excluded).
+    pub calls: Vec<ReviewLeg>,
+    /// Digests the batch records as signed by the Safe (`SignMessageLib`).
+    pub messages: Vec<B256>,
+    pub prepared: crate::bunker::exec::Prepared,
+    /// The `SafeTx` the batch is, for reference: nobody signs this hash —
+    /// the owner key approves by sending the transaction itself.
+    pub eip712: Eip712Digests,
+    /// The `execTransaction` calldata the owner key's transaction carries.
+    pub exec_calldata: Bytes,
 }
 
 /// Pins the reviewed Safe artifacts so `cow_place_order_safe` signs exactly what
@@ -744,6 +766,30 @@ pub enum SignAction {
         prepared: Option<crate::aa::send::Prepared>,
         origin: UserOpOrigin,
     },
+    /// A bunker Safe's operation. `safe` is the Safe in the wallet;
+    /// `prepared` is filled when the prepare task lands and is then the one
+    /// operation that can be executed. The origins are the smart-account
+    /// ones: both are "a list of calls made atomically by the account".
+    Bunker {
+        safe: crate::wallet::SafeKey,
+        prepared: Option<crate::bunker::exec::Prepared>,
+        origin: BunkerOrigin,
+    },
+    /// Bringing a bunker Safe into existence: its setup key deploys it and
+    /// forwards the rest of its ETH to the first owner key.
+    BunkerSetup {
+        plan: crate::bunker::setup::SetupPlan,
+    },
+}
+
+/// Where a bunker Safe's operation came from.
+#[derive(Debug, Clone)]
+pub enum BunkerOrigin {
+    /// A flow a smart account's operation can come from too — both are "calls
+    /// the account makes atomically", and both report the same way.
+    Op(UserOpOrigin),
+    /// "Rotate key now" from the Bunker app: no calls, only the handover.
+    Rotate,
 }
 
 /// Which part of the wallet asked for a smart account's operation: where its
@@ -880,6 +926,8 @@ pub enum SigningKind {
     /// The operation is with the bundler; waiting for the block that includes
     /// it. Its hash is not a transaction hash and no explorer will find it.
     UserOpPending { hash: B256 },
+    /// A bunker Safe's one-time owner key is signing and sending.
+    Bunker,
 }
 
 /// Which way a netted balance change runs, relative to the signing account.
@@ -1624,6 +1672,18 @@ fn waiting_card<'a>(
                 .font(mono()),
             );
         }
+        Some(SigningKind::Bunker) => {
+            col = col.push(Space::new().height(4));
+            col = col.push(
+                text(
+                    "Signing with this operation's one-time key and sending. The same \
+                     transaction retires it.",
+                )
+                .size(12)
+                .color(t.sub)
+                .font(mono()),
+            );
+        }
         Some(SigningKind::UserOpPending { hash }) => {
             col = col.push(Space::new().height(4));
             col = col.push(
@@ -1704,6 +1764,7 @@ fn step_card<'a>(
         }
         SignStep::SafeSend(r) => super::send::render_safe_send_review::<Message>(t, r),
         SignStep::UserOp(r) => user_op_panel(t, r, show_calldata, show_fee_details),
+        SignStep::Bunker(r) => bunker_panel(t, r, show_calldata, show_fee_details),
         SignStep::WcOrigin(_)
         | SignStep::WcMessage(_)
         | SignStep::WcTyped(_)
@@ -1780,6 +1841,12 @@ pub(crate) fn erc8213_rows(step: &SignStep) -> Vec<(String, B256)> {
         SignStep::UserOp(r) => {
             rows.push((USER_OP_HASH_LABEL.to_string(), r.prepared.hash));
             push_calldata(&mut rows, CALLDATA_DIGEST_LABEL, &r.prepared.op.call_data);
+        }
+        // The SafeTx the batch is (no owner signs it — the key approves by
+        // sending), then the calldata of the transaction the key does sign.
+        SignStep::Bunker(r) => {
+            push_eip712(&mut rows, &r.eip712);
+            push_calldata(&mut rows, CALLDATA_DIGEST_LABEL, &r.exec_calldata);
         }
         SignStep::WcOrigin(_)
         | SignStep::WcMessage(_)
@@ -1959,6 +2026,154 @@ fn user_op_panel<'a>(
             (p.op.nonce & U256::from(u64::MAX)).to_string(),
         ));
         fee = fee.push(kv(t, "Bundler", r.bundler));
+    }
+    col = col.push(Space::new().height(10));
+    col = col.push(card(t, fee.into()));
+    col.into()
+}
+
+/// A bunker Safe's operation: the Safe, each call (the same card a raw
+/// transaction gets), each message it records as signed, the key handover,
+/// and what the one-time key can spend on gas.
+fn bunker_panel<'a>(
+    t: KaoTheme,
+    r: &'a BunkerReview,
+    show_detail: bool,
+    show_fee_details: bool,
+) -> Element<'a, Message> {
+    let p = &r.prepared;
+    let rot = &p.rotation;
+    let mut col = column![].spacing(0).width(Length::Fill);
+
+    col = col.push(card(
+        t,
+        column![
+            text("Bunker Safe").size(13).color(t.text).font(bold()),
+            Space::new().height(6),
+            addr_kv(t, "From", p.safe),
+            kv(t, "Network", r.net.display_name()),
+            kv(t, "Safe nonce", p.nonce.to_string()),
+        ]
+        .spacing(0)
+        .width(Length::Fill)
+        .into(),
+    ));
+
+    if r.calls.is_empty() && r.messages.is_empty() {
+        col = col.push(Space::new().height(10));
+        col = col.push(card(
+            t,
+            text("No calls: this operation only rotates the owner key.")
+                .size(12)
+                .color(t.sub)
+                .into(),
+        ));
+    }
+    for leg in &r.calls {
+        col = col.push(Space::new().height(10));
+        col = col.push(leg_card(t, leg, show_detail));
+    }
+    for digest in &r.messages {
+        col = col.push(Space::new().height(10));
+        col = col.push(card(
+            t,
+            column![
+                text("Sign a message on-chain")
+                    .size(13)
+                    .color(t.text)
+                    .font(bold()),
+                Space::new().height(6),
+                text(
+                    "Records this hash as signed by the Safe (Safe's SignMessageLib). It stays \
+                     valid after the key that approved it is retired.",
+                )
+                .size(11)
+                .color(t.sub),
+                Space::new().height(6),
+                hash_row(t, "Message hash", *digest),
+            ]
+            .spacing(0)
+            .width(Length::Fill)
+            .into(),
+        ));
+    }
+
+    let mut rotation = column![
+        text("Key rotation").size(13).color(t.text).font(bold()),
+        Space::new().height(6),
+        addr_kv(t, format!("Retires key #{}", p.state.index), rot.current),
+        addr_kv(t, format!("New owner key #{}", p.state.index + 1), rot.next),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
+    rotation = rotation.push(if rot.topup.is_zero() {
+        kv(t, "Gas for the new key", "none sent")
+    } else {
+        kv(
+            t,
+            "Gas for the new key",
+            format!("{} ETH from the Safe", format_eth(rot.topup)),
+        )
+    });
+    rotation = rotation.push(Space::new().height(6));
+    rotation = rotation.push(
+        text(
+            "Key #N signs this transaction and nothing else, ever. The same transaction makes \
+             key #N+1 — which has never signed — the Safe's only owner.",
+        )
+        .size(11)
+        .color(t.sub),
+    );
+    if rot.topup.is_zero() {
+        rotation = rotation.push(Space::new().height(4));
+        rotation = rotation.push(
+            text(
+                "The new key gets no gas: send it some ETH before the next operation (receiving \
+                 reveals nothing).",
+            )
+            .size(11)
+            .color(crate::ui::kao_widgets::caution_color())
+            .font(mono()),
+        );
+    }
+    col = col.push(Space::new().height(10));
+    col = col.push(card(t, rotation.into()));
+
+    let summary = text(format!("up to {} ETH", format_eth(p.max_gas_cost())))
+        .size(12)
+        .color(t.text)
+        .font(mono_bold());
+    let mut fee = column![
+        fee_details_toggle(t, "Network fee", summary.into(), show_fee_details),
+        Space::new().height(4),
+        text(format!(
+            "Paid by key #{} from its own balance; what it doesn't use stays on the retired key.",
+            p.state.index
+        ))
+        .size(11)
+        .color(t.sub),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
+    if show_fee_details {
+        let gwei = |wei: u128| {
+            let whole = wei / 1_000_000_000;
+            let frac = (wei % 1_000_000_000) / 1_000_000;
+            format!("{whole}.{frac:03} gwei")
+        };
+        fee = fee.push(Space::new().height(4));
+        fee = fee.push(kv(
+            t,
+            "Key balance",
+            format!("{} ETH", format_eth(p.gas_key_balance)),
+        ));
+        fee = fee.push(kv(t, "Max fee per gas", gwei(p.max_fee_per_gas)));
+        fee = fee.push(kv(t, "Gas limit", p.gas_limit.to_string()));
+        fee = fee.push(kv(
+            t,
+            "Key path",
+            crate::bunker::keys::path(p.state.slot, p.state.index),
+        ));
     }
     col = col.push(Space::new().height(10));
     col = col.push(card(t, fee.into()));

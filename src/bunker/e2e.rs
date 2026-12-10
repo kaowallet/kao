@@ -147,32 +147,42 @@ async fn bunker_lifecycle_on_anvil_fork() {
     let state = BunkerState::new(slot);
     let k1 = root.address(slot, 1).unwrap();
 
-    // ── Deploy: the factory agrees with the prediction, then deploy. ──
-    let safe = deploy::predict_address(k1, slot);
+    // ── Setup: fund key 0, which deploys and forwards the rest to key 1. ──
+    let one_eth = U256::from(10u128.pow(18));
+    let plan = super::setup::plan(&root, chain, slot).unwrap();
+    assert_eq!(plan.owner, k1);
+    let safe = plan.safe;
+    set_balance(&p, plan.setup_key, one_eth / U256::from(20)).await;
+    let done = super::setup::run(&net, &p, &root, &plan, 50).await.unwrap();
+    assert!(done.deploy_tx.is_some() && done.forward_tx.is_some());
+    let (owners, threshold) = crate::safe::read_owner_set(&net, chain, safe)
+        .await
+        .unwrap();
+    assert_eq!((owners, threshold), (vec![k1], 1));
+    let k1_funds = p.get_balance(k1).await.unwrap();
+    assert!(k1_funds > one_eth / U256::from(25), "forwarded {k1_funds}");
+    // Re-running finds the Safe there and has nothing left to forward.
+    let again = super::setup::run(&net, &p, &root, &plan, 50).await.unwrap();
+    assert_eq!(again.deploy_tx, None);
+    assert_eq!(again.forward_tx, None);
+    // The factory agrees with the prediction (already deployed: it reverts).
     let (factory, data) = deploy::deploy_call(k1, slot);
     let req = TransactionRequest::default()
         .from(DEV)
         .to(factory)
         .input(TransactionInput::new(data));
-    let ret = p.call(req.clone()).await.unwrap();
-    assert_eq!(deploy::decode_deployed_address(&ret).unwrap(), safe);
-    let pending = p.send_transaction(req).await.unwrap();
-    mine(&p, *pending.tx_hash()).await;
-    let (owners, threshold) = crate::safe::read_owner_set(&net, chain, safe)
-        .await
-        .unwrap();
-    assert_eq!((owners, threshold), (vec![k1], 1));
+    assert!(p.call(req).await.is_err(), "second deploy of the same Safe");
 
-    let one_eth = U256::from(10u128.pow(18));
     set_balance(&p, safe, one_eth).await;
 
     // ── An unfunded K1 is refused before anything is signed. ──
+    set_balance(&p, k1, U256::ZERO).await;
     let r = exec::prepare(&net, &p, &root, safe, chain, state, exec::rotate_only()).await;
     assert!(
         matches!(r, Err(PrepareError::Underfunded { key, .. }) if key == k1),
         "{r:?}"
     );
-    set_balance(&p, k1, one_eth / U256::from(100)).await;
+    set_balance(&p, k1, k1_funds).await;
 
     // ── Op 1: send 0.1 ETH + sign a message on-chain, rotating K1 → K2. ──
     let digest = B256::repeat_byte(0x42);

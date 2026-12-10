@@ -70,7 +70,8 @@ pub(super) fn step_card<'a>(
         | SignStep::SafeMessage(_)
         | SignStep::Send(_)
         | SignStep::SafeSend(_)
-        | SignStep::UserOp(_) => Space::new().width(0).height(0).into(),
+        | SignStep::UserOp(_)
+        | SignStep::Bunker(_) => Space::new().width(0).height(0).into(),
     }
 }
 
@@ -129,7 +130,8 @@ pub(super) fn erc8213_rows(step: &SignStep) -> Vec<(String, B256)> {
         | SignStep::SafeMessage(_)
         | SignStep::Send(_)
         | SignStep::SafeSend(_)
-        | SignStep::UserOp(_) => {}
+        | SignStep::UserOp(_)
+        | SignStep::Bunker(_) => {}
     }
     rows
 }

@@ -23,6 +23,8 @@ mod appearance;
 mod approvals_app;
 mod apps;
 pub mod bundler_settings;
+mod bunker_app;
+mod bunker_flow;
 mod connection_history_settings;
 mod contacts_settings;
 mod function_panel;
@@ -534,6 +536,34 @@ pub enum Message {
         hash: B256,
         bundler: Box<crate::aa::bundler::Bundler>,
     },
+    /// A bunker operation's one-time key sent its transaction (`Ok(hash)`),
+    /// or nothing left the wallet (`Err`).
+    BunkerSent {
+        safe: crate::wallet::SafeKey,
+        prepared: Box<crate::bunker::exec::Prepared>,
+        result: Result<TxHash, String>,
+    },
+    /// A bunker operation is in a block and the Safe's owner is the next key
+    /// (`Ok((tx, new state, new owner))`), or it failed.
+    BunkerSettled {
+        safe: crate::wallet::SafeKey,
+        result: Result<(TxHash, crate::bunker::BunkerState, Address), String>,
+    },
+    /// A bunker Safe's setup ran: `Ok` carries the wallet entry to add.
+    BunkerSetupDone {
+        plan: crate::bunker::setup::SetupPlan,
+        result: Result<Box<SafeDescriptor>, String>,
+    },
+    /// The Bunker app's funding check for a setup key.
+    BunkerFunding {
+        seq: u64,
+        result: Result<(U256, U256, bool), String>,
+    },
+    /// The Bunker app's gas-key balances.
+    BunkerGasKeys {
+        seq: u64,
+        balances: Vec<(crate::wallet::SafeKey, Result<U256, String>)>,
+    },
     SignReviewPrepared {
         seq: u64,
         steps: Result<Vec<sign_review::SignStep>, String>,
@@ -855,6 +885,28 @@ pub enum Outcome {
     ResetSealedHistory,
     /// A neutral toast for App (`Message::Notice`).
     Notice(String),
+    /// Create the bunker seed (App: it holds the passphrase), then push it
+    /// down with `set_bunker_root` and show its backup.
+    BunkerCreateSeed,
+    /// Load the bunker seed and push it down with `set_bunker_root`.
+    BunkerLoadSeed,
+    /// Show the bunker seed's phrase (`show_bunker_backup`).
+    BunkerRevealSeed,
+    /// Reserve the next bunker branch for a Safe on `chain`
+    /// (`on_bunker_slot_reserved`).
+    BunkerReserveSlot {
+        chain: Chain,
+    },
+    /// A bunker Safe was set up: add it to the wallet, persist.
+    BunkerAddSafe(Box<SafeDescriptor>),
+    /// A bunker Safe's owner key rotated: record its new key-chain position
+    /// and owner, persist. The dashboard has already mirrored it.
+    BunkerAdvance {
+        address: [u8; 20],
+        chain_id: u64,
+        state: crate::bunker::BunkerState,
+        owner: Address,
+    },
 }
 
 impl Outcome {
@@ -889,6 +941,12 @@ impl Outcome {
             Outcome::PoolRevealBackup => "PoolRevealBackup",
             Outcome::ResetSealedHistory => "ResetSealedHistory",
             Outcome::Notice(_) => "Notice",
+            Outcome::BunkerCreateSeed => "BunkerCreateSeed",
+            Outcome::BunkerLoadSeed => "BunkerLoadSeed",
+            Outcome::BunkerRevealSeed => "BunkerRevealSeed",
+            Outcome::BunkerReserveSlot { .. } => "BunkerReserveSlot",
+            Outcome::BunkerAddSafe(_) => "BunkerAddSafe",
+            Outcome::BunkerAdvance { .. } => "BunkerAdvance",
         }
     }
 }
@@ -1169,6 +1227,11 @@ pub struct WalletScreen {
     /// derived by the App from the encrypted `pp` seed and pushed down here so
     /// the pool app can sync/prove. `None` until an identity exists + is loaded.
     pp_account: Option<privacy_pools::Account>,
+    /// The bunker seed, opened (`crate::bunker`): derives every bunker Safe's
+    /// owner keys. Pushed down by the App; `None` until loaded / created.
+    bunker_root: Option<Arc<crate::bunker::keys::BunkerRoot>>,
+    /// The next unallocated bunker branch, when the seed is loaded.
+    bunker_next_slot: Option<u32>,
     /// True while a Privacy Pools proof runs off-thread behind the proving
     /// screen: a relayed withdrawal (set in `pool_submit`, cleared by its
     /// `PoolSubmitted`) or a ragequit (`pool_ragequit` → `PoolRagequitReady`).
@@ -1312,6 +1375,8 @@ impl WalletScreen {
             apps: AppsPane::new(address),
             sign_review: None,
             pp_account: None,
+            bunker_root: None,
+            bunker_next_slot: None,
             pool_proof_in_flight: false,
             pool_session_deposits: std::collections::HashMap::new(),
             pending_pool_deposit: None,
@@ -1955,7 +2020,11 @@ impl WalletScreen {
     /// This gates the launcher *card*. Quoting and composing need no key, so a
     /// watch-only account is free to price a swap it cannot place.
     fn swap_available(&self) -> bool {
-        self.active_safe.is_none() || self.build_safe_swap_ctx().is_some()
+        self.active_safe.is_none()
+            || self.build_safe_swap_ctx().is_some()
+            || self
+                .active_bunker()
+                .is_some_and(|(_, _, chain, _)| crate::cow::supported(chain))
     }
 
     /// Whether a swap can actually be **signed** right now — [`Self::swap_available`]
@@ -1975,7 +2044,7 @@ impl WalletScreen {
     /// Whether the active identity places CoW orders by pre-signing them on chain: a
     /// security-key smart account, which has no signature the orderbook would take.
     fn cow_presigns(&self) -> bool {
-        self.active_safe.is_none() && self.active_is_security_key()
+        (self.active_safe.is_none() && self.active_is_security_key()) || self.active_is_bunker()
     }
 
     /// The address that owns / receives CoW orders for the active identity —
@@ -2110,9 +2179,16 @@ impl WalletScreen {
     /// since names register/resolve against the Safe via `execTransaction`.
     fn names_available_for_active(&self) -> bool {
         match self.active_safe {
-            Some(_) => self.build_safe_name_ctx().is_some(),
+            Some(_) => self.build_safe_name_ctx().is_some() || self.bunker_names_ok(),
             None => true,
         }
+    }
+
+    /// A Mainnet bunker Safe: its name writes ride its rotating batch (every
+    /// registry lives on Mainnet).
+    fn bunker_names_ok(&self) -> bool {
+        self.active_bunker()
+            .is_some_and(|(_, _, chain, _)| chain == Chain::Mainnet)
     }
 
     /// Spawn the right order-placement task for the active identity, parking
@@ -3167,6 +3243,14 @@ impl WalletScreen {
                 return Task::none();
             }
         };
+        // A bunker Safe never signs or proposes through the multisig path:
+        // every operation carries its key rotation (`bunker_flow`).
+        if self.active_is_bunker() {
+            if let Some(r) = self.sign_review.as_mut() {
+                r.error = Some(bunker_flow::BUNKER_UNSUPPORTED.to_string());
+            }
+            return Task::none();
+        }
         if self.is_signing_busy() {
             if let Some(r) = self.sign_review.as_mut() {
                 r.error = Some(
@@ -3519,6 +3603,53 @@ impl WalletScreen {
                 subtitle,
                 preflight.warning(),
                 sign_review::UserOpOrigin::TxBuilder,
+            );
+            if let Some(r) = self.sign_review.as_mut() {
+                r.economics = Some(economics);
+            }
+            return task;
+        }
+        // A bunker Safe runs the queue as its legs: one rotating batch, every
+        // call made by the Safe, all or nothing — never the Safe's multisig
+        // path (no wallet account owns it).
+        if let Some((_, safe, _, _)) = self.active_bunker() {
+            let net = self.apps.txbuilder_selected_net();
+            let mut fee_caveats = fee_caveats;
+            fee_caveats.push(
+                "excludes what the bunker batch adds: the key handover and the next key's gas \
+                 top-up. The fee card below is the ceiling."
+                    .to_string(),
+            );
+            let economics = build_batch_economics(
+                &calls,
+                sim.as_ref(),
+                matches!(preflight, tx_builder::Preflight::Passed { stale: true, .. }),
+                safe,
+                net,
+                &self.portfolio,
+                fee_caveats,
+            );
+            let title = if calls.len() == 1 {
+                calls[0].title.clone()
+            } else {
+                format!("Batch of {} calls", calls.len())
+            };
+            let subtitle = (calls.len() > 1)
+                .then(|| "one transaction — every call succeeds, or none does".to_string());
+            let legs = calls
+                .iter()
+                .map(|c| crate::bunker::rotate::Leg::Call {
+                    to: c.to,
+                    value: c.value,
+                    data: c.data.clone(),
+                })
+                .collect();
+            let task = self.open_bunker_review(
+                legs,
+                title,
+                subtitle,
+                preflight.warning(),
+                sign_review::BunkerOrigin::Op(sign_review::UserOpOrigin::TxBuilder),
             );
             if let Some(r) = self.sign_review.as_mut() {
                 r.economics = Some(economics);
@@ -4300,6 +4431,12 @@ impl WalletScreen {
                 return Task::none();
             }
         };
+        if self.active_is_bunker() {
+            if let Some(r) = self.sign_review.as_mut() {
+                r.error = Some(bunker_flow::BUNKER_UNSUPPORTED.to_string());
+            }
+            return Task::none();
+        }
         if self.is_signing_busy() {
             if let Some(r) = self.sign_review.as_mut() {
                 r.error = Some(
@@ -4513,7 +4650,8 @@ impl WalletScreen {
         // mode but can't build that context — a non-Mainnet Safe, or no signable
         // owner — refuse rather than silently registering against the active EOA.
         let safe_name = self.build_safe_name_ctx();
-        if is_write && self.active_safe.is_some() && safe_name.is_none() {
+        if is_write && self.active_safe.is_some() && safe_name.is_none() && !self.bunker_names_ok()
+        {
             let msg = "Names from this Safe aren't available — they need a Mainnet \
                        Safe with a signable owner. Switch to an EOA or a Mainnet Safe."
                 .to_string();
@@ -4634,7 +4772,8 @@ impl WalletScreen {
         //
         // A security-key smart account has no signer context: the same registrar
         // call rides in an operation its key signs, through the operation review.
-        if self.active_safe.is_none() && self.active_is_security_key() {
+        // A bunker Safe: the same, in its rotating batch.
+        if (self.active_safe.is_none() && self.active_is_security_key()) || self.bunker_names_ok() {
             return self.open_name_user_op_review(sign, from);
         }
         match self.build_signer_context(SafeNeed::Name) {
@@ -4684,7 +4823,9 @@ impl WalletScreen {
         sign: sign_review::NameSign,
         from: Address,
     ) -> Task<Message> {
-        if from != self.address {
+        // The smart account, or the bunker Safe.
+        let bunker = self.bunker_names_ok();
+        if from != self.order_owner() {
             self.fail_name_pane(
                 &sign,
                 "This name write is addressed to a different account than the one that would \
@@ -4699,6 +4840,19 @@ impl WalletScreen {
         let note = note.filter(|_| matches!(sign, sign_review::NameSign::Commit(_)));
         let network = self.network.clone();
         let call_sign = sign.clone();
+        if bunker {
+            let legs: bunker_flow::BunkerLegs = Box::pin(async move {
+                let (to, value, data, _) = build_name_call(network.as_ref(), &call_sign).await?;
+                Ok(vec![crate::bunker::rotate::Leg::Call { to, value, data }])
+            });
+            return self.open_bunker_review_from(
+                legs,
+                title,
+                subtitle,
+                note,
+                sign_review::BunkerOrigin::Op(sign_review::UserOpOrigin::Name(sign)),
+            );
+        }
         let calls: UserOpCalls = Box::pin(async move {
             let (to, value, data, _) = build_name_call(network.as_ref(), &call_sign).await?;
             Ok(vec![crate::aa::erc7579::Call { to, value, data }])
@@ -4827,7 +4981,9 @@ impl WalletScreen {
         draft: SwapDraft,
         quote: crate::cow::api::QuoteResponse,
     ) -> Task<Message> {
-        let user = self.address;
+        // The smart account, or the bunker Safe.
+        let user = self.order_owner();
+        let bunker = self.active_is_bunker();
         let mut order = build_order_review(&draft, &quote, user);
         order.presigned = !draft.is_native;
         let title = format!(
@@ -4842,21 +4998,37 @@ impl WalletScreen {
         };
         let network = self.network.clone();
         let (d, q) = (draft.clone(), quote.clone());
-        let calls: UserOpCalls =
-            Box::pin(async move { cow_user_op_calls(&network, &d, &q, user).await });
-        let task = self.open_user_op_review_from(
-            draft.chain.into(),
-            user,
-            calls,
-            title,
-            None,
-            Some(note.to_string()),
-            sign_review::UserOpOrigin::Cow {
-                host,
-                draft: Box::new(draft),
-                quote: Box::new(quote),
-            },
-        );
+        let origin = sign_review::UserOpOrigin::Cow {
+            host,
+            draft: Box::new(draft.clone()),
+            quote: Box::new(quote),
+        };
+        let task = if bunker {
+            let legs: bunker_flow::BunkerLegs = Box::pin(async move {
+                cow_user_op_calls(&network, &d, &q, user)
+                    .await
+                    .map(bunker_flow::legs_of)
+            });
+            self.open_bunker_review_from(
+                legs,
+                title,
+                None,
+                Some(note.to_string()),
+                sign_review::BunkerOrigin::Op(origin),
+            )
+        } else {
+            let calls: UserOpCalls =
+                Box::pin(async move { cow_user_op_calls(&network, &d, &q, user).await });
+            self.open_user_op_review_from(
+                draft.chain.into(),
+                user,
+                calls,
+                title,
+                None,
+                Some(note.to_string()),
+                origin,
+            )
+        };
         if let Some(r) = self.sign_review.as_mut() {
             r.steps.push(sign_review::SignStep::Typed(order));
         }
@@ -4866,10 +5038,11 @@ impl WalletScreen {
     /// Cancel a security-key account's pre-signed order: `invalidateOrder` at the
     /// settlement contract, which no signature could do for it.
     fn open_cow_cancel_user_op_review(&mut self, host: CowHost, uid: String) -> Task<Message> {
+        let owner = self.order_owner();
         let Some(o) = self
             .tracked_orders
             .iter()
-            .find(|o| o.uid == uid && o.owner == self.address)
+            .find(|o| o.uid == uid && o.owner == owner)
         else {
             return Task::none();
         };
@@ -4884,22 +5057,35 @@ impl WalletScreen {
             o.buy_symbol
         );
         let chain = o.chain;
+        let call = crate::aa::erc7579::Call {
+            to: cow::SETTLEMENT,
+            value: U256::ZERO,
+            data: cow::presign::invalidate_calldata(&raw),
+        };
+        let subtitle = Some(format!("Order {}", short_order_uid(&uid)));
+        let note = Some(
+            "On-chain cancellation: this account invalidates the order at CoW's \
+             settlement contract. It costs a fee."
+                .to_string(),
+        );
+        let origin = sign_review::UserOpOrigin::CowCancel { host, uid };
+        if self.active_is_bunker() {
+            return self.open_bunker_review(
+                bunker_flow::legs_of(vec![call]),
+                title,
+                subtitle,
+                note,
+                sign_review::BunkerOrigin::Op(origin),
+            );
+        }
         self.open_user_op_review_for(
             chain.into(),
             self.address,
-            vec![crate::aa::erc7579::Call {
-                to: cow::SETTLEMENT,
-                value: U256::ZERO,
-                data: cow::presign::invalidate_calldata(&raw),
-            }],
+            vec![call],
             title,
-            Some(format!("Order {}", short_order_uid(&uid))),
-            Some(
-                "On-chain cancellation: this account invalidates the order at CoW's \
-                 settlement contract. It costs a fee."
-                    .to_string(),
-            ),
-            sign_review::UserOpOrigin::CowCancel { host, uid },
+            subtitle,
+            note,
+            origin,
         )
     }
 
@@ -5014,6 +5200,22 @@ impl WalletScreen {
         {
             return self.dispatch_user_op_sign();
         }
+        // A bunker Safe's operation and a bunker Safe's setup keep their overlay
+        // open too, through the send and the wait for a block.
+        if self
+            .sign_review
+            .as_ref()
+            .is_some_and(|r| matches!(r.action, sign_review::SignAction::Bunker { .. }))
+        {
+            return self.dispatch_bunker_execute();
+        }
+        if self
+            .sign_review
+            .as_ref()
+            .is_some_and(|r| matches!(r.action, sign_review::SignAction::BunkerSetup { .. }))
+        {
+            return self.dispatch_bunker_setup();
+        }
         // Safe send: Confirm is the primary action — "sign & execute now" when the
         // wallet can execute, else "propose to co-signers". Overlay stays open.
         if let Some(review) = self.sign_review.as_ref()
@@ -5082,6 +5284,8 @@ impl WalletScreen {
             sign_review::SignAction::Send { .. } => Task::none(),
             sign_review::SignAction::SafeSend { .. } => Task::none(),
             sign_review::SignAction::UserOp { .. } => Task::none(),
+            sign_review::SignAction::Bunker { .. }
+            | sign_review::SignAction::BunkerSetup { .. } => Task::none(),
             // Handled by the keep-open early return above.
             sign_review::SignAction::TxBuilder { .. } => Task::none(),
             // Handled by the keep-open early return above. Unreachable; should
@@ -5175,6 +5379,10 @@ impl WalletScreen {
             }
             sign_review::SignAction::UserOp { .. } => {
                 error!(error = %e, "user operation: clear-sign review prepare failed");
+            }
+            sign_review::SignAction::Bunker { .. }
+            | sign_review::SignAction::BunkerSetup { .. } => {
+                error!(error = %e, "bunker: clear-sign review prepare failed");
             }
             sign_review::SignAction::SafeSend { .. } => {
                 error!(error = %e, "safe-send: clear-sign review prepare failed");
@@ -5681,6 +5889,11 @@ impl WalletScreen {
     /// can't pollute another identity.
     pub fn fetch_safe_pending_task(&self, seq: u64) -> Option<Task<Message>> {
         let safe = self.active_safe_descriptor()?;
+        // A bunker Safe has no co-signer queue: nothing is ever proposed for
+        // it, and asking Safe's service would tell it which Safe this is.
+        if safe.bunker.is_some() {
+            return None;
+        }
         let chain = crate::chain::Chain::from_chain_id(safe.chain_id)?;
         if settings::rpcs(chain).is_empty() {
             return None;
@@ -6384,6 +6597,17 @@ impl WalletScreen {
                     // wallet can execute now (holds a threshold of signable
                     // owners), then open the Safe review overlay.
                     let req = p.outgoing_request(&self.portfolio);
+                    // A bunker Safe: the same call, carried by the bunker
+                    // review with its key rotation.
+                    if p.is_bunker() {
+                        return match req {
+                            Some(req) => (
+                                self.open_bunker_send_review(req, token_idx, resolved_name),
+                                None,
+                            ),
+                            None => (Task::none(), None),
+                        };
+                    }
                     let can_execute = p.has_enough_signable_signers();
                     return match req {
                         Some(req) => (
@@ -6458,6 +6682,11 @@ impl WalletScreen {
                         }
                         let origin = self.sign_review.as_ref().and_then(|r| match &r.action {
                             sign_review::SignAction::UserOp { origin, .. } => Some(origin.clone()),
+                            // A bunker Safe's operation reports the same way.
+                            sign_review::SignAction::Bunker {
+                                origin: sign_review::BunkerOrigin::Op(origin),
+                                ..
+                            } => Some(origin.clone()),
                             _ => None,
                         });
                         let Some(origin) = origin else {
@@ -6521,7 +6750,9 @@ impl WalletScreen {
                         // until `SignTag::Cow` reports the tracked order.
                         if let sign_review::UserOpOrigin::Cow { host, draft, quote } = origin {
                             self.order_op_in_flight = true;
-                            let user = self.address;
+                            // The order's owner: the smart account, or the
+                            // bunker Safe — never the EOA behind a Safe.
+                            let user = self.order_owner();
                             return (
                                 Task::batch([
                                     self.refresh_verification_task(),
@@ -7159,6 +7390,7 @@ impl WalletScreen {
                     Some(apps::Outcome::Pool(o)) => self.handle_pool_outcome(o),
                     Some(apps::Outcome::TxBuilder(o)) => (self.handle_txbuilder_outcome(o), None),
                     Some(apps::Outcome::Approvals(o)) => (self.handle_approvals_outcome(o), None),
+                    Some(apps::Outcome::Bunker(o)) => self.handle_bunker_outcome(o),
                     Some(apps::Outcome::Wc(o)) => self.handle_wc_outcome(o),
                     None => (Task::none(), None),
                 };
@@ -7434,6 +7666,22 @@ impl WalletScreen {
                             *prepared = Some(pinned);
                             focus_pin = true;
                         }
+                        // A bunker operation: pin the very batch the card was drawn
+                        // from (prepare already refused an underfunded key).
+                        if let Some(pinned) = review.steps.iter().find_map(|s| match s {
+                            sign_review::SignStep::Bunker(r) => Some(r.prepared.clone()),
+                            _ => None,
+                        }) && let sign_review::SignAction::Bunker { prepared, .. } =
+                            &mut review.action
+                        {
+                            review.confirm_label = Some("Send & rotate key".to_string());
+                            review.confirm_disabled = false;
+                            *prepared = Some(pinned);
+                        }
+                        if matches!(review.action, sign_review::SignAction::BunkerSetup { .. }) {
+                            review.confirm_label = Some("Create".to_string());
+                            review.confirm_disabled = false;
+                        }
                         // Safe send: pin the reviewed `(nonce, safeTxHash)` into the
                         // request (so the ceremony signs exactly what was shown) and
                         // set the execute/propose labels from the reviewed sim.
@@ -7613,6 +7861,27 @@ impl WalletScreen {
             }
             Message::UserOpSubmitted { hash, bundler } => {
                 return (self.on_user_op_submitted(hash, *bundler), None);
+            }
+            Message::BunkerSent {
+                safe,
+                prepared,
+                result,
+            } => {
+                return (self.on_bunker_sent(safe, *prepared, result), None);
+            }
+            Message::BunkerSettled { safe, result } => {
+                return self.on_bunker_settled(safe, result);
+            }
+            Message::BunkerSetupDone { plan, result } => {
+                return self.on_bunker_setup_done(plan, result.map(|d| *d));
+            }
+            Message::BunkerFunding { seq, result } => {
+                self.apps.bunker_pane().on_funding(seq, result);
+                return (Task::none(), None);
+            }
+            Message::BunkerGasKeys { seq, balances } => {
+                self.apps.bunker_pane().on_gas_keys(seq, balances);
+                return (Task::none(), None);
             }
             Message::ApprovalsHead { seq, result } => {
                 let next = self.apps.approvals_pane().on_head(seq, result);
@@ -8156,6 +8425,10 @@ impl WalletScreen {
                 let Some(safe) = self.active_safe_descriptor() else {
                     return (Task::none(), None);
                 };
+                if safe.bunker.is_some() {
+                    warn!("safe queue: refused for a bunker Safe");
+                    return (Task::none(), None);
+                }
                 let Some(chain) = crate::chain::Chain::from_chain_id(safe.chain_id) else {
                     return (Task::none(), None);
                 };
@@ -15035,6 +15308,7 @@ fn cow_pin_from_steps(steps: &[sign_review::SignStep]) -> Option<sign_review::Co
             | sign_review::SignStep::Send(_)
             | sign_review::SignStep::SafeSend(_)
             | sign_review::SignStep::UserOp(_)
+            | sign_review::SignStep::Bunker(_)
             | sign_review::SignStep::WcOrigin(_)
             | sign_review::SignStep::WcMessage(_)
             | sign_review::SignStep::WcTyped(_)
@@ -17291,6 +17565,7 @@ mod tests {
                 | sign_review::SignStep::SafeExec(_)
                 | sign_review::SignStep::SafeMessage(_)
                 | sign_review::SignStep::UserOp(_)
+                | sign_review::SignStep::Bunker(_)
                 | sign_review::SignStep::Send(_)
                 | sign_review::SignStep::SafeSend(_)
                 | sign_review::SignStep::WcOrigin(_)

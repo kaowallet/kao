@@ -37,7 +37,6 @@
 
 // The engine lands ahead of its UI; until every flow is wired, some of it is
 // only reached from tests.
-#![allow(dead_code)]
 
 pub mod contracts;
 pub mod deploy;
@@ -46,6 +45,7 @@ mod e2e;
 pub mod exec;
 pub mod keys;
 pub mod rotate;
+pub mod setup;
 
 use serde::{Deserialize, Serialize};
 

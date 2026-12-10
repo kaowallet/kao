@@ -291,6 +291,10 @@ struct SafeState {
     unsupported_owner_kinds: Vec<&'static str>,
     /// Set once a propose succeeds — drives the success screen's copy.
     proposed: bool,
+    /// A bunker Safe (`crate::bunker`): no wallet account owns it — its
+    /// one-time owner key comes from the bunker seed — so it is always
+    /// signable, and its send goes through the bunker review.
+    bunker: bool,
 }
 
 // The Safe arm carries a lot more state (owner set, simulation, tx-service
@@ -420,6 +424,7 @@ impl SendPane {
                 signable_indices,
                 unsupported_owner_kinds,
                 proposed: false,
+                bunker: safe.bunker.is_some(),
             }),
         }
     }
@@ -543,10 +548,15 @@ impl SendPane {
     /// A 1/1 Safe owned by a single Ledger/Trezor satisfies this.
     pub fn has_enough_signable_signers(&self) -> bool {
         self.safe()
-            .is_some_and(|s| (s.signable_indices.len() as u32) >= s.threshold)
+            .is_some_and(|s| s.bunker || (s.signable_indices.len() as u32) >= s.threshold)
     }
     pub fn has_any_signable(&self) -> bool {
-        self.safe().is_some_and(|s| !s.signable_indices.is_empty())
+        self.safe()
+            .is_some_and(|s| s.bunker || !s.signable_indices.is_empty())
+    }
+    /// Sending from a bunker Safe.
+    pub fn is_bunker(&self) -> bool {
+        self.safe().is_some_and(|s| s.bunker)
     }
 
     fn can_continue_recipient(&self) -> bool {

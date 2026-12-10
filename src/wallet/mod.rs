@@ -34,8 +34,7 @@ pub use store::create_pp_seed;
 // Wired by the bunker-mode UI.
 #[cfg(test)]
 pub(crate) use store::load_wallet_at;
-#[allow(unused_imports)]
-pub use store::{BunkerSeed, create_bunker_seed, load_bunker_seed, reserve_bunker_slot};
+pub use store::{create_bunker_seed, load_bunker_seed, reserve_bunker_slot};
 
 pub use store::reset_sealed;
 

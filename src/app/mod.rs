@@ -1,5 +1,7 @@
 use std::sync::{Arc, RwLock};
 
+mod bunker;
+
 use iced::border::Radius;
 use iced::widget::operation::focus as focus_widget;
 use iced::widget::{Space, column, container, mouse_area, row, stack, text};
@@ -250,6 +252,8 @@ pub struct App {
     /// not a seed that doesn't exist.
     pp_seed: Option<SecretString>,
     pp_loaded: bool,
+    /// The bunker seed for this session (`app::bunker`). Cleared on lock.
+    bunker: bunker::BunkerSession,
     /// Why the setup screens are on screen, if at all.
     setup_context: Option<SetupContext>,
     /// Active signer parked here while the user is in the add-account flow,
@@ -509,6 +513,7 @@ impl App {
                 wallet: None,
                 pp_seed: None,
                 pp_loaded: false,
+                bunker: bunker::BunkerSession::default(),
                 setup_context: None,
                 pending_signer: None,
                 network,
@@ -541,6 +546,7 @@ impl App {
                 wallet: None,
                 pp_seed: None,
                 pp_loaded: false,
+                bunker: bunker::BunkerSession::default(),
                 setup_context: None,
                 pending_signer: None,
                 network,
@@ -891,6 +897,7 @@ impl App {
         // Load the Privacy Pools identity (once per session) and push it into
         // the fresh dashboard so the pool app can sync/prove immediately.
         self.load_pp_identity();
+        self.load_bunker_seed_if_needed();
         debug!(
             active_index,
             addr = %address,
@@ -1270,6 +1277,7 @@ impl App {
         self.wallet = None;
         self.pp_seed = None;
         self.pp_loaded = false;
+        self.bunker = bunker::BunkerSession::default();
         // Locking suspends WalletConnect: dapps stay connected (they aren't
         // told anything), the state goes to disk through `flush`, and the next
         // unlock restores it. Without a data key, the full teardown instead.
@@ -2289,6 +2297,7 @@ impl App {
                         self.passphrase = None;
                         self.pp_seed = None;
                         self.pp_loaded = false;
+                        self.bunker = bunker::BunkerSession::default();
                         self.setup_context = None;
                         self.screen = Screen::CreatePassword(CreatePasswordScreen::default());
                         focus_widget(crate::ui::create_password::PASSWORD_INPUT_ID)
@@ -2843,6 +2852,35 @@ impl App {
                         cmd.map(Message::WalletDashboard),
                         iced::Task::done(Message::Notice(s)),
                     ]),
+                    Some(WalletDashboardOutcome::BunkerCreateSeed) => {
+                        let t = self.bunker_create_seed();
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
+                    Some(WalletDashboardOutcome::BunkerLoadSeed) => {
+                        self.load_bunker_seed();
+                        cmd.map(Message::WalletDashboard)
+                    }
+                    Some(WalletDashboardOutcome::BunkerRevealSeed) => {
+                        let t = self.bunker_reveal_seed();
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
+                    Some(WalletDashboardOutcome::BunkerReserveSlot { chain }) => {
+                        let t = self.bunker_reserve_slot(chain);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
+                    Some(WalletDashboardOutcome::BunkerAddSafe(desc)) => {
+                        let t = self.bunker_add_safe(*desc);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
+                    Some(WalletDashboardOutcome::BunkerAdvance {
+                        address,
+                        chain_id,
+                        state,
+                        owner,
+                    }) => {
+                        let t = self.bunker_advance(address, chain_id, state, owner);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
                     None => cmd.map(Message::WalletDashboard),
                 }
             }
@@ -3372,6 +3410,7 @@ mod tests {
             contacts_loaded: true,
             pp_seed: None,
             pp_loaded: false,
+            bunker: bunker::BunkerSession::default(),
             setup_context: None,
             pending_signer: None,
             network,

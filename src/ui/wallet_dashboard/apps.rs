@@ -25,6 +25,7 @@ use crate::cow::tracked::{OrderStatus, TrackedOrder};
 use crate::portfolio::{LiveToken, format_token_balance};
 
 use super::approvals_app::{self, ApprovalsApp};
+use super::bunker_app::{self, BunkerApp};
 use super::names_app::{self, NamesApp};
 use super::pool_app::{self, PoolApp};
 use super::tx_builder::{self, TxBuilderApp};
@@ -52,6 +53,10 @@ pub enum Message {
     OpenApprovalsApp,
     /// Messages for the embedded Approvals app.
     Approvals(approvals_app::Message),
+    /// Open the Bunker app from the launcher.
+    OpenBunkerApp,
+    /// Messages for the embedded Bunker app.
+    Bunker(bunker_app::Message),
     /// Messages for the embedded Names app.
     Names(names_app::Message),
     /// Messages for the embedded Privacy Pools app.
@@ -84,6 +89,7 @@ enum AppsView {
     PrivacyPools,
     TxBuilder,
     Approvals,
+    Bunker,
     WalletConnect,
 }
 
@@ -97,6 +103,7 @@ impl AppsView {
             AppsView::PrivacyPools => "PrivacyPools",
             AppsView::TxBuilder => "TxBuilder",
             AppsView::Approvals => "Approvals",
+            AppsView::Bunker => "Bunker",
             AppsView::WalletConnect => "WalletConnect",
         }
     }
@@ -136,6 +143,9 @@ pub enum Outcome {
     /// A scan step bubbled up from the embedded Approvals app; the coordinator
     /// services it and feeds the result back via [`AppsPane::approvals_pane`].
     Approvals(approvals_app::Outcome),
+    /// A request bubbled up from the embedded Bunker app; the coordinator
+    /// services it and feeds the result back via [`AppsPane::bunker_pane`].
+    Bunker(bunker_app::Outcome),
     /// A request bubbled up from the embedded WalletConnect app; the
     /// coordinator services it (`handle_wc_outcome`) and mirrors the result
     /// back via [`AppsPane::wc_pane`]. `Close` is handled inside the pane.
@@ -147,6 +157,7 @@ impl Outcome {
     fn name(&self) -> &'static str {
         match self {
             Outcome::Approvals(_) => "Approvals",
+            Outcome::Bunker(_) => "Bunker",
             Outcome::RequestQuote(_) => "RequestQuote",
             Outcome::RequestPlace { .. } => "RequestPlace",
             Outcome::RequestCancel { .. } => "RequestCancel",
@@ -167,6 +178,7 @@ pub struct AppsPane {
     pool: PoolApp,
     tx_builder: TxBuilderApp,
     approvals: ApprovalsApp,
+    bunker: BunkerApp,
     wc: WcApp,
     view: AppsView,
 }
@@ -183,9 +195,16 @@ impl AppsPane {
             pool: PoolApp::new(),
             tx_builder,
             approvals: ApprovalsApp::new(owner),
+            bunker: BunkerApp::new(),
             wc: WcApp::new(),
             view: AppsView::Launcher,
         }
+    }
+
+    /// Mutable access to the Bunker app so the coordinator can deliver each
+    /// answer to it.
+    pub fn bunker_pane(&mut self) -> &mut BunkerApp {
+        &mut self.bunker
     }
 
     /// Mutable access to the WalletConnect app so the coordinator can mirror
@@ -342,6 +361,17 @@ impl AppsPane {
                 // Scan with the default lookback the first time it's opened.
                 self.approvals.on_open().map(Outcome::Approvals)
             }
+            Message::OpenBunkerApp => {
+                self.view = AppsView::Bunker;
+                self.bunker.on_open().map(Outcome::Bunker)
+            }
+            Message::Bunker(child) => match self.bunker.update(child) {
+                Some(bunker_app::Outcome::Close) => {
+                    self.view = AppsView::Launcher;
+                    None
+                }
+                other => other.map(Outcome::Bunker),
+            },
             Message::Approvals(child) => match self.approvals.update(child) {
                 Some(approvals_app::Outcome::Close) => {
                     self.view = AppsView::Launcher;
@@ -436,7 +466,8 @@ impl AppsPane {
                         AppsView::Swap
                         | AppsView::Names
                         | AppsView::PrivacyPools
-                        | AppsView::Approvals => {
+                        | AppsView::Approvals
+                        | AppsView::Bunker => {
                             self.view = AppsView::Launcher;
                         }
                         AppsView::Launcher => {}
@@ -483,7 +514,9 @@ impl AppsPane {
                 self.pool.subscription().map(Message::Pool),
             ]),
             // Esc closes the JSON overlay if one is open, else steps back.
-            AppsView::TxBuilder | AppsView::Approvals => keyboard::listen().map(Message::Key),
+            AppsView::TxBuilder | AppsView::Approvals | AppsView::Bunker => {
+                keyboard::listen().map(Message::Key)
+            }
             // Esc-only keys (never the typed link / project id) plus a 1s
             // countdown tick while something on the pane is counting down.
             AppsView::WalletConnect => self.wc.subscription().map(Message::Wc),
@@ -518,6 +551,7 @@ impl AppsPane {
             AppsView::PrivacyPools => self.pool.view(t, portfolio, recipients).map(Message::Pool),
             AppsView::TxBuilder => self.tx_builder.view(t).map(Message::TxBuilder),
             AppsView::Approvals => self.approvals.view(t).map(Message::Approvals),
+            AppsView::Bunker => self.bunker.view(t).map(Message::Bunker),
             AppsView::WalletConnect => self.wc.view(t).map(Message::Wc),
         };
 
@@ -637,6 +671,14 @@ impl AppsPane {
             "Approvals",
             "Find the allowances you've granted & revoke them",
             Message::OpenApprovalsApp,
+        ));
+        // Bunker manages its own Safes (and creates them), whatever is active.
+        cards = cards.push(app_card(
+            t,
+            bunker_app::KAO_MASCOT,
+            "Bunker",
+            "One-owner Safes whose key is used once, then rotated",
+            Message::OpenBunkerApp,
         ));
         // WalletConnect connects whichever identity is active (it can sign),
         // so the card is always available; it carries the live counts.

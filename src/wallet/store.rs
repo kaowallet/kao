@@ -178,7 +178,6 @@ impl Drop for BunkerSeedRecord {
 }
 
 /// The unsealed bunker seed: the phrase and the next unallocated branch.
-#[allow(dead_code)] // wired by the bunker-mode UI
 pub struct BunkerSeed {
     pub phrase: SecretString,
     pub next_slot: u32,
@@ -1871,7 +1870,6 @@ pub fn create_pp_seed(phrase: &SecretString, passphrase: &SecretString) -> Resul
 
 /// Create the bunker seed — only when none exists (never overwrites a seed
 /// that may own Safes). Starts allocating branches at 0.
-#[allow(dead_code)] // wired by the bunker-mode UI
 pub fn create_bunker_seed(
     phrase: &SecretString,
     passphrase: &SecretString,
@@ -1880,14 +1878,12 @@ pub fn create_bunker_seed(
 }
 
 /// The bunker seed, `None` when bunker mode was never set up.
-#[allow(dead_code)] // wired by the bunker-mode UI
 pub fn load_bunker_seed(passphrase: &SecretString) -> Result<Option<BunkerSeed>, WalletError> {
     load_bunker_seed_from(&db_path(), passphrase)
 }
 
 /// Hand out the next bunker branch, advancing the counter in the same write
 /// transaction (so two allocations can never get the same branch).
-#[allow(dead_code)] // wired by the bunker-mode UI
 pub fn reserve_bunker_slot(passphrase: &SecretString) -> Result<u32, WalletError> {
     reserve_bunker_slot_at(&db_path(), passphrase)
 }

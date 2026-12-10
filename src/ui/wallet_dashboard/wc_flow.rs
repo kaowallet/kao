@@ -4829,6 +4829,7 @@ mod tests {
             guard: None,
             fallback_handler: Some(COMPAT_HANDLER),
             module_guard: None,
+            bunker: None,
             linked_signer_indices: linked,
             sibling_chains: Vec::new(),
             cached_at: 0,

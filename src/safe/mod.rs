@@ -241,7 +241,7 @@ const KNOWN_SINGLETONS: &[KnownSingleton] = &[
     },
 ];
 
-fn classify_implementation(impl_addr: Address) -> Option<&'static str> {
+pub(crate) fn classify_implementation(impl_addr: Address) -> Option<&'static str> {
     KNOWN_SINGLETONS
         .iter()
         .find(|s| s.address == impl_addr)
@@ -761,6 +761,7 @@ pub async fn refresh_one(
         // User configuration, not on-chain state — survives refresh.
         tx_service_url: existing.tx_service_url.clone(),
         module_guard: metadata.module_guard.map(|a| a.into()),
+        bunker: None,
     };
     Ok((new_desc, diff))
 }
@@ -1910,6 +1911,7 @@ mod tests {
             guard: md.guard.map(|a| a.into()),
             fallback_handler: md.fallback_handler.map(|a| a.into()),
             module_guard: md.module_guard.map(|a| a.into()),
+            bunker: None,
             linked_signer_indices: Vec::new(),
             sibling_chains: Vec::new(),
             cached_at: 0,
@@ -2269,6 +2271,7 @@ mod tests {
             guard: None,
             fallback_handler: None,
             module_guard: None,
+            bunker: None,
             linked_signer_indices: vec![3],
             sibling_chains: vec![10],
             cached_at: 100,
@@ -2309,6 +2312,7 @@ mod tests {
             guard: None,
             fallback_handler: None,
             module_guard: None,
+            bunker: None,
             linked_signer_indices: Vec::new(),
             sibling_chains: Vec::new(),
             cached_at: 100,
@@ -2337,6 +2341,7 @@ mod tests {
             guard: None,
             fallback_handler: None,
             module_guard: None,
+            bunker: None,
             linked_signer_indices: Vec::new(),
             sibling_chains: Vec::new(),
             cached_at: 0,
@@ -2370,6 +2375,7 @@ mod tests {
             guard: None,
             fallback_handler: None,
             module_guard: None,
+            bunker: None,
             linked_signer_indices: Vec::new(),
             sibling_chains: Vec::new(),
             cached_at: 0,

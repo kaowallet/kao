@@ -31,8 +31,11 @@ pub use store::{SealedTable, SealedWrite};
 pub(crate) use store::{WC_STATE_ID, write_sealed_at};
 
 pub use store::create_pp_seed;
+// Wired by the bunker-mode UI.
 #[cfg(test)]
 pub(crate) use store::load_wallet_at;
+#[allow(unused_imports)]
+pub use store::{BunkerSeed, create_bunker_seed, load_bunker_seed, reserve_bunker_slot};
 
 pub use store::reset_sealed;
 
@@ -862,6 +865,13 @@ pub struct SafeDescriptor {
     /// Appended after `tx_service_url` for the same postcard reason; see
     /// `store::decode_safe` before appending anything else.
     pub module_guard: Option<[u8; 20]>,
+    /// `Some` for a bunker Safe ([`crate::bunker`]): a 1-of-1 Safe Kao
+    /// deployed whose owner is a bunker-seed key that rotates on every
+    /// operation. Records which key owns it now. Never set for a Safe added
+    /// by address — those have owners Kao doesn't rotate.
+    ///
+    /// Appended after `module_guard` (postcard; see `store::decode_safe`).
+    pub bunker: Option<crate::bunker::BunkerState>,
 }
 
 impl SafeDescriptor {
@@ -3105,6 +3115,7 @@ mod tests {
             guard: None,
             fallback_handler: None,
             module_guard: None,
+            bunker: None,
             linked_signer_indices: linked,
             sibling_chains: Vec::new(),
             cached_at: 0,

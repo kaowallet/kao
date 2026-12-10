@@ -141,14 +141,14 @@ impl Bundler {
     /// before relying on it: a bundler for another chain would otherwise only show up as an
     /// opaque rejection, or as an operation that never lands.
     pub async fn check(&self) -> Result<(), AaError> {
-        let chain: U64 = self.request("eth_chainId", ()).await?;
+        let chain: U64 = self.request("eth_chainId", NO_PARAMS).await?;
         if chain != U64::from(self.chain_id) {
             return Err(AaError::Mismatch(format!(
                 "bundler serves chain {chain}, not chain {}",
                 self.chain_id
             )));
         }
-        let supported: Vec<Address> = self.request("eth_supportedEntryPoints", ()).await?;
+        let supported: Vec<Address> = self.request("eth_supportedEntryPoints", NO_PARAMS).await?;
         if !supported.contains(&self.entry_point.address()) {
             return Err(AaError::Mismatch(format!(
                 "bundler does not support {}",
@@ -231,6 +231,11 @@ impl Bundler {
             .map_err(map_rpc_error)
     }
 }
+
+/// Params for a method that takes none: `[]`. Not `()`: `raw_request` serializes `&params`, and
+/// a reference is not zero-sized, so alloy sends `"params": null`, which strict bundlers
+/// (Pimlico) reject as "expected array, received null".
+const NO_PARAMS: [(); 0] = [];
 
 /// A JSON-RPC error keeps its code and message (that is where `AA21 didn't pay prefund` and the
 /// like arrive); anything else is a transport failure. Both carry remote text, so both are
@@ -336,6 +341,10 @@ pub(super) mod tests {
             .unwrap();
         let methods: Vec<_> = calls.lock().unwrap().iter().map(|c| c.0.clone()).collect();
         assert_eq!(methods, ["eth_chainId", "eth_supportedEntryPoints"]);
+        // Strict bundlers reject `"params": null` (and a missing `params`): send `[]`.
+        for (method, params) in calls.lock().unwrap().iter() {
+            assert_eq!(params, &json!([]), "{method}");
+        }
 
         let wrong_chain = Bundler::new(url.clone(), EntryPoint::V07, 8453)
             .check()

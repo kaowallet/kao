@@ -7030,10 +7030,12 @@ impl WalletScreen {
                     pane.set_checks(checks.clone());
                 }
                 self.modal = Modal::Receive(pane);
+                // Open the chrome before handing back the address check: a modal shown without
+                // it can't start its close, so Escape, ✕ and the backdrop would all do nothing.
+                self.chrome.open();
                 if let Some(asking) = asking {
                     return (asking, None);
                 }
-                self.chrome.open();
             }
             Message::AddressChecked(address, answers) => {
                 if let Some(checks) = self.address_checks.get_mut(&address) {

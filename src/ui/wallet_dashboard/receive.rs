@@ -9,12 +9,14 @@ use std::time::Duration;
 use alloy::primitives::Address;
 use iced::border::Radius;
 use iced::keyboard;
-use iced::widget::{Space, button, column, container, qr_code, text};
+use iced::widget::{Space, button, column, container, qr_code, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task};
 
 use crate::ui::address_check::AddressChecks;
 use crate::ui::kao_theme::KaoTheme;
-use crate::ui::kao_widgets::{black, colored_address, hover_fill, kao_fit, modal_wrapper};
+use crate::ui::kao_widgets::{
+    black, colored_address, ghost_button, hover_fill, kao_fit, modal_wrapper,
+};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -243,13 +245,20 @@ impl ReceivePane {
             (None, Some(_)) => unreachable!("a refusal comes from the checks"),
         }
 
+        // The ✕ floats over the header's top-right corner (the same control Swap has), so it
+        // adds no height to the centred column beneath it.
+        let close =
+            container(ghost_button(t, text("✕").size(15).color(t.sub)).on_press(Message::Close))
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right);
+
         modal_wrapper(
             t,
             480.0,
             progress,
             Message::Close,
             Message::BoxClickIgnored,
-            content.into(),
+            stack![content, close].into(),
         )
     }
 }
@@ -428,8 +437,8 @@ mod tests {
         );
     }
 
-    /// A click on the card is swallowed (`BoxClickIgnored`); only the
-    /// backdrop and Escape close the modal.
+    /// A click on the card is swallowed (`BoxClickIgnored`); the backdrop
+    /// and Escape (and the ✕, below) close the modal.
     #[test]
     fn backdrop_and_escape_close_but_an_inside_click_does_not() {
         let t = theme();
@@ -475,6 +484,22 @@ mod tests {
             matches!(outcome, Some(Outcome::Closed)),
             "Escape should close the modal"
         );
+    }
+
+    /// The modal has a ✕ in its corner, and pressing it closes the modal.
+    #[test]
+    fn the_close_button_closes_the_modal() {
+        let mut p = pane();
+        let messages = {
+            let mut ui = simulator(p.view(theme(), 1.0));
+            ui.click("✕").expect("the close button is rendered");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::Close]),
+            "the ✕ should publish only Close, got {messages:?}"
+        );
+        assert!(matches!(apply(&mut p, messages), Some(Outcome::Closed)));
     }
 
     /// A smart account's address a chain disagrees on: no QR code, no address to copy, and a

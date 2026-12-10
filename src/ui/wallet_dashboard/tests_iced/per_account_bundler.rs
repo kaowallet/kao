@@ -130,6 +130,40 @@ fn receive_asks_each_chain_about_a_smart_accounts_address() {
     assert_eq!(again.units(), 0, "nothing left to ask");
 }
 
+/// Escape (and ✕) close Receive on a smart account whose address the chains are still being
+/// asked about. The ask used to return before the modal's chrome opened, so the close it asked
+/// for never started and the modal stayed up.
+#[test]
+fn escape_closes_receive_while_the_chains_are_still_being_asked() {
+    use iced::keyboard;
+    for close in [
+        super::super::receive::Message::Key(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }),
+        super::super::receive::Message::Close,
+    ] {
+        let (mut screen, address) = screen_on(test_support::security_key_account());
+        let (task, _) = screen.update(Message::OpenReceive);
+        assert!(task.units() > 0, "the chains are asked");
+        assert!(screen.address_checks[&address].is_pending());
+
+        let _ = screen.update(Message::Receive(close.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = screen.update(Message::Tick);
+        assert!(
+            matches!(screen.modal, Modal::None),
+            "{close:?} should close Receive, modal is {}",
+            screen.modal.name()
+        );
+    }
+}
+
 #[test]
 fn receive_asks_nothing_for_an_account_that_isnt_a_smart_account() {
     let (mut screen, address) = screen_on(view_only_account(Address::repeat_byte(0x42)));

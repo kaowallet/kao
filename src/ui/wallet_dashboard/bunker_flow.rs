@@ -467,23 +467,33 @@ impl WalletScreen {
             index = state.index,
             "bunker: owner key rotated",
         );
-        if let Some(s) = self.safes.iter_mut().find(|s| s.key() == safe) {
-            s.bunker = Some(state);
-            s.owners = vec![owner.into()];
-            s.threshold = 1;
-        }
+        let outcome = self.bunker_record_advance(safe, state, owner);
+        let (task, _notice) = self.finish_bunker(Ok(hash));
+        // The App persists the new position; a rotation's notice is folded in
+        // as a log line (one outcome per update).
+        (task, outcome)
+    }
+
+    /// Mirror a bunker Safe's new key-chain position and owner, and ask the
+    /// App to persist it.
+    pub(super) fn bunker_record_advance(
+        &mut self,
+        safe: SafeKey,
+        state: BunkerState,
+        owner: Address,
+    ) -> Option<Outcome> {
+        let s = self.safes.iter_mut().find(|s| s.key() == safe)?;
+        s.bunker = Some(state);
+        s.owners = vec![owner.into()];
+        s.threshold = 1;
         let rows = self.bunker_rows();
         self.apps.bunker_pane().set_rows(rows);
-        let outcome = Outcome::BunkerAdvance {
+        Some(Outcome::BunkerAdvance {
             address: safe.0,
             chain_id: safe.1,
             state,
             owner,
-        };
-        let (task, _notice) = self.finish_bunker(Ok(hash));
-        // The App persists the new position; a rotation's notice is folded in
-        // as a log line (one outcome per update).
-        (task, Some(outcome))
+        })
     }
 
     /// Report a bunker operation's end to the flow that asked: a smart
@@ -843,7 +853,7 @@ impl WalletScreen {
 /// decoded from the prepared batch's own bytes, not from `legs`, so the card
 /// can't show a call the batch doesn't make.
 #[allow(clippy::too_many_arguments)]
-fn spawn_bunker_prepare(
+pub(super) fn spawn_bunker_prepare(
     network: Arc<dyn BalanceFetcher>,
     seq: u64,
     root: Arc<BunkerRoot>,

@@ -671,6 +671,19 @@ pub enum WcSignPlan {
         data_hash: B256,
         pin: B256,
     },
+    /// A dapp request to a bunker Safe (`crate::bunker`): a transaction (one `Leg::Call`) or a
+    /// message (one `Leg::SignMessage` of its EIP-191 / EIP-712 hash, recorded on chain by
+    /// `SignMessageLib` and answered `0x`), carried by the Safe's rotating batch.
+    Bunker {
+        safe: crate::wallet::SafeKey,
+        /// What the dapp asked for, as legs. Kept to check the prepared batch carries exactly
+        /// these.
+        legs: Vec<crate::bunker::rotate::Leg>,
+        /// For a message: the hash `isValidSignature` will be asked about.
+        message: Option<B256>,
+        /// The batch the review shows, pinned when its prepare lands. Confirm sends exactly it.
+        prepared: Option<Box<crate::bunker::exec::Prepared>>,
+    },
     /// A message from a security-key smart account: reviewed as an EOA's would be, answered
     /// with a signature the account's contract checks (ERC-1271, wrapped per ERC-6492 while
     /// the account is undeployed).

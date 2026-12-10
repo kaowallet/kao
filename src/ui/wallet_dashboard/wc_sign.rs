@@ -821,6 +821,85 @@ pub(super) fn spawn_send_eoa_tx(
 /// leaves the review confirmable (wrong PIN, no touch). From the moment it is handed over, any
 /// failure is classed [`FailureClass::Unconfirmed`]: the operation may be on its way, so the
 /// review can only be closed, which tells the dapp so.
+/// A dapp request to a bunker Safe: the current owner key sends the pinned batch; the answer
+/// comes once it is in a block and the Safe's owner is the next key — for a message, only then
+/// does `isValidSignature` accept it. The new key-chain position rides along for the App.
+pub(super) fn spawn_bunker(
+    network: Arc<dyn BalanceFetcher>,
+    rt: WcRuntime,
+    key: WcKey,
+    root: Arc<crate::bunker::keys::BunkerRoot>,
+    prepared: crate::bunker::exec::Prepared,
+    kind: WcSignKind,
+) -> Task<Message> {
+    let live = rt.before_send_guard(key.clone());
+    let tag = SignTag::WalletConnect {
+        key: key.clone(),
+        kind,
+    };
+    Task::perform(
+        async move {
+            let safe = (prepared.safe.into_array(), prepared.chain.chain_id());
+            let mut advance = None;
+            let result = async {
+                still_live(&live)?;
+                let provider = network
+                    .provider(prepared.chain)
+                    .await
+                    .ok_or_else(|| Failure::retry("no execution RPCs configured"))?;
+                let hash =
+                    match crate::bunker::exec::execute(&provider, &root, &prepared, Some(&live))
+                        .await
+                    {
+                        Ok(sent) => sent.hash,
+                        Err(crate::safe::tx::ExecSendError::NotSent(e)) => {
+                            return Err(Failure::retry(e));
+                        }
+                        // On the wire: its fate is the receipt's to tell.
+                        Err(crate::safe::tx::ExecSendError::Unconfirmed { hash, .. }) => hash,
+                    };
+                // From here the key has signed: never offer the same batch again.
+                crate::cow::onchain::wait_for_receipt(&provider, hash, 80)
+                    .await
+                    .map_err(|e| {
+                        Failure::stale(format!(
+                            "Transaction {hash:#x} was sent but Kao couldn't confirm it ({e}). \
+                             Look it up before asking the dapp again."
+                        ))
+                    })?;
+                let mut last = String::new();
+                for _ in 0..5 {
+                    match crate::bunker::exec::confirm(network.as_ref(), &prepared).await {
+                        Ok(state) => {
+                            advance = Some((safe, state, prepared.rotation.next));
+                            return Ok(match kind {
+                                WcSignKind::BunkerMessage => SignOutcome::Signature(Bytes::new()),
+                                _ => SignOutcome::Tx(hash),
+                            });
+                        }
+                        Err(e) => last = e,
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(Failure::stale(format!(
+                    "Transaction {hash:#x} is in a block, but the Safe's owner didn't move on \
+                     ({last}). Look it up before asking the dapp again."
+                )))
+            }
+            .await;
+            (settle(&rt, &key, result), advance)
+        },
+        move |(result, advance)| Message::BunkerWcDone {
+            signed: Box::new(Message::Signed {
+                tag,
+                signer: None,
+                result,
+            }),
+            advance,
+        },
+    )
+}
+
 pub(super) fn spawn_send_user_op(
     rt: WcRuntime,
     key: WcKey,

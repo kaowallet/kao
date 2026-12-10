@@ -181,11 +181,21 @@ enum WcSignerCtx {
         chain: Chain,
         signable_indices: Vec<u32>,
     },
+    /// A bunker Safe: no wallet account owns it; its one-time key comes from the bunker seed.
+    Bunker {
+        descriptor: crate::wallet::SafeDescriptor,
+        chain: Chain,
+    },
 }
 
 /// What a confirmed review runs, decided — and every refusal raised — before the request is
 /// claimed for signing, so a refusal leaves it InReview with the overlay intact.
 enum Ceremony {
+    /// A bunker Safe's request: its current key sends the pinned batch.
+    Bunker {
+        prepared: Box<crate::bunker::exec::Prepared>,
+        kind: WcSignKind,
+    },
     Personal {
         desc: AccountDescriptor,
         from: Address,
@@ -286,6 +296,12 @@ fn wc_stream_msg(item: (u64, wc::WcStreamItem)) -> Message {
 /// transaction may be on its way); a transaction sent but unacknowledged → requeued, unanswered;
 /// else −32603. Every other message is ignored. The parked signer (if any) is dropped.
 pub fn handle_orphan_message(msg: Message, slot: &WcSlot) {
+    // A bunker Safe's answer carries its key-chain advance, which a later bunker operation
+    // re-derives from the chain (`exec::reconcile`): only the answer matters here.
+    let msg = match msg {
+        Message::BunkerWcDone { signed, .. } => *signed,
+        m => m,
+    };
     let Message::Signed {
         tag: SignTag::WalletConnect { key, kind },
         signer,
@@ -323,7 +339,13 @@ fn answer_value(kind: WcSignKind, outcome: &SignOutcome) -> Result<serde_json::V
         // Safe{Wallet} convention), which Safe-aware dapps resolve via the Transaction Service.
         // An operation answers with the hash of the transaction that included it: the one a dapp
         // can find a receipt for.
-        (K::EoaTx | K::SafeExecute | K::UserOp, SignOutcome::Tx(hash)) => Ok(hex(hash.as_slice())),
+        (K::EoaTx | K::SafeExecute | K::UserOp | K::Bunker, SignOutcome::Tx(hash)) => {
+            Ok(hex(hash.as_slice()))
+        }
+        // A bunker Safe's message is signed on chain (`SignMessageLib`): the signature a dapp
+        // passes back to `isValidSignature` is empty, which the 1.4.1 fallback handler resolves
+        // against the Safe's `signedMessages`.
+        (K::BunkerMessage, SignOutcome::Signature(sig)) if sig.is_empty() => Ok(hex(&[])),
         (K::SafePropose, SignOutcome::SafeProposed(hash)) => Ok(hex(hash.as_slice())),
         // An EOA signature is exactly r‖s‖v; a Safe's EIP-1271 blob is one 65-byte owner
         // signature per signer. Anything else is a wiring bug, never something to send.
@@ -628,6 +650,43 @@ fn prepared_user_op(review: &mut SignReview) {
     review.confirm_label = Some("Sign & send".to_string());
     review.confirm_disabled = shown.shortfall().is_some();
     *prepared = Some(shown);
+    review.armed_at = Some(Instant::now());
+}
+
+/// [`WalletScreen::wc_on_prepared`] for a dapp request to a bunker Safe: pin the batch the card
+/// was drawn from (reviewed == sent), check it carries exactly the dapp's legs, and arm.
+fn prepared_bunker(review: &mut SignReview) {
+    let SignAction::WalletConnect {
+        plan:
+            WcSignPlan::Bunker {
+                safe,
+                legs,
+                prepared,
+                ..
+            },
+        ..
+    } = &mut review.action
+    else {
+        return;
+    };
+    let shown = review.steps.iter().find_map(|s| match s {
+        SignStep::Bunker(r) => Some(r.prepared.clone()),
+        _ => None,
+    });
+    let carries_the_legs = |p: &crate::bunker::exec::Prepared| {
+        p.safe == Address::from(safe.0)
+            && crate::bunker::rotate::unwrap(p.safe, &p.input).is_ok_and(|(l, _)| l == *legs)
+    };
+    let Some(shown) = shown.filter(carries_the_legs) else {
+        error!("wc: the prepared bunker batch doesn't carry the dapp's request");
+        review.error =
+            Some("Kao couldn't prepare this request — cancel and ask the dapp again.".to_string());
+        review.confirm_disabled = true;
+        return;
+    };
+    review.confirm_label = Some("Send & rotate key".to_string());
+    review.confirm_disabled = false;
+    *prepared = Some(Box::new(shown));
     review.armed_at = Some(Instant::now());
 }
 
@@ -1103,7 +1162,7 @@ impl WalletScreen {
     pub(super) fn wc_active_identity(&self) -> Option<wc::WcIdentity> {
         if self.active_safe.is_some() {
             let d = self.active_safe_descriptor()?;
-            if strict_signable_indices(d, &self.accounts).is_empty() {
+            if d.bunker.is_none() && strict_signable_indices(d, &self.accounts).is_empty() {
                 return None;
             }
             return Some(wc::WcIdentity::Safe {
@@ -1170,10 +1229,13 @@ impl WalletScreen {
                         version: d.version.clone(),
                         threshold: d.threshold,
                         owner_count: u32::try_from(d.owners.len()).unwrap_or(u32::MAX),
-                        local_signers: u32::try_from(
-                            strict_signable_indices(d, &self.accounts).len(),
-                        )
-                        .unwrap_or(u32::MAX),
+                        // A bunker Safe's one owner is always this wallet's (its bunker seed).
+                        local_signers: if d.bunker.is_some() {
+                            1
+                        } else {
+                            u32::try_from(strict_signable_indices(d, &self.accounts).len())
+                                .unwrap_or(u32::MAX)
+                        },
                         // Only a handler that implements EIP-1271 for this Safe's version lets
                         // the Safe validate a message signature; with any other, every owner
                         // would sign for nothing.
@@ -1225,7 +1287,9 @@ impl WalletScreen {
         out.extend(
             self.safes
                 .iter()
-                .filter(|d| !strict_signable_indices(d, &self.accounts).is_empty())
+                .filter(|d| {
+                    d.bunker.is_some() || !strict_signable_indices(d, &self.accounts).is_empty()
+                })
                 .map(|d| wc::WcIdentity::Safe {
                     address: d.address(),
                     chain_id: d.chain_id,
@@ -1283,6 +1347,18 @@ impl WalletScreen {
                 }
                 crate::safe::tx::ensure_signable_version(&d.version)
                     .map_err(|e| wc::Refusal::unsupported("This Safe can't sign from Kao.", e))?;
+                if d.bunker.is_some() {
+                    if self.bunker_root.is_none() {
+                        return Err(wc::Refusal::unsupported(
+                            "This bunker Safe can't sign yet.",
+                            "the bunker seed isn't loaded — open the Bunker app in Kao",
+                        ));
+                    }
+                    return Ok(WcSignerCtx::Bunker {
+                        descriptor: d.clone(),
+                        chain,
+                    });
+                }
                 let signable_indices = strict_signable_indices(d, &self.accounts);
                 if signable_indices.is_empty() {
                     return Err(wc::Refusal::unsupported(
@@ -1693,6 +1769,7 @@ impl WalletScreen {
         match plan {
             WcSignPlan::EoaTx { .. } => prepared_eoa_tx(review, &self.portfolio),
             WcSignPlan::UserOp { .. } => prepared_user_op(review),
+            WcSignPlan::Bunker { .. } => prepared_bunker(review),
             WcSignPlan::SafeTx {
                 unconfirmed: Some(_),
                 ..
@@ -1933,7 +2010,11 @@ impl WalletScreen {
                 } => caps.typed_data(),
                 WcSignPlan::EoaTx { .. }
                 | WcSignPlan::SafeTx { .. }
-                | WcSignPlan::UserOp { .. } => caps.transactions(),
+                | WcSignPlan::UserOp { .. }
+                | WcSignPlan::Bunker { message: None, .. } => caps.transactions(),
+                WcSignPlan::Bunker {
+                    message: Some(_), ..
+                } => caps.messages(),
             },
             None => Err(wc::Refusal::unauthorized(IDENTITY_GONE_DETAIL)),
         };
@@ -1943,7 +2024,8 @@ impl WalletScreen {
         }
         match &plan {
             // Nothing to sign until the operation is prepared and pinned.
-            WcSignPlan::UserOp { prepared: None, .. } => return Err(Task::none()),
+            WcSignPlan::UserOp { prepared: None, .. }
+            | WcSignPlan::Bunker { prepared: None, .. } => return Err(Task::none()),
             // A transaction already left for this request (`unconfirmed: Some`): Confirm can only
             // send those bytes again, never quote or sign anew — the ceremony below.
             WcSignPlan::EoaTx {
@@ -2017,6 +2099,26 @@ impl WalletScreen {
     ) -> Task<Message> {
         let network = self.network.clone();
         match ceremony {
+            Ceremony::Bunker { prepared, kind } => {
+                let Some(root) = self.bunker_root.clone() else {
+                    // Checked in the signer context; the seed went with a lock.
+                    return Task::done(Message::Signed {
+                        tag: SignTag::WalletConnect { key, kind },
+                        signer: None,
+                        result: Err("the bunker seed isn't loaded".to_string()),
+                    });
+                };
+                info!(
+                    safe = %prepared.safe,
+                    index = prepared.state.index,
+                    "wc: sending a dapp request from a bunker Safe"
+                );
+                // Nothing is parked (the bunker key signs); the busy flag keeps every other
+                // signature out until the result lands.
+                self.order_op_in_flight = true;
+                self.wc_begin_signing(Some(SigningKind::Bunker));
+                wc_sign::spawn_bunker(network, rt, key, root, *prepared, kind)
+            }
             Ceremony::Personal {
                 desc,
                 from,
@@ -2524,6 +2626,12 @@ impl WalletScreen {
             (wc::WcCall::SendTransaction(tx), WcSignerCtx::Safe { descriptor, .. }) => {
                 self.wc_safe_tx_review(head, &req, tx, descriptor)
             }
+            (
+                wc::WcCall::SendTransaction(_)
+                | wc::WcCall::PersonalSign(_)
+                | wc::WcCall::SignTypedData(_),
+                WcSignerCtx::Bunker { descriptor, chain },
+            ) => self.wc_bunker_review(head, &req, descriptor, *chain, &caps),
             // Excluded by the capability check above.
             (wc::WcCall::SwitchChain { .. } | wc::WcCall::Accounts | wc::WcCall::ChainId, _) => {
                 Err(wc::Refusal::failed("this request needs no review"))
@@ -3166,6 +3274,129 @@ impl WalletScreen {
         Ok((review, task.unwrap_or_else(Task::none)))
     }
 
+    /// A dapp request to a bunker Safe. A transaction is the dapp's call as a leg; a message is
+    /// reviewed as an EOA's would be (the same panels and pins) and becomes a `SignMessageLib`
+    /// leg of its hash. Either way the batch, with the key handover, is prepared and shown under
+    /// it, and that batch is what Confirm sends.
+    fn wc_bunker_review(
+        &self,
+        head: ReviewHead,
+        req: &wc::QueuedRequest,
+        descriptor: &crate::wallet::SafeDescriptor,
+        chain: Chain,
+        caps: &wc::IdentityCaps,
+    ) -> Result<(SignReview, Task<Message>), wc::Refusal> {
+        let safe = descriptor.address();
+        if req.chain_id != descriptor.chain_id || head.net.chain_id() != descriptor.chain_id {
+            return Err(wc::Refusal::invalid_params(
+                "The request's chain doesn't match the Safe.",
+                "the request is for a different chain than the Safe's",
+            ));
+        }
+        let (Some(state), Some(root)) = (descriptor.bunker, self.bunker_root.clone()) else {
+            return Err(wc::Refusal::failed(
+                "not a bunker Safe with its seed loaded",
+            ));
+        };
+        let seq = head.seq;
+        let (mut review, legs, message) = match &req.call {
+            wc::WcCall::SendTransaction(tx) => {
+                if tx.from != safe {
+                    return Err(wc::Refusal::unauthorized(
+                        "the transaction names a different sender than the session's Safe",
+                    ));
+                }
+                if tx.chain_id != descriptor.chain_id {
+                    return Err(wc::Refusal::invalid_params(
+                        "The transaction's chain doesn't match the request.",
+                        "the transaction's chain id doesn't match the request's chain",
+                    ));
+                }
+                let legs = vec![crate::bunker::rotate::Leg::Call {
+                    to: tx.to,
+                    value: tx.value,
+                    data: tx.data.clone(),
+                }];
+                let review = SignReview::pending(
+                    head.title,
+                    head.subtitle,
+                    vec![SignStep::WcOrigin(head.origin)],
+                    ignored_note(&tx.ignored),
+                    seq,
+                    SignAction::WalletConnect {
+                        key: head.key,
+                        plan: WcSignPlan::Bunker {
+                            safe: descriptor.key(),
+                            legs: legs.clone(),
+                            message: None,
+                            prepared: None,
+                        },
+                    },
+                );
+                (review, legs, None)
+            }
+            wc::WcCall::PersonalSign(_) | wc::WcCall::SignTypedData(_) => {
+                // The EOA review of the message: its panels, and the hash it pins.
+                let (mut review, _) = match &req.call {
+                    wc::WcCall::PersonalSign(p) => self.wc_personal_review(head, p, safe, caps)?,
+                    wc::WcCall::SignTypedData(t) => {
+                        self.wc_typed_review(head, t, safe, caps, req.chain_id)?
+                    }
+                    _ => return Err(wc::Refusal::failed("not a message request")),
+                };
+                let SignAction::WalletConnect { plan, .. } = &mut review.action else {
+                    return Err(wc::Refusal::failed("not a dapp request's review"));
+                };
+                // The EIP-191 hash of the message, or the typed data's EIP-712 digest (asserted
+                // equal to `eip712_signing_hash()` at admission): what the dapp will hand
+                // `isValidSignature`.
+                let digest = match plan {
+                    WcSignPlan::Personal { pin, .. } => *pin,
+                    WcSignPlan::Typed { pin, .. } => pin.digest,
+                    _ => return Err(wc::Refusal::failed("not a message request")),
+                };
+                let legs = vec![crate::bunker::rotate::Leg::SignMessage { digest }];
+                *plan = WcSignPlan::Bunker {
+                    safe: descriptor.key(),
+                    legs: legs.clone(),
+                    message: Some(digest),
+                    prepared: None,
+                };
+                (review, legs, Some(digest))
+            }
+            _ => return Err(wc::Refusal::failed("this request needs no review")),
+        };
+        // Nothing is armed until the batch is prepared and pinned.
+        review.legs_loading = true;
+        review.armed_at = None;
+        review.confirm_label = None;
+        review.note = join_notes(
+            review.note.take(),
+            Some(match message {
+                Some(_) => "Signed on chain: this Safe records the message (SignMessageLib) in \
+                            a transaction its one-time key sends, which also hands the Safe to a \
+                            fresh key. The dapp gets an empty signature, which the Safe \
+                            validates (EIP-1271). It costs a fee."
+                    .to_string(),
+                None => "A bunker operation: this operation's one-time key sends it, and the \
+                         same transaction hands the Safe to a key that has never signed."
+                    .to_string(),
+            }),
+        );
+        let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
+        let task = super::bunker_flow::spawn_bunker_prepare(
+            self.network.clone(),
+            seq,
+            root,
+            safe,
+            chain,
+            state,
+            Box::pin(async move { Ok(legs) }),
+            local_names,
+        );
+        Ok((review, task))
+    }
+
     fn wc_safe_tx_review(
         &self,
         head: ReviewHead,
@@ -3317,6 +3548,29 @@ impl WalletScreen {
         const OWNERS_MOVED: &str = "This Safe's owner keys in Kao changed since the review \
                                     opened — cancel and ask the dapp again.";
         match (plan, ctx) {
+            (
+                WcSignPlan::Bunker {
+                    safe,
+                    message,
+                    prepared: Some(prepared),
+                    ..
+                },
+                WcSignerCtx::Bunker { descriptor, .. },
+            ) if descriptor.key() == safe
+                && prepared.safe == descriptor.address()
+                && descriptor.bunker.is_some_and(|b| {
+                    b.slot == prepared.state.slot && b.index <= prepared.state.index
+                }) =>
+            {
+                Ok(Ceremony::Bunker {
+                    prepared,
+                    kind: if message.is_some() {
+                        WcSignKind::BunkerMessage
+                    } else {
+                        WcSignKind::Bunker
+                    },
+                })
+            }
             (
                 WcSignPlan::Personal { from, message, pin },
                 WcSignerCtx::Eoa { address, desc, .. },
@@ -4136,7 +4390,10 @@ impl WalletScreen {
     /// Refresh what a completed signature changed.
     fn wc_refresh_after(&mut self, kind: WcSignKind) -> Task<Message> {
         match kind {
-            WcSignKind::EoaTx | WcSignKind::UserOp => Task::batch([
+            WcSignKind::EoaTx
+            | WcSignKind::UserOp
+            | WcSignKind::Bunker
+            | WcSignKind::BunkerMessage => Task::batch([
                 self.refresh_verification_task(),
                 self.fetch_portfolio_task(),
             ]),
@@ -5466,6 +5723,34 @@ mod tests {
             ),
             Ok(hex(&blob))
         );
+    }
+
+    #[test]
+    fn bunker_answers_are_a_tx_hash_or_an_empty_on_chain_signature() {
+        let h = B256::repeat_byte(0xab);
+        assert_eq!(
+            answer_value(WcSignKind::Bunker, &SignOutcome::Tx(h)),
+            Ok(json!(format!("0x{}", alloy::hex::encode(h))))
+        );
+        // Signed on chain: the dapp's `isValidSignature(hash, 0x)` reads `signedMessages`.
+        assert_eq!(
+            answer_value(
+                WcSignKind::BunkerMessage,
+                &SignOutcome::Signature(Bytes::new())
+            ),
+            Ok(json!("0x"))
+        );
+        // Never an off-chain signature, which the next key rotation would orphan, nor a hash
+        // in place of the empty signature.
+        assert!(
+            answer_value(
+                WcSignKind::BunkerMessage,
+                &SignOutcome::Signature(Bytes::from(vec![1; 65]))
+            )
+            .is_err()
+        );
+        assert!(answer_value(WcSignKind::BunkerMessage, &SignOutcome::Tx(h)).is_err());
+        assert!(answer_value(WcSignKind::Bunker, &SignOutcome::Signature(Bytes::new())).is_err());
     }
 
     #[test]

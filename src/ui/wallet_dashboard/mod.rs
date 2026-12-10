@@ -315,6 +315,10 @@ pub enum WcSignKind {
     SafeExecute,
     SafePropose,
     SafeMessage,
+    /// A bunker Safe's transaction, answered with the hash of the transaction that carried it.
+    Bunker,
+    /// A bunker Safe's message, signed on chain and answered `0x`.
+    BunkerMessage,
 }
 
 #[derive(Debug, Clone)]
@@ -553,6 +557,12 @@ pub enum Message {
     BunkerSetupDone {
         plan: crate::bunker::setup::SetupPlan,
         result: Result<Box<SafeDescriptor>, String>,
+    },
+    /// A dapp request to a bunker Safe finished: `signed` is the `Message::Signed` that answers
+    /// the dapp; `advance` the Safe's new key-chain position when its owner moved on.
+    BunkerWcDone {
+        signed: Box<Message>,
+        advance: Option<(crate::wallet::SafeKey, crate::bunker::BunkerState, Address)>,
     },
     /// The Bunker app's funding check for a setup key.
     BunkerFunding {
@@ -7874,6 +7884,12 @@ impl WalletScreen {
             }
             Message::BunkerSetupDone { plan, result } => {
                 return self.on_bunker_setup_done(plan, result.map(|d| *d));
+            }
+            Message::BunkerWcDone { signed, advance } => {
+                let outcome = advance.and_then(|(safe, state, owner)| {
+                    self.bunker_record_advance(safe, state, owner)
+                });
+                return (Task::done(*signed), outcome);
             }
             Message::BunkerFunding { seq, result } => {
                 self.apps.bunker_pane().on_funding(seq, result);

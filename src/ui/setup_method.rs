@@ -170,7 +170,7 @@ impl SetupMethodScreen {
             t.a1,
             "4",
             "Hardware Wallet",
-            "Connect a Ledger or Trezor device",
+            "Connect a Ledger, Trezor or security key",
             Message::ConnectHardwareWallet,
         );
         let watch_card = method_card(
@@ -296,6 +296,18 @@ mod tests {
                 ]
             ),
             "{messages:?}"
+        );
+    }
+
+    /// A security-key account is added through the hardware card, so the card has to say so:
+    /// with only "Ledger or Trezor" on it, nobody looked there.
+    #[test]
+    fn the_hardware_card_mentions_security_keys() {
+        let screen = SetupMethodScreen::default();
+        assert!(
+            simulator(screen.view())
+                .find("Connect a Ledger, Trezor or security key")
+                .is_ok()
         );
     }
 

@@ -11,8 +11,8 @@
 //! attention, toasts, and the balance / Safe-queue refreshes after a dapp transaction was sent.
 
 use super::sign_review::{
-    OwnerEthSign, SignAction, SignReview, SignStep, SigningKind, SigningOwner, WcOriginCard,
-    WcSafeMessageInner, WcSignPlan,
+    KeyMessageSource, OwnerEthSign, SignAction, SignReview, SignStep, SigningKind, SigningOwner,
+    WcOriginCard, WcSafeMessageInner, WcSignPlan,
 };
 use super::tx_details::short_hash;
 use super::*;
@@ -206,6 +206,19 @@ enum Ceremony {
         plan: crate::wallet::tx::SendPlan,
         quote: TxQuote,
     },
+    /// A security-key smart account's operation: signed on the key, sent to the bundler and
+    /// waited for, all in one task.
+    UserOp {
+        account: Box<dyn crate::aa::account::Account>,
+        prepared: crate::aa::send::Prepared,
+        bundler: crate::aa::bundler::Bundler,
+    },
+    /// A security-key smart account's message: signed on the key and checked against the
+    /// account's contract, all in one task.
+    KeyMessage {
+        account: Box<dyn crate::aa::account::Account>,
+        job: wc_sign::KeyMessageJob,
+    },
     /// The transaction already signed for this request, sent again byte for byte.
     EoaResend {
         chain: crate::chain::NetworkId,
@@ -308,7 +321,9 @@ fn answer_value(kind: WcSignKind, outcome: &SignOutcome) -> Result<serde_json::V
         // Execute: the executor's `execTransaction` hash — real and minable, so a dapp that
         // isn't Safe-aware can still wait for its receipt. Propose: the safeTxHash (the
         // Safe{Wallet} convention), which Safe-aware dapps resolve via the Transaction Service.
-        (K::EoaTx | K::SafeExecute, SignOutcome::Tx(hash)) => Ok(hex(hash.as_slice())),
+        // An operation answers with the hash of the transaction that included it: the one a dapp
+        // can find a receipt for.
+        (K::EoaTx | K::SafeExecute | K::UserOp, SignOutcome::Tx(hash)) => Ok(hex(hash.as_slice())),
         (K::SafePropose, SignOutcome::SafeProposed(hash)) => Ok(hex(hash.as_slice())),
         // An EOA signature is exactly r‖s‖v; a Safe's EIP-1271 blob is one 65-byte owner
         // signature per signer. Anything else is a wiring bug, never something to send.
@@ -318,6 +333,9 @@ fn answer_value(kind: WcSignKind, outcome: &SignOutcome) -> Result<serde_json::V
         {
             Ok(hex(blob))
         }
+        // A smart account's signature is whatever its contract accepts: never 65 bytes, and
+        // of no fixed length (an undeployed account's carries its deployment).
+        (K::KeyMessage, SignOutcome::Signature(sig)) if sig.len() > 65 => Ok(hex(sig)),
         _ => Err(format!(
             "internal: the {kind:?} signing task produced a result of the wrong shape"
         )),
@@ -510,6 +528,7 @@ fn identity_badge(caps: &wc::IdentityCaps) -> &'static str {
             wc::EoaKind::Local => "Local",
             wc::EoaKind::Ledger => "Ledger",
             wc::EoaKind::Trezor => "Trezor",
+            wc::EoaKind::SecurityKey { .. } => "Security Key",
         },
         wc::IdentityKind::Safe(_) => "Safe",
     }
@@ -521,7 +540,13 @@ fn eoa_kind(desc: &AccountDescriptor) -> Option<wc::EoaKind> {
         AccountDescriptor::Local { .. } => Some(wc::EoaKind::Local),
         AccountDescriptor::Ledger { .. } => Some(wc::EoaKind::Ledger),
         AccountDescriptor::Trezor { .. } => Some(wc::EoaKind::Trezor),
-        AccountDescriptor::ViewOnly { .. } => None,
+        // A contract, bound to a session by address like the rest: it answers transactions with
+        // operations, and messages only where its contract binds the signature to the account.
+        AccountDescriptor::SecurityKey { implementation, .. } => Some(wc::EoaKind::SecurityKey {
+            messages: implementation.signs_messages(),
+        }),
+        // Signing from one isn't wired up yet: until it is, it is watched like a view-only one.
+        AccountDescriptor::ViewOnly { .. } | AccountDescriptor::PostQuantum { .. } => None,
     }
 }
 
@@ -571,6 +596,39 @@ fn wc_fee_caveats(
     }
     out.extend(tx_builder::l1_data_fee_caveat(net).map(str::to_string));
     out
+}
+
+/// [`WalletScreen::wc_on_prepared`] for a dapp transaction from a security-key account: pin the
+/// operation the card was drawn from (reviewed == signed), check it carries exactly the dapp's
+/// call, block Confirm on a shortfall, and arm.
+fn prepared_user_op(review: &mut SignReview) {
+    let SignAction::WalletConnect {
+        plan: WcSignPlan::UserOp { call, prepared, .. },
+        ..
+    } = &mut review.action
+    else {
+        return;
+    };
+    let shown = review.steps.iter().find_map(|s| match s {
+        SignStep::UserOp(r) => Some(r.prepared.clone()),
+        _ => None,
+    });
+    let carries_the_call = |p: &crate::aa::send::Prepared| {
+        crate::aa::erc7579::decode_execute(&p.op.call_data)
+            .is_ok_and(|calls| calls.as_slice() == std::slice::from_ref(call))
+    };
+    let Some(shown) = shown.filter(carries_the_call) else {
+        error!("wc: the prepared operation doesn't carry the dapp's call");
+        review.error = Some(
+            "Kao couldn't prepare this transaction — cancel and ask the dapp again.".to_string(),
+        );
+        review.confirm_disabled = true;
+        return;
+    };
+    review.confirm_label = Some("Sign & send".to_string());
+    review.confirm_disabled = shown.shortfall().is_some();
+    *prepared = Some(shown);
+    review.armed_at = Some(Instant::now());
 }
 
 /// [`WalletScreen::wc_on_prepared`] for a dapp transaction from an EOA: pin the quote the steps
@@ -1055,7 +1113,7 @@ impl WalletScreen {
         }
         // The descriptor, never the live signer: a hardware account's signer is a view-only
         // placeholder until the device connects, and a parked one is mid-signature.
-        self.build_eoa_context().ok()?;
+        eoa_kind(&self.active_signer_descriptor())?;
         Some(wc::WcIdentity::Eoa {
             address: self.address,
         })
@@ -1080,7 +1138,14 @@ impl WalletScreen {
                     identity: *identity,
                     label: identity_label(&desc.display_name(idx)),
                     kind: wc::IdentityKind::Eoa(wc::EoaCaps { kind, safe_owner }),
-                    chains: wc::served_chain_ids(),
+                    chains: match kind {
+                        // Only where the account's validator was checked to work.
+                        wc::EoaKind::SecurityKey { .. } => wc::served_chain_ids()
+                            .into_iter()
+                            .filter(|id| crate::aa::send::supports_chain(*id))
+                            .collect(),
+                        _ => wc::served_chain_ids(),
+                    },
                 })
             }
             wc::WcIdentity::Safe { address, chain_id } => {
@@ -1181,9 +1246,11 @@ impl WalletScreen {
         }
         match *identity {
             wc::WcIdentity::Eoa { address } => {
-                self.build_eoa_context()
-                    .map_err(wc::Refusal::unauthorized)?;
                 let desc = self.active_signer_descriptor();
+                if !desc.is_security_key() {
+                    self.build_eoa_context()
+                        .map_err(wc::Refusal::unauthorized)?;
+                }
                 if self.address != address || account_address(&desc) != Some(address) {
                     return Err(wc::Refusal::unauthorized(
                         "the active account no longer matches this request",
@@ -1625,6 +1692,7 @@ impl WalletScreen {
         };
         match plan {
             WcSignPlan::EoaTx { .. } => prepared_eoa_tx(review, &self.portfolio),
+            WcSignPlan::UserOp { .. } => prepared_user_op(review),
             WcSignPlan::SafeTx {
                 unconfirmed: Some(_),
                 ..
@@ -1634,22 +1702,34 @@ impl WalletScreen {
             } => prepared_safe_tx(review, &self.portfolio, holds.as_ref()),
             // Typed data that is a `SafeTx` (from an EOA, or signed as a Safe's message) prepares
             // the call it confirms: move it into the panel, then arm — Confirm only now went live.
-            WcSignPlan::Typed { .. } | WcSignPlan::SafeMessage { .. } => prepared_typed(review),
+            WcSignPlan::Typed { .. }
+            | WcSignPlan::SafeMessage { .. }
+            | WcSignPlan::KeyMessage {
+                source: KeyMessageSource::Typed { .. },
+                ..
+            } => prepared_typed(review),
             // Pinned and armed at open; nothing is prepared for it.
-            WcSignPlan::Personal { .. } => {}
+            WcSignPlan::Personal { .. }
+            | WcSignPlan::KeyMessage {
+                source: KeyMessageSource::Personal { .. },
+                ..
+            } => {}
         }
     }
 
     /// A dapp transaction's prepare failed (the overlay already shows why, with Confirm blocked):
     /// offer "Re-check", which runs it again in place. Kao's node may simply lag the dapp's, and
     /// the request is still answerable — Cancel stays the way to give up. A Safe review reopened
-    /// on an execution already sent describes that transaction from the node too.
+    /// on an execution already sent describes that transaction from the node too. A smart
+    /// account's operation fails its prepare at the bundler as often as at the node (a busy
+    /// endpoint, a rejected estimate), and nothing was signed for it, so it is prepared afresh.
     pub(super) fn wc_on_prepare_failed(&mut self) {
         if let Some(review) = self.sign_review.as_mut()
             && matches!(
                 review.action,
                 SignAction::WalletConnect {
                     plan: WcSignPlan::EoaTx { .. }
+                        | WcSignPlan::UserOp { .. }
                         | WcSignPlan::SafeTx {
                             unconfirmed: Some(_),
                             ..
@@ -1666,16 +1746,21 @@ impl WalletScreen {
 
     /// "Re-check": re-run a failed dapp-transaction prepare in place (`wc_requote`: a fresh seq,
     /// the request InReview under it; `wc_reprepare_safe_resend` for a Safe execution already
-    /// sent). Signs nothing.
+    /// sent; `wc_reprepare_user_op` for a smart account's operation). Signs nothing.
     pub(super) fn wc_recheck(&mut self) -> Task<Message> {
+        enum Again {
+            EoaTx,
+            SafeResend,
+            UserOp,
+        }
         let Some(review) = self.sign_review.as_ref() else {
             return Task::none();
         };
-        let (key, safe_resend) = match &review.action {
+        let (key, again) = match &review.action {
             SignAction::WalletConnect {
                 key,
                 plan: WcSignPlan::EoaTx { .. },
-            } => (key.clone(), false),
+            } => (key.clone(), Again::EoaTx),
             SignAction::WalletConnect {
                 key,
                 plan:
@@ -1683,7 +1768,11 @@ impl WalletScreen {
                         unconfirmed: Some(_),
                         ..
                     },
-            } => (key.clone(), true),
+            } => (key.clone(), Again::SafeResend),
+            SignAction::WalletConnect {
+                key,
+                plan: WcSignPlan::UserOp { .. },
+            } => (key.clone(), Again::UserOp),
             _ => return Task::none(),
         };
         if !review.secondary_unblocked || review.legs_loading || review.signing_since.is_some() {
@@ -1694,10 +1783,10 @@ impl WalletScreen {
             return Task::none();
         };
         info!("wc: re-checking a dapp transaction whose prepare failed");
-        if safe_resend {
-            self.wc_reprepare_safe_resend(&rt, &key)
-        } else {
-            self.wc_requote(&rt, &key, RECHECK_NOTE.to_string())
+        match again {
+            Again::EoaTx => self.wc_requote(&rt, &key, RECHECK_NOTE.to_string()),
+            Again::SafeResend => self.wc_reprepare_safe_resend(&rt, &key),
+            Again::UserOp => self.wc_reprepare_user_op(&rt, &key),
         }
     }
 
@@ -1791,6 +1880,13 @@ impl WalletScreen {
             _ => None,
         });
         let mode = wc_owner_sig_mode(review);
+        // The key's PIN is typed into this review. Without one there is nothing to ask the key
+        // with, and typing it is all it takes: the review stays confirmable (Enter in the empty
+        // field lands here).
+        if review.needs_pin() && review.key_pin.expose().is_empty() {
+            self.wc_review_error("Enter your security key's PIN first.".to_string(), false);
+            return Err(Task::none());
+        }
         // One signature at a time, across every flow and every WC request.
         let book_signing = self
             .wc_runtime()
@@ -1823,13 +1919,21 @@ impl WalletScreen {
         let capable = match self.wc_caps(&identity) {
             Some(caps) => match &plan {
                 // The opaque-hash rule once more: the classification is a pure function of the pinned bytes.
-                WcSignPlan::Personal { message, .. } => {
-                    caps.personal(&wc::message::classify(message))
-                }
+                WcSignPlan::Personal { message, .. }
+                | WcSignPlan::KeyMessage {
+                    source: KeyMessageSource::Personal { message },
+                    ..
+                } => caps.personal(&wc::message::classify(message)),
                 // Owners sign a SafeMessage under the Safe's own domain, never the raw bytes.
                 WcSignPlan::SafeMessage { .. } => caps.messages(),
-                WcSignPlan::Typed { .. } => caps.typed_data(),
-                WcSignPlan::EoaTx { .. } | WcSignPlan::SafeTx { .. } => caps.transactions(),
+                WcSignPlan::Typed { .. }
+                | WcSignPlan::KeyMessage {
+                    source: KeyMessageSource::Typed { .. },
+                    ..
+                } => caps.typed_data(),
+                WcSignPlan::EoaTx { .. }
+                | WcSignPlan::SafeTx { .. }
+                | WcSignPlan::UserOp { .. } => caps.transactions(),
             },
             None => Err(wc::Refusal::unauthorized(IDENTITY_GONE_DETAIL)),
         };
@@ -1838,6 +1942,8 @@ impl WalletScreen {
             return Err(Task::none());
         }
         match &plan {
+            // Nothing to sign until the operation is prepared and pinned.
+            WcSignPlan::UserOp { prepared: None, .. } => return Err(Task::none()),
             // A transaction already left for this request (`unconfirmed: Some`): Confirm can only
             // send those bytes again, never quote or sign anew — the ceremony below.
             WcSignPlan::EoaTx {
@@ -1950,6 +2056,47 @@ impl WalletScreen {
                 let handoff = self.park_signer_for_order();
                 self.wc_begin_signing(None);
                 wc_sign::spawn_send_eoa_tx(network, rt, key, handoff, desc, plan, quote)
+            }
+            Ceremony::UserOp {
+                account,
+                prepared,
+                bundler,
+            } => {
+                info!(
+                    hash = %format!("{:#x}", prepared.hash),
+                    "wc: signing a dapp transaction as a smart-account operation"
+                );
+                // No signer is parked (the key signs); the busy flag keeps every other
+                // signature out until the result lands.
+                self.order_op_in_flight = true;
+                // The field is emptied either way: a retry types the PIN again.
+                let pin: secrecy::SecretString = self
+                    .sign_review
+                    .as_mut()
+                    .map(|r| std::mem::replace(&mut r.key_pin, "".into()))
+                    .map(|p| p.expose().to_string())
+                    .unwrap_or_default()
+                    .into();
+                self.wc_begin_signing(Some(SigningKind::SecurityKey));
+                wc_sign::spawn_send_user_op(rt, key, account, prepared, bundler, pin)
+            }
+            Ceremony::KeyMessage { account, job } => {
+                info!(
+                    chain_id = job.chain_id,
+                    "wc: signing a message as a smart account"
+                );
+                // As for an operation: nothing parked, the busy flag held, the PIN field
+                // emptied.
+                self.order_op_in_flight = true;
+                let pin: secrecy::SecretString = self
+                    .sign_review
+                    .as_mut()
+                    .map(|r| std::mem::replace(&mut r.key_pin, "".into()))
+                    .map(|p| p.expose().to_string())
+                    .unwrap_or_default()
+                    .into();
+                self.wc_begin_signing(Some(SigningKind::SecurityKey));
+                wc_sign::spawn_sign_key_message(network, rt, key, account, job, pin)
             }
             Ceremony::EoaResend { chain, tx } => {
                 info!(
@@ -2340,12 +2487,28 @@ impl WalletScreen {
             net,
         };
         let built = match (&req.call, &ctx) {
+            (
+                wc::WcCall::PersonalSign(_) | wc::WcCall::SignTypedData(_),
+                WcSignerCtx::Eoa {
+                    address,
+                    desc,
+                    kind: wc::EoaKind::SecurityKey { .. },
+                },
+            ) => self.wc_key_message_review(head, &req.call, *address, desc, &caps, req.chain_id),
             (wc::WcCall::PersonalSign(p), WcSignerCtx::Eoa { address, .. }) => {
                 self.wc_personal_review(head, p, *address, &caps)
             }
             (wc::WcCall::SignTypedData(t), WcSignerCtx::Eoa { address, .. }) => {
                 self.wc_typed_review(head, t, *address, &caps, req.chain_id)
             }
+            (
+                wc::WcCall::SendTransaction(tx),
+                WcSignerCtx::Eoa {
+                    address,
+                    desc,
+                    kind: wc::EoaKind::SecurityKey { .. },
+                },
+            ) => self.wc_user_op_review(head, tx, *address, desc),
             (wc::WcCall::SendTransaction(tx), WcSignerCtx::Eoa { address, .. }) => {
                 self.wc_eoa_tx_review(head, tx, *address)
             }
@@ -2754,6 +2917,150 @@ impl WalletScreen {
         Ok((review, task))
     }
 
+    /// A dapp transaction from a security-key smart account: the same call, carried by an
+    /// ERC-4337 operation the account's key signs. The dapp's gas and fee fields are not used.
+    fn wc_user_op_review(
+        &self,
+        head: ReviewHead,
+        tx: &wc::TxIntent,
+        address: Address,
+        desc: &AccountDescriptor,
+    ) -> Result<(SignReview, Task<Message>), wc::Refusal> {
+        if tx.from != address {
+            return Err(wc::Refusal::unauthorized(
+                "the transaction names a different sender than the session's",
+            ));
+        }
+        if tx.chain_id != head.net.chain_id() {
+            return Err(wc::Refusal::invalid_params(
+                "The transaction's chain doesn't match the request.",
+                "the transaction's chain id doesn't match the request's chain",
+            ));
+        }
+        if !crate::aa::send::supports_chain(tx.chain_id) {
+            return Err(wc::Refusal::chain_not_served(
+                "security-key accounts aren't available on this chain yet",
+            ));
+        }
+        let call = crate::aa::erc7579::Call {
+            to: tx.to,
+            value: tx.value,
+            data: tx.data.clone(),
+        };
+        let action = SignAction::WalletConnect {
+            key: head.key,
+            plan: WcSignPlan::UserOp {
+                from: address,
+                call: call.clone(),
+                prepared: None,
+            },
+        };
+        let note = join_notes(
+            ignored_note(&tx.ignored),
+            Some(
+                "Sent as a smart-account operation. Your security key signs its hash and can't \
+                 show you what it signs, so this screen is the check."
+                    .to_string(),
+            ),
+        );
+        let review = SignReview::pending(
+            head.title,
+            head.subtitle,
+            vec![SignStep::WcOrigin(head.origin)],
+            note,
+            head.seq,
+            action,
+        );
+        let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
+        let task = spawn_user_op_prepare(
+            self.network.clone(),
+            head.seq,
+            desc.clone(),
+            head.net,
+            address,
+            self.bundler_for(address),
+            vec![call],
+            local_names,
+        );
+        Ok((review, task))
+    }
+
+    /// A message request to a security-key smart account: the review an EOA's gets, the key's
+    /// PIN asked for, and a plan that answers with the account's own kind of signature. Which
+    /// form (bare, or wrapped with the deployment) is only known when it is signed.
+    fn wc_key_message_review(
+        &self,
+        head: ReviewHead,
+        call: &wc::WcCall,
+        address: Address,
+        desc: &AccountDescriptor,
+        caps: &wc::IdentityCaps,
+        chain_id: u64,
+    ) -> Result<(SignReview, Task<Message>), wc::Refusal> {
+        if !crate::aa::send::supports_chain(chain_id) {
+            return Err(wc::Refusal::chain_not_served(
+                "security-key accounts aren't available on this chain yet",
+            ));
+        }
+        let account = match crate::wallet::security_key_account_of(desc) {
+            // The capability check already refused it; this is the wall behind that.
+            Some(Ok(a)) if !a.implementation().signs_messages() => {
+                return Err(wc::Refusal::unsupported(
+                    "This account can't sign messages.",
+                    "this account's contract doesn't tie a message signature to one account",
+                ));
+            }
+            Some(Ok(a)) if a.address() == address => a,
+            Some(Err(e)) => return Err(wc::Refusal::failed(e.to_string())),
+            Some(Ok(_)) | None => {
+                return Err(wc::Refusal::failed(
+                    "the session's account is not the security-key account it was bound to",
+                ));
+            }
+        };
+        let (mut review, task) = match call {
+            wc::WcCall::PersonalSign(p) => self.wc_personal_review(head, p, address, caps)?,
+            wc::WcCall::SignTypedData(t) => {
+                self.wc_typed_review(head, t, address, caps, chain_id)?
+            }
+            _ => return Err(wc::Refusal::failed("not a message request")),
+        };
+        let SignAction::WalletConnect { plan, .. } = &mut review.action else {
+            return Err(wc::Refusal::failed("not a dapp request's review"));
+        };
+        let (source, digest) = match plan {
+            WcSignPlan::Personal { message, pin, .. } => (
+                KeyMessageSource::Personal {
+                    message: message.clone(),
+                },
+                *pin,
+            ),
+            // `pin.digest` was asserted equal to `eip712_signing_hash()` at admission.
+            WcSignPlan::Typed { typed, pin, .. } => (
+                KeyMessageSource::Typed {
+                    typed: typed.clone(),
+                    pin: *pin,
+                },
+                pin.digest,
+            ),
+            _ => return Err(wc::Refusal::failed("not a message request")),
+        };
+        *plan = WcSignPlan::KeyMessage {
+            from: address,
+            chain_id,
+            source,
+            digest,
+            challenge: account.message_challenge(digest, chain_id),
+        };
+        review.note = Some(
+            "Signed as a smart account: the dapp checks the signature with the account's \
+             contract (ERC-1271). Your security key signs a hash and can't show you what it \
+             signs, so this screen is the check."
+                .to_string(),
+        );
+        Ok((review, task))
+    }
+
     fn wc_safe_message_review(
         &self,
         head: ReviewHead,
@@ -3042,6 +3349,79 @@ impl WalletScreen {
                 })
             }
             (
+                WcSignPlan::UserOp {
+                    from,
+                    prepared: Some(prepared),
+                    ..
+                },
+                WcSignerCtx::Eoa {
+                    address,
+                    desc,
+                    kind: wc::EoaKind::SecurityKey { .. },
+                },
+            ) if from == address && prepared.op.sender == address => {
+                if self
+                    .sign_review
+                    .as_ref()
+                    .is_none_or(|r| r.key_pin.expose().is_empty())
+                {
+                    return Err("Enter your security key's PIN first.".to_string());
+                }
+                let account = match crate::wallet::security_key_account_of(&desc) {
+                    Some(Ok(a)) if a.address() == address => a,
+                    Some(Err(e)) => return Err(e.to_string()),
+                    Some(Ok(_)) | None => return Err(MISMATCH.to_string()),
+                };
+                let url = self
+                    .bundler_for(address)
+                    .endpoint(prepared.chain_id)
+                    .map_err(|e| e.to_string())?;
+                let bundler =
+                    crate::aa::bundler::Bundler::new(url, prepared.entry_point, prepared.chain_id);
+                Ok(Ceremony::UserOp {
+                    account,
+                    prepared,
+                    bundler,
+                })
+            }
+            (
+                WcSignPlan::KeyMessage {
+                    from,
+                    chain_id,
+                    source,
+                    digest,
+                    challenge,
+                },
+                WcSignerCtx::Eoa {
+                    address,
+                    desc,
+                    kind: wc::EoaKind::SecurityKey { messages: true },
+                },
+            ) if from == address => {
+                if self
+                    .sign_review
+                    .as_ref()
+                    .is_none_or(|r| r.key_pin.expose().is_empty())
+                {
+                    return Err("Enter your security key's PIN first.".to_string());
+                }
+                let account = match crate::wallet::security_key_account_of(&desc) {
+                    Some(Ok(a)) if a.address() == address => a,
+                    Some(Err(e)) => return Err(e.to_string()),
+                    Some(Ok(_)) | None => return Err(MISMATCH.to_string()),
+                };
+                Ok(Ceremony::KeyMessage {
+                    account,
+                    job: wc_sign::KeyMessageJob {
+                        from,
+                        chain_id,
+                        source,
+                        digest,
+                        challenge,
+                    },
+                })
+            }
+            (
                 WcSignPlan::EoaTx {
                     plan,
                     unconfirmed: Some(tx),
@@ -3231,6 +3611,102 @@ impl WalletScreen {
             review.note = join_notes(Some(note), ignored_note(&ignored));
         }
         self.wc_spawn_eoa_prepare(seq, plan, dapp_gas, sent)
+    }
+
+    /// Prepare a smart account's operation for the dapp's call again, in place: a fresh seq, the
+    /// request InReview under it, the prepared steps and the pinned operation dropped (the origin
+    /// card and the PIN typed so far stay). Only reached before anything was signed; the new
+    /// operation reads its nonce from the chain again, so at most one of two can ever land.
+    /// The account is looked up again from the request's identity, as Confirm would.
+    fn wc_reprepare_user_op(&mut self, rt: &WcRuntime, key: &wc::WcKey) -> Task<Message> {
+        if self.wc.gone.as_ref() == Some(key) {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        }
+        let current = self.sign_review.as_ref().and_then(|r| {
+            let SignAction::WalletConnect {
+                key: k,
+                plan: WcSignPlan::UserOp { from, call, .. },
+            } = &r.action
+            else {
+                return None;
+            };
+            let net = r.steps.iter().find_map(|s| match s {
+                SignStep::WcOrigin(card) => Some(card.net),
+                _ => None,
+            })?;
+            (k == key).then(|| (*from, call.clone(), net))
+        });
+        let Some((from, call, net)) = current else {
+            return Task::none();
+        };
+        let Some(identity) = rt.with_book(|b| b.request(key).map(|r| r.identity)) else {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        };
+        let desc = match self.wc_signer_context(&identity) {
+            Ok(WcSignerCtx::Eoa {
+                address,
+                desc,
+                kind: wc::EoaKind::SecurityKey { .. },
+            }) if address == from => desc,
+            Ok(_) => {
+                self.wc_review_error(
+                    "the session's account is not the security-key account it was bound to"
+                        .to_string(),
+                    true,
+                );
+                return Task::none();
+            }
+            Err(r) => {
+                self.wc_review_error(r.detail, true);
+                return Task::none();
+            }
+        };
+        let seq = next_task_seq();
+        if !rt.with_book(|b| b.mark_in_review(key, seq)) {
+            self.wc_review_dead(key, GONE_TEXT);
+            return Task::none();
+        }
+        if let Some(review) = self.sign_review.as_mut() {
+            if let SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared, .. },
+                ..
+            } = &mut review.action
+            {
+                *prepared = None;
+            }
+            review.seq = seq;
+            review.legs_loading = true;
+            review.steps.retain(|s| matches!(s, SignStep::WcOrigin(_)));
+            review.signing_since = None;
+            review.signing_progress = None;
+            review.error = None;
+            review.confirm_label = None;
+            review.confirm_disabled = false;
+            review.secondary_label = None;
+            review.secondary_unblocked = false;
+            review.economics = None;
+            review.armed_at = None;
+            // Once: a second Re-check doesn't say it twice.
+            if !review
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains(RECHECK_NOTE))
+            {
+                review.note = join_notes(Some(RECHECK_NOTE.to_string()), review.note.take());
+            }
+        }
+        spawn_user_op_prepare(
+            self.network.clone(),
+            seq,
+            desc,
+            net,
+            from,
+            self.bundler_for(from),
+            vec![call],
+            build_local_names(&self.accounts, &self.safes, &self.contacts),
+        )
     }
 
     /// Describe the execution already sent for a reopened Safe review again, in place: a fresh seq,
@@ -3660,7 +4136,7 @@ impl WalletScreen {
     /// Refresh what a completed signature changed.
     fn wc_refresh_after(&mut self, kind: WcSignKind) -> Task<Message> {
         match kind {
-            WcSignKind::EoaTx => Task::batch([
+            WcSignKind::EoaTx | WcSignKind::UserOp => Task::batch([
                 self.refresh_verification_task(),
                 self.fetch_portfolio_task(),
             ]),
@@ -3676,7 +4152,10 @@ impl WalletScreen {
                 };
                 Task::batch([pending, portfolio])
             }
-            WcSignKind::Personal | WcSignKind::Typed | WcSignKind::SafeMessage => Task::none(),
+            WcSignKind::Personal
+            | WcSignKind::Typed
+            | WcSignKind::SafeMessage
+            | WcSignKind::KeyMessage => Task::none(),
         }
     }
 
@@ -5018,6 +5497,20 @@ mod tests {
             .is_err()
         );
         assert!(answer_value(WcSignKind::Personal, &SignOutcome::Tx(h)).is_err());
+        // A smart account's signature: any length a contract signature can have, never an
+        // EOA's 65 bytes or nothing.
+        for len in [481, 500, 1152, 1248] {
+            let sig = Bytes::from(vec![0x6a; len]);
+            assert_eq!(
+                answer_value(WcSignKind::KeyMessage, &SignOutcome::Signature(sig.clone())),
+                Ok(json!(format!("0x{}", alloy::hex::encode(&sig))))
+            );
+        }
+        for len in [0, 65] {
+            let sig = Bytes::from(vec![0x6a; len]);
+            assert!(answer_value(WcSignKind::KeyMessage, &SignOutcome::Signature(sig)).is_err());
+        }
+        assert!(answer_value(WcSignKind::KeyMessage, &SignOutcome::Tx(h)).is_err());
     }
 
     #[test]
@@ -10358,5 +10851,655 @@ mod tests {
         )
         .await;
         assert!(carded.is_err(), "no card for the new dapp");
+    }
+
+    // ── a security-key smart account ─────────────────────────────────────
+
+    fn security_key_account() -> AccountDescriptor {
+        security_key_account_under(crate::aa::account::Implementation::Kernel)
+    }
+
+    fn security_key_account_under(
+        implementation: crate::aa::account::Implementation,
+    ) -> AccountDescriptor {
+        crate::wallet::security_key_account(
+            implementation,
+            0,
+            crate::aa::zerodev::WebAuthnKey {
+                x: alloy::primitives::uint!(
+                    0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256
+                ),
+                y: alloy::primitives::uint!(
+                    0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256
+                ),
+                credential_id: alloy::primitives::bytes!("000102030405060708090a0b0c0d0e0f"),
+            },
+        )
+        .expect("security-key account")
+    }
+
+    /// The review step a prepare would land for `call` made by `sender`.
+    fn user_op_step(sender: Address, call: crate::aa::erc7579::Call, balance: u128) -> SignStep {
+        use crate::aa::EntryPoint;
+        let op = crate::aa::userop::UserOp {
+            sender,
+            nonce: U256::ZERO,
+            factory: None,
+            call_data: crate::aa::erc7579::encode_execute(std::slice::from_ref(&call)).unwrap(),
+            call_gas_limit: 60_000,
+            verification_gas_limit: 240_000,
+            pre_verification_gas: U256::from(52_000u64),
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            paymaster: None,
+            signature: Bytes::new(),
+        };
+        let prepared = crate::aa::send::Prepared {
+            hash: op.hash(EntryPoint::V07, 1).unwrap(),
+            max_cost: op.max_cost(),
+            op,
+            chain_id: 1,
+            entry_point: EntryPoint::V07,
+            deploys: false,
+            value: call.value,
+            balance: U256::from(balance),
+            deposit: U256::ZERO,
+        };
+        SignStep::UserOp(Box::new(sign_review::UserOpReview {
+            account: sender,
+            implementation: crate::aa::account::Implementation::Kernel,
+            net: NetworkId::Builtin(Chain::Mainnet),
+            calls: Vec::new(),
+            prepared,
+            bundler: "Pimlico",
+        }))
+    }
+
+    fn dapp_call() -> crate::aa::erc7579::Call {
+        crate::aa::erc7579::Call {
+            to: Address::repeat_byte(0x40),
+            value: U256::ZERO,
+            data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
+        }
+    }
+
+    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
+
+    #[test]
+    fn a_security_key_account_is_connectable_for_transactions_and_messages() {
+        let s = screen(vec![security_key_account()], 0, Vec::new());
+        let identity = s.wc_active_identity().expect("exposable to dapps");
+        let caps = s.wc_caps(&identity).expect("caps");
+        assert_eq!(identity_badge(&caps), "Security Key");
+        assert!(caps.transactions().is_ok());
+        assert!(caps.messages().is_ok());
+        assert!(caps.typed_data().is_ok());
+        // Nothing shows on the key, so no device-screen affordances.
+        assert!(!caps.hardware() && !caps.typed_hash_mode());
+        // Only chains where the account's validator was checked.
+        assert!(
+            caps.chains
+                .iter()
+                .all(|id| crate::aa::send::supports_chain(*id))
+        );
+        assert!(matches!(
+            s.wc_signer_context(&identity),
+            Ok(WcSignerCtx::Eoa {
+                kind: wc::EoaKind::SecurityKey { .. },
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_dapp_transaction_to_a_security_key_account_is_reviewed_as_an_operation() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let r = review(&s);
+        assert!(matches!(
+            &r.action,
+            SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared: None, .. },
+                ..
+            }
+        ));
+        assert!(r.needs_pin());
+        assert!(r.legs_loading, "nothing to confirm until it is prepared");
+
+        deliver_prepared(&mut s, vec![user_op_step(me, dapp_call(), ONE_ETH)]);
+        let r = review(&s);
+        assert!(!r.confirm_disabled, "{:?}", r.error);
+        assert_eq!(r.confirm_label.as_deref(), Some("Sign & send"));
+        assert!(r.armed_at.is_some());
+        let SignAction::WalletConnect {
+            plan: WcSignPlan::UserOp {
+                prepared: Some(p), ..
+            },
+            ..
+        } = &r.action
+        else {
+            panic!("the operation is pinned");
+        };
+        assert_eq!(p.op.sender, me);
+
+        // Confirm without a PIN signs nothing and claims nothing.
+        disarm(&mut s);
+        let key = review_key(&s);
+        let _ = s.dispatch_wc(true);
+        assert!(matches!(
+            state(&rig.rt, &key),
+            Some(wc::QueueState::InReview { .. })
+        ));
+        assert!(review(&s).signing_since.is_none());
+        assert!(review(&s).error.as_deref().unwrap().contains("PIN"));
+        assert!(
+            !review(&s).confirm_disabled,
+            "typing the PIN is all it takes"
+        );
+        assert_unanswered(&mut call).await;
+    }
+
+    /// A smart account's operation whose prepare failed (the bundler busy, its estimate refused)
+    /// gets "Re-check" too: a new seq, the request still InReview and unanswered, the PIN typed
+    /// so far kept, and the operation signable once the second prepare lands.
+    #[tokio::test]
+    async fn a_failed_operation_prepare_offers_a_recheck_that_prepares_again() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+        let mut call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let key = review_key(&s);
+        let seq = review(&s).seq;
+        s.sign_review.as_mut().unwrap().key_pin = "1234".into();
+        s.update(Message::SignReviewPrepared {
+            seq,
+            steps: Err("bundler unreachable: connection refused".into()),
+        });
+        let r = review(&s);
+        assert!(r.confirm_disabled && !r.legs_loading);
+        assert_eq!(r.secondary_label.as_deref(), Some(RECHECK_LABEL));
+        assert!(r.secondary_unblocked);
+        assert_eq!(s.dispatch_wc(true).units(), 0, "Confirm stays blocked");
+
+        for round in 0..2 {
+            let before = review(&s).seq;
+            s.update(Message::SignReview(sign_review::Message::Secondary));
+            let r = review(&s);
+            assert_ne!(r.seq, before, "a new seq retires the failed prepare");
+            assert!(r.legs_loading && !r.confirm_disabled && r.error.is_none());
+            assert!(r.secondary_label.is_none() && !r.secondary_unblocked);
+            assert_eq!(
+                r.note.as_deref().unwrap().matches(RECHECK_NOTE).count(),
+                1,
+                "said once"
+            );
+            assert!(matches!(
+                &r.action,
+                SignAction::WalletConnect {
+                    plan: WcSignPlan::UserOp { prepared: None, .. },
+                    ..
+                }
+            ));
+            assert!(r.steps.iter().all(|s| matches!(s, SignStep::WcOrigin(_))));
+            assert_eq!(r.key_pin.expose(), "1234", "the PIN typed so far stays");
+            assert_eq!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::InReview { seq: r.seq })
+            );
+            if round == 0 {
+                let seq = r.seq;
+                s.update(Message::SignReviewPrepared {
+                    seq,
+                    steps: Err("bundler error -32521: AA21".into()),
+                });
+                assert!(review(&s).secondary_unblocked, "offered again");
+            }
+        }
+        deliver_prepared(&mut s, vec![user_op_step(me, dapp_call(), ONE_ETH)]);
+        let r = review(&s);
+        assert!(!r.confirm_disabled, "{:?}", r.error);
+        assert_eq!(r.confirm_label.as_deref(), Some("Sign & send"));
+        assert_unanswered(&mut call).await;
+    }
+
+    /// The account moved away while the failed review stayed open: Re-check prepares nothing
+    /// for an account the session isn't bound to any more.
+    #[tokio::test]
+    async fn an_operation_recheck_refuses_once_the_account_moved() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let other = local_account(&PrivateKeySigner::random());
+        let mut s = screen(vec![account, other], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+        let _call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let seq = review(&s).seq;
+        s.update(Message::SignReviewPrepared {
+            seq,
+            steps: Err("bundler unreachable".into()),
+        });
+        s.address = Address::repeat_byte(0x99);
+        assert_eq!(s.wc_recheck().units(), 0);
+        let r = review(&s);
+        assert_eq!(r.seq, seq, "nothing was prepared again");
+        assert!(r.confirm_disabled);
+        assert_ne!(
+            r.error.as_deref(),
+            Some("bundler unreachable"),
+            "says why it can't"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_isnt_the_dapps_call_or_cant_be_paid_is_not_confirmable() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let _first = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let other = crate::aa::erc7579::Call {
+            to: Address::repeat_byte(0x41),
+            ..dapp_call()
+        };
+        deliver_prepared(&mut s, vec![user_op_step(me, other, ONE_ETH)]);
+        let r = review(&s);
+        assert!(r.confirm_disabled);
+        assert!(r.error.is_some());
+        assert!(matches!(
+            &r.action,
+            SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared: None, .. },
+                ..
+            }
+        ));
+        let _ = s.wc_on_cancel();
+
+        // The right call, but an account that can't cover the fee ceiling.
+        let _second = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        deliver_prepared(&mut s, vec![user_op_step(me, dapp_call(), 1)]);
+        assert!(review(&s).confirm_disabled);
+    }
+
+    #[tokio::test]
+    async fn a_dapps_message_to_a_security_key_account_is_reviewed_and_answered_as_the_account() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let derived = crate::wallet::security_key_account_of(&account)
+            .unwrap()
+            .unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        for (method, params, typed) in [
+            ("personal_sign", personal_params(me), false),
+            ("eth_signTypedData_v4", typed_params(me), true),
+        ] {
+            let mut call = dapp_request(&rig, &session.topic, method, params);
+            feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+            s.pump_wc_queue();
+            let r = review(&s);
+            let SignAction::WalletConnect {
+                plan:
+                    WcSignPlan::KeyMessage {
+                        from,
+                        chain_id,
+                        source,
+                        digest,
+                        challenge,
+                    },
+                ..
+            } = &r.action
+            else {
+                panic!("{method}: a smart-account message plan, got {:?}", r.action);
+            };
+            assert_eq!((*from, *chain_id), (me, 1), "{method}");
+            // The digest is the one an EOA would sign; the key signs the account's own
+            // challenge for it (Kernel wraps it under its domain).
+            match source {
+                KeyMessageSource::Personal { message } => {
+                    assert!(!typed);
+                    assert_eq!(*digest, wc::message::eip191_hash(message));
+                }
+                KeyMessageSource::Typed { pin, .. } => {
+                    assert!(typed);
+                    assert_eq!(*digest, pin.digest);
+                }
+            }
+            assert_eq!(*challenge, derived.message_challenge(*digest, 1));
+            assert_ne!(challenge, digest);
+            // The EOA review's steps, with the key's PIN asked for and nothing left to load.
+            assert!(matches!(
+                r.steps.as_slice(),
+                [
+                    SignStep::WcOrigin(_),
+                    SignStep::WcMessage(_) | SignStep::WcTyped(_)
+                ]
+            ));
+            assert!(r.needs_pin(), "{method}");
+            assert!(!r.legs_loading && !r.confirm_disabled, "{method}");
+            assert!(r.note.as_deref().is_some_and(|n| n.contains("ERC-1271")));
+
+            // Confirm without a PIN signs nothing and claims nothing.
+            disarm(&mut s);
+            let key = review_key(&s);
+            let _ = s.dispatch_wc(true);
+            assert!(matches!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::InReview { .. })
+            ));
+            assert!(review(&s).signing_since.is_none());
+            assert!(review(&s).error.as_deref().unwrap().contains("PIN"));
+            assert!(
+                !review(&s).confirm_disabled,
+                "typing the PIN is all it takes"
+            );
+            assert_unanswered(&mut call).await;
+
+            // With one, the key is asked: the request is claimed, every other signature is
+            // kept out, and the PIN has left the field.
+            s.sign_review.as_mut().unwrap().key_pin = "123456".into();
+            let _ = s.dispatch_wc(true);
+            assert!(matches!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::Signing { .. })
+            ));
+            assert!(matches!(
+                review(&s).signing_progress,
+                Some(SigningKind::SecurityKey)
+            ));
+            assert!(review(&s).key_pin.expose().is_empty());
+            assert!(s.is_signing_busy());
+
+            // The account's signature is the answer, whatever its length.
+            let sig = Bytes::from(vec![0x6a; 481]);
+            let task = s.wc_on_signed(
+                key.clone(),
+                WcSignKind::KeyMessage,
+                Ok(SignOutcome::Signature(sig.clone())),
+            );
+            drop(task);
+            assert_eq!(
+                answered(&mut call).await.expect("a result"),
+                json!(format!("0x{}", alloy::hex::encode(&sig))),
+                "{method}"
+            );
+            assert_eq!(state(&rig.rt, &key), None);
+            assert!(s.sign_review.is_none(), "{method}: the review closed");
+            // What `Message::Signed`'s shared tail does once the result landed.
+            s.order_op_in_flight = false;
+        }
+    }
+
+    /// A Nexus signature would be good for every Nexus account the key owns, so a Nexus
+    /// account is offered for transactions only and refuses message requests unreviewed.
+    #[tokio::test]
+    async fn a_nexus_account_refuses_a_dapps_message_requests() {
+        let rig = start_rig().await;
+        let account = security_key_account_under(crate::aa::account::Implementation::Nexus);
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+
+        let identity = s.wc_active_identity().expect("exposable to dapps");
+        let caps = s.wc_caps(&identity).expect("caps");
+        assert!(caps.transactions().is_ok());
+        assert_eq!(
+            caps.messages().unwrap_err().code,
+            wc::codes::UNSUPPORTED_METHOD
+        );
+        assert_eq!(
+            caps.typed_data().unwrap_err().code,
+            wc::codes::UNSUPPORTED_METHOD
+        );
+
+        let session = connect(&mut s, &rig).await;
+        for (method, params) in [
+            ("personal_sign", personal_params(me)),
+            ("eth_signTypedData_v4", typed_params(me)),
+        ] {
+            let mut call = dapp_request(&rig, &session.topic, method, params);
+            feed_until(&mut s, &rig.rt, |_| call.is_finished()).await;
+            assert_eq!(
+                peer_code(&answered(&mut call).await),
+                Some(wc::codes::UNSUPPORTED_METHOD),
+                "{method}"
+            );
+            assert!(s.sign_review.is_none(), "{method}: nothing to review");
+        }
+    }
+
+    /// Refusing messages takes nothing from a Nexus account's transactions.
+    #[tokio::test]
+    async fn a_nexus_account_still_reviews_a_dapps_transaction_as_an_operation() {
+        let rig = start_rig().await;
+        let account = security_key_account_under(crate::aa::account::Implementation::Nexus);
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "eth_sendTransaction", tx_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        let r = review(&s);
+        assert!(matches!(
+            &r.action,
+            SignAction::WalletConnect {
+                plan: WcSignPlan::UserOp { prepared: None, .. },
+                ..
+            }
+        ));
+        assert!(r.needs_pin());
+        assert_unanswered(&mut call).await;
+    }
+
+    /// Enter in the empty PIN field is a Confirm: it must ask for the PIN and leave the review
+    /// as it was, so that typing one and confirming again signs.
+    #[tokio::test]
+    async fn enter_on_an_empty_pin_leaves_a_smart_account_message_confirmable() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "personal_sign", personal_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        disarm(&mut s);
+        let key = review_key(&s);
+
+        for _ in 0..3 {
+            let _ = s.update(Message::SignReview(sign_review::Message::Confirm));
+            let r = review(&s);
+            assert!(r.error.as_deref().is_some_and(|e| e.contains("PIN")));
+            assert!(!r.confirm_disabled && r.signing_since.is_none());
+            assert!(matches!(
+                state(&rig.rt, &key),
+                Some(wc::QueueState::InReview { .. })
+            ));
+            assert!(!s.is_signing_busy());
+        }
+        assert_unanswered(&mut call).await;
+
+        let _ = s.update(Message::SignReview(sign_review::Message::PinInput(
+            "123456".into(),
+        )));
+        let _ = s.update(Message::SignReview(sign_review::Message::Confirm));
+        let r = review(&s);
+        assert!(r.signing_since.is_some() && r.error.is_none());
+        assert!(matches!(
+            state(&rig.rt, &key),
+            Some(wc::QueueState::Signing { .. })
+        ));
+        // Typing during the touch changes nothing: the PIN already left the field.
+        let _ = s.update(Message::SignReview(sign_review::Message::PinInput(
+            "999999".into(),
+        )));
+        assert!(review(&s).key_pin.expose().is_empty());
+    }
+
+    /// A verdict that can't change on a retry (the contract refused the signature, or what
+    /// would be signed moved since the review) blocks Confirm: only Cancel is left, and it
+    /// tells the dapp.
+    #[tokio::test]
+    async fn a_smart_account_signature_the_chain_refused_cannot_be_confirmed_again() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "personal_sign", personal_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        disarm(&mut s);
+        let key = review_key(&s);
+        s.sign_review.as_mut().unwrap().key_pin = "123456".into();
+        let _ = s.dispatch_wc(true);
+
+        rig.rt.note_failure(&key, wc::FailureClass::Stale);
+        let _ = s.update(Message::Signed {
+            tag: SignTag::WalletConnect {
+                key: key.clone(),
+                kind: WcSignKind::KeyMessage,
+            },
+            signer: None,
+            result: Err("the account's contract didn't accept this signature".into()),
+        });
+        let r = review(&s);
+        assert!(r.confirm_disabled, "nothing to retry");
+        assert!(r.signing_since.is_none());
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("didn't accept"))
+        );
+        assert!(
+            !s.is_signing_busy(),
+            "the busy flag came down with the result"
+        );
+        assert_unanswered(&mut call).await;
+
+        let _ = s.wc_on_cancel();
+        assert!(peer_code(&answered(&mut call).await).is_some());
+        assert!(s.sign_review.is_none());
+    }
+
+    /// The result of a smart account's signature that lands with no dashboard on screen is
+    /// still the dapp's answer, at whatever length the contract's signature has.
+    #[tokio::test]
+    async fn an_orphaned_smart_account_signature_is_answered() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let (key, mut call) = signing_request(&mut s, &rig, me).await;
+        drop(s);
+        let sig = Bytes::from(vec![0x6a; 1248]);
+        handle_orphan_message(
+            Message::Signed {
+                tag: SignTag::WalletConnect {
+                    key: key.clone(),
+                    kind: WcSignKind::KeyMessage,
+                },
+                signer: None,
+                result: Ok(SignOutcome::Signature(sig.clone())),
+            },
+            &rig.slot,
+        );
+        assert_eq!(
+            answered(&mut call).await.expect("a result"),
+            json!(format!("0x{}", alloy::hex::encode(&sig)))
+        );
+        assert_eq!(state(&rig.rt, &key), None);
+    }
+
+    /// An EOA-shaped answer for a smart account's request is a wiring bug, never something to
+    /// send: the dapp hears a failure, not 65 bytes that verify for nobody.
+    #[tokio::test]
+    async fn a_65_byte_answer_to_a_smart_account_request_is_not_sent_as_its_signature() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let (key, mut call) = signing_request(&mut s, &rig, me).await;
+        drop(s);
+        handle_orphan_message(
+            Message::Signed {
+                tag: SignTag::WalletConnect {
+                    key,
+                    kind: WcSignKind::KeyMessage,
+                },
+                signer: None,
+                result: Ok(SignOutcome::Signature(Bytes::from(vec![0x1b; 65]))),
+            },
+            &rig.slot,
+        );
+        assert_eq!(
+            peer_code(&answered(&mut call).await),
+            Some(wc::codes::INTERNAL)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_smart_account_signature_keeps_the_review_for_another_pin() {
+        let rig = start_rig().await;
+        let account = security_key_account();
+        let me = account_address(&account).unwrap();
+        let mut s = screen(vec![account], 0, Vec::new());
+        s.set_wc_slot(rig.slot.clone());
+        let session = connect(&mut s, &rig).await;
+
+        let mut call = dapp_request(&rig, &session.topic, "personal_sign", personal_params(me));
+        feed_until(&mut s, &rig.rt, |_| waiting(&rig.rt) == 1).await;
+        s.pump_wc_queue();
+        disarm(&mut s);
+        let key = review_key(&s);
+        s.sign_review.as_mut().unwrap().key_pin = "000000".into();
+        let _ = s.dispatch_wc(true);
+        let task = s.wc_on_signed(
+            key.clone(),
+            WcSignKind::KeyMessage,
+            Err("wrong PIN".to_string()),
+        );
+        drop(task);
+        assert!(matches!(
+            state(&rig.rt, &key),
+            Some(wc::QueueState::InReview { .. })
+        ));
+        let r = review(&s);
+        assert_eq!(r.error.as_deref(), Some("wrong PIN"));
+        assert!(r.signing_since.is_none() && !r.confirm_disabled);
+        assert_unanswered(&mut call).await;
     }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod aa;
 mod app;
 mod approvals;
 mod chain;
@@ -51,6 +52,10 @@ pub fn main() -> iced::Result {
         .with_env_filter(filter)
         .with_target(true)
         .init();
+
+    // macOS: tie the process-wide HID manager to a thread that never exits, before a security
+    // key or a Ledger is first looked for (see `aa::ctap::anchor_hid`).
+    aa::ctap::anchor_hid();
 
     // Load persisted settings and, if the user enabled a proxy, install it
     // process-wide *before* iced spawns any thread or builds any HTTP client.

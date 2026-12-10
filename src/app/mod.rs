@@ -10,8 +10,16 @@ use tracing::{debug, error, info, warn};
 use crate::net::{BalanceFetcher, NetworkClient};
 use crate::portfolio::{self, PortfolioCache};
 use crate::settings;
+use crate::ui::choose_bundler::{
+    BackTo as ChooseBundlerBack, ChooseBundlerScreen, Message as ChooseBundlerMessage,
+    Outcome as ChooseBundlerOutcome,
+};
 use crate::ui::connect_ledger::{
     ConnectLedgerScreen, Message as ConnectLedgerMessage, Outcome as ConnectLedgerOutcome,
+};
+use crate::ui::connect_security_key::{
+    ConnectSecurityKeyScreen, Message as ConnectSecurityKeyMessage,
+    Outcome as ConnectSecurityKeyOutcome,
 };
 use crate::ui::connect_trezor::{
     ConnectTrezorScreen, Message as ConnectTrezorMessage, Outcome as ConnectTrezorOutcome,
@@ -71,10 +79,12 @@ use alloy::signers::local::PrivateKeySigner;
 pub enum Message {
     ConnectLedger(ConnectLedgerMessage),
     ConnectTrezor(ConnectTrezorMessage),
+    ConnectSecurityKey(ConnectSecurityKeyMessage),
     CreatePassword(CreatePasswordMessage),
     ImportAddress(ImportAddressMessage),
     ImportPrivateKey(ImportPrivateKeyMessage),
     ImportSeedPhrase(ImportSeedPhraseMessage),
+    ChooseBundler(ChooseBundlerMessage),
     SafeOnboarding(SafeOnboardingMessage),
     SelectHardwareWallet(SelectHardwareWalletMessage),
     SelectHdAccount(SelectHdAccountMessage),
@@ -155,10 +165,13 @@ pub enum Screen {
     ImportAddress(ImportAddressScreen),
     ImportPrivateKey(ImportPrivateKeyScreen),
     ImportSeedPhrase(ImportSeedPhraseScreen),
+    /// A post-quantum account's bundler, after its phrase is verified or imported.
+    ChooseBundler(ChooseBundlerScreen),
     SafeOnboarding(SafeOnboardingScreen),
     SelectHdAccount(SelectHdAccountScreen),
     ConnectLedger(ConnectLedgerScreen),
     ConnectTrezor(ConnectTrezorScreen),
+    ConnectSecurityKey(ConnectSecurityKeyScreen),
     /// Boxed because `WalletScreen` is much larger than every other variant
     /// (~700+ bytes vs tens). Without the indirection, every `mem::replace`
     /// on `App::screen` would memcpy the full payload.
@@ -179,10 +192,12 @@ impl Screen {
             Screen::ImportAddress(_) => "ImportAddress",
             Screen::ImportPrivateKey(_) => "ImportPrivateKey",
             Screen::ImportSeedPhrase(_) => "ImportSeedPhrase",
+            Screen::ChooseBundler(_) => "ChooseBundler",
             Screen::SafeOnboarding(_) => "SafeOnboarding",
             Screen::SelectHdAccount(_) => "SelectHdAccount",
             Screen::ConnectLedger(_) => "ConnectLedger",
             Screen::ConnectTrezor(_) => "ConnectTrezor",
+            Screen::ConnectSecurityKey(_) => "ConnectSecurityKey",
             Screen::Wallet(_) => "Wallet",
         }
     }
@@ -302,6 +317,10 @@ pub struct App {
     /// nothing has saved it yet. Saved by the Safe-refresh completion, or
     /// by any earlier `persist_wallet`.
     safes_dirty: bool,
+    /// The bundler that used to be one system-wide setting was copied to the smart accounts
+    /// that had none at this unlock: once a wallet save carrying them lands, the old global
+    /// copy (plaintext, in `settings.toml`) is cleared.
+    bundler_adopted: bool,
     /// Where the WalletConnect runtime lives (sessions, request queue,
     /// answers). App-owned so it outlives every dashboard rebuild; each
     /// dashboard gets a clone (`set_wc_slot`). Empty until the user presses
@@ -506,6 +525,7 @@ impl App {
                 pending_add_signer: Vec::new(),
                 db: DbGate::default(),
                 safes_dirty: false,
+                bundler_adopted: false,
                 wc_slot,
                 vault,
                 closing: false,
@@ -538,6 +558,7 @@ impl App {
                 pending_add_signer: Vec::new(),
                 db: DbGate::default(),
                 safes_dirty: false,
+                bundler_adopted: false,
                 wc_slot: WcSlot::with_vault(vault.clone()),
                 vault,
                 closing: false,
@@ -557,11 +578,82 @@ impl App {
     /// In `AddAccount`, refuses to add an address that's already in the
     /// wallet — the user is dropped back at the dashboard with the previous
     /// active account.
+    /// Create the post-quantum account chosen on the seed screen from the
+    /// verified `phrase`, or add it back from an imported one (the same phrase
+    /// and verifier give the same account), and enter it. The phrase's EOA is
+    /// not saved: the point of the account is that no secp256k1 key controls
+    /// it. An account already in the wallet is refused when saving.
+    fn create_post_quantum_account(
+        &mut self,
+        phrase: &secrecy::SecretString,
+        verifier: crate::aa::pq::Verifier,
+        back: ChooseBundlerBack,
+    ) -> iced::Task<Message> {
+        use secrecy::ExposeSecret;
+        match wallet::post_quantum_account_from_phrase(
+            phrase.expose_secret(),
+            verifier,
+            crate::ui::post_quantum_choice::IMPLEMENTATION,
+        ) {
+            // Its bundler next, as for a security-key account; saved after.
+            Ok(account) => {
+                self.screen = Screen::ChooseBundler(ChooseBundlerScreen::new(account, back));
+                iced::Task::none()
+            }
+            Err(e) => iced::Task::perform(async move { e }, Message::WalletError),
+        }
+    }
+
+    /// The bundler step's outcome: save the post-quantum account with its bundler, or go back to
+    /// the screen it was derived from, as it was left.
+    fn on_choose_bundler(&mut self, outcome: ChooseBundlerOutcome) -> iced::Task<Message> {
+        match outcome {
+            ChooseBundlerOutcome::Continue { account, bundler } => {
+                let address = wallet::account_address(&account).unwrap_or_default();
+                self.save_account_with_bundler(
+                    *account,
+                    KaoSigner::ViewOnly(address),
+                    Some(*bundler),
+                )
+            }
+            ChooseBundlerOutcome::Back(ChooseBundlerBack::Import { phrase, verifier }) => {
+                self.screen = Screen::ImportSeedPhrase(
+                    ImportSeedPhraseScreen::with_phrase(phrase).with_post_quantum(Some(verifier)),
+                );
+                iced::Task::none()
+            }
+            ChooseBundlerOutcome::Back(ChooseBundlerBack::NewSeed {
+                phrase,
+                key_bytes,
+                address,
+                verifier,
+            }) => {
+                self.screen = Screen::ShowSeed(
+                    ShowSeedScreen::from_existing(phrase, key_bytes, address)
+                        .with_post_quantum(Some(verifier)),
+                );
+                iced::Task::none()
+            }
+        }
+    }
+
     fn save_account_and_enter_dashboard(
         &mut self,
         account: AccountDescriptor,
         signer: KaoSigner,
     ) -> iced::Task<Message> {
+        self.save_account_with_bundler(account, signer, None)
+    }
+
+    /// [`Self::save_account_and_enter_dashboard`], storing `bundler` as a new smart account's
+    /// own in the same save.
+    fn save_account_with_bundler(
+        &mut self,
+        account: AccountDescriptor,
+        signer: KaoSigner,
+        bundler: Option<crate::aa::provider::BundlerSettings>,
+    ) -> iced::Task<Message> {
+        let new_address = wallet::account_address(&account);
         if self.passphrase.is_none() {
             return iced::Task::perform(
                 async { "missing passphrase; cannot save wallet".to_string() },
@@ -577,7 +669,6 @@ impl App {
                         Message::WalletError,
                     );
                 };
-                let new_address = wallet::account_address(&account);
                 if let Some(addr) = new_address
                     && wallet.contains_address(addr)
                 {
@@ -596,6 +687,10 @@ impl App {
             }
             Some(SetupContext::FreshWallet) | None => WalletDescriptor::single(account),
         };
+        let mut descriptor = descriptor;
+        if let (Some(bundler), Some(address)) = (bundler, new_address) {
+            descriptor.set_bundler(address, bundler);
+        }
 
         debug!(
             accounts = descriptor.accounts.len(),
@@ -751,12 +846,17 @@ impl App {
         signer: KaoSigner,
         initial_nav: Option<crate::ui::wallet_dashboard::Nav>,
     ) -> iced::Task<Message> {
-        let (accounts, safes, active_index) = match &self.wallet {
-            Some(w) => (w.accounts.clone(), w.safes.clone(), w.active_index),
-            None => (Vec::new(), Vec::new(), 0),
+        let (accounts, safes, active_index, bundlers) = match &self.wallet {
+            Some(w) => (
+                w.accounts.clone(),
+                w.safes.clone(),
+                w.active_index,
+                w.bundlers.clone(),
+            ),
+            None => (Vec::new(), Vec::new(), 0, Default::default()),
         };
         let started = std::time::Instant::now();
-        let screen = WalletScreen::new(
+        let mut screen = WalletScreen::new(
             signer,
             accounts.clone(),
             safes,
@@ -766,6 +866,7 @@ impl App {
             self.contacts.clone(),
             initial_nav,
         );
+        screen.set_bundlers(bundlers);
         let address = screen.address_for_log();
         let verify_task = screen
             .refresh_verification_task()
@@ -1070,7 +1171,9 @@ impl App {
             }
             AccountDescriptor::Ledger { address, .. }
             | AccountDescriptor::Trezor { address, .. }
-            | AccountDescriptor::ViewOnly { address, .. } => {
+            | AccountDescriptor::ViewOnly { address, .. }
+            | AccountDescriptor::SecurityKey { address, .. }
+            | AccountDescriptor::PostQuantum { address, .. } => {
                 let addr = alloy::primitives::Address::from(address);
                 self.enter_dashboard(KaoSigner::ViewOnly(addr), initial_nav)
             }
@@ -1153,7 +1256,7 @@ impl App {
         if wallet::wallet_exists() {
             return self.lock_wallet();
         }
-        self.screen = Screen::SelectHardwareWallet(SelectHardwareWalletScreen::default());
+        self.screen = Screen::SelectHardwareWallet(SelectHardwareWalletScreen::for_new_account());
         iced::Task::none()
     }
 
@@ -1373,6 +1476,41 @@ impl App {
     /// pencil in Safe mode, or Settings → Safes). Same shape as
     /// `set_safe_service_url`; the dashboard already mirrored the name, and
     /// the push re-syncs it with what will persist.
+    /// Store a smart account's bundler, from Settings → Bundler, and persist.
+    fn set_account_bundler(
+        &mut self,
+        address: alloy::primitives::Address,
+        settings: crate::aa::provider::BundlerSettings,
+    ) -> iced::Task<Message> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            warn!("set_account_bundler: no wallet loaded");
+            return iced::Task::none();
+        };
+        if !wallet
+            .accounts
+            .iter()
+            .any(|a| a.is_smart_account() && wallet::account_address(a) == Some(address))
+        {
+            warn!("set_account_bundler: not a smart account in this wallet");
+            return iced::Task::none();
+        }
+        wallet.set_bundler(address, settings);
+        self.persist_wallet("account bundler")
+    }
+
+    /// The "most private" preset: every smart account's bundler loses its API keys. Saved only
+    /// if one had any.
+    fn drop_bundler_keys(&mut self) -> iced::Task<Message> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            warn!("drop_bundler_keys: no wallet loaded");
+            return iced::Task::none();
+        };
+        if !wallet.drop_bundler_keys() {
+            return iced::Task::none();
+        }
+        self.persist_wallet("drop bundler keys")
+    }
+
     fn rename_safe(&mut self, address: [u8; 20], name: Option<String>) -> iced::Task<Message> {
         let Some(wallet) = self.wallet.as_mut() else {
             warn!("rename_safe: no wallet loaded");
@@ -1616,7 +1754,7 @@ impl App {
                                 account_idx: idx as u32,
                                 address: addr,
                                 label: acc.display_name(idx),
-                                view_only: matches!(acc, AccountDescriptor::ViewOnly { .. }),
+                                view_only: !acc.can_sign(),
                             }
                         })
                     })
@@ -1690,6 +1828,31 @@ impl App {
                     "add-signer: imported account has no address".to_string(),
                 ))
             }
+        }
+    }
+
+    /// Save a new security-key account and show it. It is a smart account,
+    /// so the dashboard holds no EOA signer for it: it is entered the way a
+    /// watched address is, and never offered as a Safe owner (the picker
+    /// that leads here hides the option inside the add-signer flow; this
+    /// refuses anyway, so a parked Safe onboarding can't be handed one).
+    fn save_security_key_account(
+        &mut self,
+        account: AccountDescriptor,
+        bundler: crate::aa::provider::BundlerSettings,
+    ) -> iced::Task<Message> {
+        if !self.pending_add_signer.is_empty() {
+            return iced::Task::done(Message::WalletError(
+                "a security-key account can't be a Safe signer".to_string(),
+            ));
+        }
+        match wallet::account_address(&account) {
+            Some(addr) => {
+                self.save_account_with_bundler(account, KaoSigner::ViewOnly(addr), Some(bundler))
+            }
+            None => iced::Task::done(Message::WalletError(
+                "security-key account has no address".to_string(),
+            )),
         }
     }
 
@@ -1953,11 +2116,27 @@ impl App {
                 true
             }
         };
+        // The bundler used to be one setting for every account. Its smart accounts take it as
+        // their own; the global copy goes once that is on disk (`WalletSaved`).
+        let legacy_bundler = crate::settings::bundler();
+        let adopt_bundler = legacy_bundler != crate::aa::provider::BundlerSettings::default();
+        let bundler_changed = adopt_bundler && descriptor.adopt_legacy_bundler(&legacy_bundler);
+        if adopt_bundler && !bundler_changed {
+            // Nothing to carry over (no smart account lacks one): nothing to wait for.
+            crate::settings::set_bundler(crate::aa::provider::BundlerSettings::default());
+        }
+        self.bundler_adopted = bundler_changed;
         self.wallet = Some(descriptor);
         // Enter first: its one synchronous pool-seed read must run before
         // the gated contacts load below opens the file.
         let enter = self.enter_active_from_wallet(None);
         let load_contacts = self.start_contacts_load();
+        let adopt = if bundler_changed {
+            info!("unlock: smart accounts take the system-wide bundler as their own");
+            self.persist_wallet("adopt the system-wide bundler")
+        } else {
+            iced::Task::none()
+        };
         // Queued behind the contacts load; it lands as `WalletSaved` with
         // the minted key, which the vault adopts.
         let mint = if mint_key {
@@ -1984,7 +2163,7 @@ impl App {
             }
             _ => iced::Task::none(),
         };
-        iced::Task::batch(vec![enter, load_contacts, mint, refresh_safes])
+        iced::Task::batch(vec![enter, load_contacts, adopt, mint, refresh_safes])
     }
 
     /// The create-password screen; `acquire` takes the instance lock before a new wallet's
@@ -2154,8 +2333,9 @@ impl App {
                                 .map(Message::ImportPrivateKey)
                         }
                         SetupMethod::ConnectHardwareWallet => {
-                            self.screen =
-                                Screen::SelectHardwareWallet(SelectHardwareWalletScreen::default());
+                            self.screen = Screen::SelectHardwareWallet(
+                                SelectHardwareWalletScreen::for_new_account(),
+                            );
                             iced::Task::none()
                         }
                         SetupMethod::WatchAddress => {
@@ -2212,6 +2392,12 @@ impl App {
                         self.screen = Screen::ConnectTrezor(screen);
                         task.map(Message::ConnectTrezor)
                     }
+                    Some(SelectHardwareWalletOutcome::SecurityKey) => {
+                        let (screen, task) = ConnectSecurityKeyScreen::new();
+                        let screen = screen.with_network(self.network.clone());
+                        self.screen = Screen::ConnectSecurityKey(screen);
+                        task.map(Message::ConnectSecurityKey)
+                    }
                     Some(SelectHardwareWalletOutcome::Back) => self
                         .back_or_restore_safe_onboarding(|s| {
                             s.screen = Screen::SetupMethod(SetupMethodScreen::default());
@@ -2222,13 +2408,36 @@ impl App {
             }
 
             // ── ImportSeedPhrase ────────────────────────────────────
+            Message::ChooseBundler(msg) => {
+                let Screen::ChooseBundler(screen) = &mut self.screen else {
+                    return iced::Task::none();
+                };
+                let (cmd, outcome) = screen.update(msg);
+                match outcome {
+                    Some(outcome) => self.on_choose_bundler(outcome),
+                    None => cmd.map(Message::ChooseBundler),
+                }
+            }
             Message::ImportSeedPhrase(msg) => {
                 let Screen::ImportSeedPhrase(screen) = &mut self.screen else {
                     return iced::Task::none();
                 };
                 let (cmd, outcome) = screen.update(msg);
                 match outcome {
-                    Some(ImportSeedPhraseOutcome::Confirmed { phrase }) => {
+                    Some(ImportSeedPhraseOutcome::Confirmed {
+                        phrase,
+                        post_quantum: Some(verifier),
+                    }) => {
+                        let back = ChooseBundlerBack::Import {
+                            phrase: phrase.clone(),
+                            verifier,
+                        };
+                        self.create_post_quantum_account(&phrase, verifier, back)
+                    }
+                    Some(ImportSeedPhraseOutcome::Confirmed {
+                        phrase,
+                        post_quantum: None,
+                    }) => {
                         let skip = self
                             .wallet
                             .as_ref()
@@ -2383,8 +2592,10 @@ impl App {
                             Screen::SetupMethod(SetupMethodScreen::default()),
                         );
                         if let Screen::ShowSeed(show_screen) = current {
+                            let post_quantum = show_screen.post_quantum();
                             let (phrase, key_bytes, address) = show_screen.into_wallet_data();
-                            let verify_screen = VerifySeedScreen::new(phrase, key_bytes, address);
+                            let verify_screen = VerifySeedScreen::new(phrase, key_bytes, address)
+                                .with_post_quantum(post_quantum);
                             let focus_cmd =
                                 verify_screen.focus_initial_task().map(Message::VerifySeed);
                             self.screen = Screen::VerifySeed(verify_screen);
@@ -2413,6 +2624,17 @@ impl App {
                             Screen::SetupMethod(SetupMethodScreen::default()),
                         );
                         if let Screen::VerifySeed(verify_screen) = current {
+                            if let Some(verifier) = verify_screen.post_quantum() {
+                                let phrase = verify_screen.phrase().clone();
+                                let (key_bytes, address) = verify_screen.into_wallet_data();
+                                let back = ChooseBundlerBack::NewSeed {
+                                    phrase: phrase.clone(),
+                                    key_bytes,
+                                    address,
+                                    verifier,
+                                };
+                                return self.create_post_quantum_account(&phrase, verifier, back);
+                            }
                             let (key_bytes, _address) = verify_screen.into_wallet_data();
                             let b256 = alloy::primitives::B256::from_slice(key_bytes.as_slice());
                             match wallet::signer_from_bytes(&b256) {
@@ -2436,10 +2658,12 @@ impl App {
                         phrase,
                         key_bytes,
                         address,
+                        post_quantum,
                     }) => {
-                        self.screen = Screen::ShowSeed(ShowSeedScreen::from_existing(
-                            phrase, key_bytes, address,
-                        ));
+                        self.screen = Screen::ShowSeed(
+                            ShowSeedScreen::from_existing(phrase, key_bytes, address)
+                                .with_post_quantum(post_quantum),
+                        );
                         iced::Task::none()
                     }
                     None => cmd.map(Message::VerifySeed),
@@ -2483,6 +2707,26 @@ impl App {
                         self.back_or_restore_safe_onboarding(Self::connect_back)
                     }
                     None => cmd.map(Message::ConnectTrezor),
+                }
+            }
+
+            // ── ConnectSecurityKey ──────────────────────────────────
+            Message::ConnectSecurityKey(msg) => {
+                let Screen::ConnectSecurityKey(screen) = &mut self.screen else {
+                    return iced::Task::none();
+                };
+                let (cmd, outcome) = screen.update(msg);
+                match outcome {
+                    Some(ConnectSecurityKeyOutcome::SetupComplete { account, bundler }) => {
+                        self.save_security_key_account(account, *bundler)
+                    }
+                    Some(ConnectSecurityKeyOutcome::Back) => {
+                        self.screen = Screen::SelectHardwareWallet(
+                            SelectHardwareWalletScreen::for_new_account(),
+                        );
+                        iced::Task::none()
+                    }
+                    None => cmd.map(Message::ConnectSecurityKey),
                 }
             }
 
@@ -2547,6 +2791,14 @@ impl App {
                         let save = self.set_safe_service_url(address, chain_id, url);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
                     }
+                    Some(WalletDashboardOutcome::DropBundlerKeys) => {
+                        let save = self.drop_bundler_keys();
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
+                    }
+                    Some(WalletDashboardOutcome::SetBundler { address, settings }) => {
+                        let save = self.set_account_bundler(address, settings);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
+                    }
                     Some(WalletDashboardOutcome::RenameSafe { address, name }) => {
                         let save = self.rename_safe(address, name);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), save])
@@ -2601,6 +2853,11 @@ impl App {
                 // made while that save ran, one save of the latest wallet
                 // covers them all.
                 let next = self.db_op_landed(DbOp::WalletSave);
+                if result.is_ok() && std::mem::take(&mut self.bundler_adopted) {
+                    // The accounts' own copies are on disk: the plaintext global one can go.
+                    info!("wallet saved: clearing the system-wide bundler setting");
+                    crate::settings::set_bundler(crate::aa::provider::BundlerSettings::default());
+                }
                 let e = match result {
                     Ok(None) => {
                         // The descriptor is on disk; the key row couldn't be
@@ -2784,10 +3041,12 @@ impl App {
             Screen::ImportAddress(screen) => screen.view().map(Message::ImportAddress),
             Screen::ImportPrivateKey(screen) => screen.view().map(Message::ImportPrivateKey),
             Screen::ImportSeedPhrase(screen) => screen.view().map(Message::ImportSeedPhrase),
+            Screen::ChooseBundler(screen) => screen.view().map(Message::ChooseBundler),
             Screen::SafeOnboarding(screen) => screen.view().map(Message::SafeOnboarding),
             Screen::SelectHdAccount(screen) => screen.view().map(Message::SelectHdAccount),
             Screen::ConnectLedger(screen) => screen.view().map(Message::ConnectLedger),
             Screen::ConnectTrezor(screen) => screen.view().map(Message::ConnectTrezor),
+            Screen::ConnectSecurityKey(screen) => screen.view().map(Message::ConnectSecurityKey),
             Screen::Wallet(screen) => screen.view().map(Message::WalletDashboard),
         };
 
@@ -2826,10 +3085,14 @@ impl App {
             Screen::ImportSeedPhrase(screen) => {
                 screen.subscription().map(Message::ImportSeedPhrase)
             }
+            Screen::ChooseBundler(screen) => screen.subscription().map(Message::ChooseBundler),
             Screen::SafeOnboarding(screen) => screen.subscription().map(Message::SafeOnboarding),
             Screen::SelectHdAccount(screen) => screen.subscription().map(Message::SelectHdAccount),
             Screen::ConnectLedger(screen) => screen.subscription().map(Message::ConnectLedger),
             Screen::ConnectTrezor(screen) => screen.subscription().map(Message::ConnectTrezor),
+            Screen::ConnectSecurityKey(screen) => {
+                screen.subscription().map(Message::ConnectSecurityKey)
+            }
             Screen::VerifySeed(screen) => screen.subscription().map(Message::VerifySeed),
             Screen::Wallet(screen) => screen.subscription().map(Message::WalletDashboard),
         }
@@ -3121,6 +3384,7 @@ mod tests {
             pending_add_signer: Vec::new(),
             db: DbGate::default(),
             safes_dirty: false,
+            bundler_adopted: false,
             wc_slot: WcSlot::with_vault(vault.clone()),
             vault,
             closing: false,
@@ -3173,6 +3437,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.switch_account(1);
         assert_eq!(app.wallet.as_ref().unwrap().active_index, 1);
@@ -3304,6 +3569,169 @@ mod tests {
         app
     }
 
+    /// Settings → Bundler stores the bundler with that smart account and saves; an address
+    /// that isn't one of the wallet's smart accounts changes nothing.
+    #[test]
+    fn a_saved_bundler_is_stored_with_its_smart_account_only() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = wallet::account_address(&smart).unwrap();
+        let (_, local) = local_signer_and_account(1);
+        let local_address = wallet::account_address(&local).unwrap();
+        let mut app = unlocked_app(wallet_of(vec![smart, local], Vec::new()));
+        let settings = BundlerSettings {
+            provider: BundlerProvider::Candide,
+            candide_key: Some("cand_abcdef0123456789".into()),
+            ..BundlerSettings::default()
+        };
+
+        let _ = app.set_account_bundler(local_address, settings.clone());
+        assert!(app.wallet.as_ref().unwrap().bundlers.is_empty());
+        assert!(app.db.running.is_none(), "nothing to save");
+
+        let _ = app.set_account_bundler(smart_address, settings.clone());
+        let w = app.wallet.as_ref().unwrap();
+        assert_eq!(w.bundler_for(smart_address), settings);
+        assert_eq!(w.bundlers.len(), 1);
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    /// A new security-key account is saved with the bundler its creation step chose, in the
+    /// same save.
+    #[test]
+    fn a_new_security_key_account_is_saved_with_its_bundler() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let (_, local) = local_signer_and_account(1);
+        let mut app = unlocked_app(wallet_of(vec![local], Vec::new()));
+        app.setup_context = Some(SetupContext::AddAccount);
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = wallet::account_address(&smart).unwrap();
+        let settings = BundlerSettings {
+            provider: BundlerProvider::Custom,
+            custom_url: Some("https://bundler.example/{chain_id}".into()),
+            ..BundlerSettings::default()
+        };
+        let _ = app.save_security_key_account(smart, settings.clone());
+        let w = app.wallet.as_ref().unwrap();
+        assert_eq!(w.accounts.len(), 2);
+        assert_eq!(w.bundler_for(smart_address), settings);
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    /// The preset's save takes the keys off every smart account's bundler and persists; with no
+    /// keys anywhere there's nothing to save.
+    #[test]
+    fn the_most_private_preset_drops_every_bundler_key() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let address = wallet::account_address(&smart).unwrap();
+        let mut app = unlocked_app(wallet_of(vec![smart], Vec::new()));
+        let _ = app.drop_bundler_keys();
+        assert!(app.db.running.is_none(), "nothing to drop");
+
+        app.wallet.as_mut().unwrap().set_bundler(
+            address,
+            BundlerSettings {
+                provider: BundlerProvider::Candide,
+                candide_key: Some("cand_abcdef0123456789".into()),
+                ..BundlerSettings::default()
+            },
+        );
+        let _ = app.drop_bundler_keys();
+        assert_eq!(
+            app.wallet.as_ref().unwrap().bundler_for(address),
+            BundlerSettings::default()
+        );
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    const TEST_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                               abandon abandon abandon about";
+
+    /// A post-quantum account derived from a phrase goes through its own bundler step, and is
+    /// saved only from there, with the bundler chosen.
+    #[test]
+    fn a_post_quantum_account_picks_its_bundler_before_it_is_saved() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        use crate::ui::choose_bundler::Message as Step;
+        use crate::ui::wallet_dashboard::bundler_settings::Message as B;
+        let (_, local) = local_signer_and_account(1);
+        let mut app = unlocked_app(wallet_of(vec![local], Vec::new()));
+        app.setup_context = Some(SetupContext::AddAccount);
+        // Derived from a phrase the step can't be reached yet (no validator is deployed), so
+        // the account it would carry is stood in for.
+        let account = wallet::post_quantum_test_account(
+            crate::aa::account::Implementation::Kernel,
+            crate::aa::pq::Verifier::MlDsa44,
+        );
+        app.screen = Screen::ChooseBundler(ChooseBundlerScreen::new(
+            account,
+            ChooseBundlerBack::Import {
+                phrase: secrecy::SecretString::from(TEST_PHRASE),
+                verifier: crate::aa::pq::Verifier::MlDsa44,
+            },
+        ));
+        assert_eq!(
+            app.wallet.as_ref().unwrap().accounts.len(),
+            1,
+            "not saved yet"
+        );
+        assert!(app.db.running.is_none());
+
+        let _ = app.update(Message::ChooseBundler(Step::Bundler(B::Pick(
+            BundlerProvider::Custom,
+        ))));
+        let _ = app.update(Message::ChooseBundler(Step::Bundler(B::UrlInput(
+            "https://bundler.example/{chain_id}".into(),
+        ))));
+        let _ = app.update(Message::ChooseBundler(Step::Continue));
+        let w = app.wallet.as_ref().unwrap();
+        assert_eq!(w.accounts.len(), 2);
+        let pq = wallet::account_address(&w.accounts[1]).unwrap();
+        assert!(w.accounts[1].is_post_quantum());
+        assert_eq!(
+            w.bundler_for(pq),
+            BundlerSettings {
+                provider: BundlerProvider::Custom,
+                custom_url: Some("https://bundler.example/{chain_id}".into()),
+                ..BundlerSettings::default()
+            }
+        );
+        assert!(matches!(app.db.running, Some(DbOp::WalletSave)));
+    }
+
+    /// Back from the step returns to the import screen as it was left: toggle on, nothing saved.
+    #[test]
+    fn back_from_the_bundler_step_returns_to_the_import_with_the_toggle_on() {
+        use crate::ui::choose_bundler::Message as Step;
+        let (_, local) = local_signer_and_account(1);
+        let mut app = unlocked_app(wallet_of(vec![local], Vec::new()));
+        app.setup_context = Some(SetupContext::AddAccount);
+        // Derived from a phrase the step can't be reached yet (no validator is deployed), so
+        // the account it would carry is stood in for.
+        let account = wallet::post_quantum_test_account(
+            crate::aa::account::Implementation::Kernel,
+            crate::aa::pq::Verifier::EthFalcon,
+        );
+        app.screen = Screen::ChooseBundler(ChooseBundlerScreen::new(
+            account,
+            ChooseBundlerBack::Import {
+                phrase: secrecy::SecretString::from(TEST_PHRASE),
+                verifier: crate::aa::pq::Verifier::EthFalcon,
+            },
+        ));
+        let _ = app.update(Message::ChooseBundler(Step::BackPressed));
+        let Screen::ImportSeedPhrase(screen) = &app.screen else {
+            panic!("on {}", app.screen.name());
+        };
+        assert_eq!(
+            screen.post_quantum(),
+            Some(crate::aa::pq::Verifier::EthFalcon)
+        );
+        assert_eq!(app.wallet.as_ref().unwrap().accounts.len(), 1);
+        assert!(app.db.running.is_none());
+    }
+
     fn wallet_of(
         accounts: Vec<AccountDescriptor>,
         safes: Vec<wallet::SafeDescriptor>,
@@ -3313,6 +3741,7 @@ mod tests {
             safes,
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
     }
 
@@ -4237,6 +4666,7 @@ mod tests {
             ],
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_dashboard(live, Some(Nav::Settings));
         dashboard_mut(&mut app).open_accounts_settings();
@@ -4279,6 +4709,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 1,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_active_from_wallet(Some(Nav::Settings));
         dashboard_mut(&mut app).open_accounts_settings();
@@ -4413,6 +4844,7 @@ mod tests {
             )],
             active_index: 2,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         });
         let _ = app.enter_dashboard(live, Some(Nav::Settings));
         dashboard_mut(&mut app).test_enter_safe_mode(0);

@@ -1,5 +1,7 @@
 [workspace]
 members = ["xtask", "proxy-env"]
+# Path-patched third-party crates: not ours to fmt/clippy/test.
+exclude = ["vendor"]
 
 [package]
 name = "kao"
@@ -179,6 +181,21 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 zeroize = { version = "1.9", features = ["derive"] }
+# CTAP2 over USB HID, for accounts owned by a FIDO2 security key (YubiKey, Nitrokey): see
+# `src/aa/ctap.rs`. `default-features = false` drops its ring backend for the aws-lc-rs one
+# already in the tree. Its `hidapi` sits beside the Ledger stack's `hidapi-rusb`, and on
+# Linux the two must not both compile hidapi's C sources (duplicate `hid_*` symbols), so
+# it is patched to hidapi's pure-Rust `linux-native` backend: see [patch.crates-io].
+# Re-check a Linux build whenever either is bumped: `cargo xtask check` only builds the host.
+ctap-hid-fido2 = { version = "3.6.1", default-features = false, features = ["aws-lc-rs"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+hmac = "0.12.1"
+sha2 = "0.10.9"
+sha3 = "0.10.9"
+tectonic-fn-dsa-comm = { version = "0.3.0", features = ["eth_falcon"] }
+tectonic-fn-dsa-kgen = "0.3.0"
+tectonic-fn-dsa-sign = { version = "0.3.0", features = ["eth_falcon"] }
+tectonic-fn-dsa-vrfy = { version = "0.3.0", features = ["eth_falcon"] }
 
 [dev-dependencies]
 iced_test = "0.14"
@@ -187,10 +204,27 @@ tempfile = "3"
 # reqwest's `From<http::Response<T>>`) is a regular dependency now — see the
 # `[dependencies]` entry.
 
-# Workaround for an upstream-broken transitive dep pulled in by
-# helios-opstack. Drop the entry the moment upstream ships a fix (see the
-# entry for the exact "drop when" condition).
+# Workarounds for upstream-broken transitive deps. Drop each entry the moment
+# upstream ships a fix (see each entry for the exact "drop when" condition).
 [patch.crates-io]
+# ctap-hid-fido2 hard-enables hidapi's `linux-static-hidraw` backend, which
+# compiles hidapi's C library into the binary. alloy-signer-ledger ->
+# coins-ledger -> hidapi-rusb compiles a second copy (its libusb backend), and
+# rust-lld rejects the duplicate `hid_*` symbols, so Linux builds fail to link.
+# hidapi allows exactly one Linux backend, so the vendored copy swaps it for
+# `linux-native` (pure Rust over hidraw + libudev, no C symbols). `src/` is
+# byte-for-byte 3.6.1; only its Cargo.toml changes (see its header).
+# Drop when: ctap-hid-fido2 lets callers pick the hidapi backend, or the
+# Ledger stack stops compiling hidapi's C sources.
+ctap-hid-fido2 = { path = "vendor/ctap-hid-fido2" }
+# tectonic-fn-dsa-sign 0.3.0's ETHFALCON signer (`eth_falcon::sign_eth`) gives the
+# Gaussian sampler a random source that yields only zeros: every signature samples
+# from the same seed, and a rejected attempt is retried identically, forever. The
+# vendored copy adds `EthFalconSigningKeyRandomized::sign_eth_randomized`, the same
+# call with OS randomness; the only other change silences an upstream unused
+# import that fails CI's x86_64 `-D warnings` build (see its manifest header).
+# Drop when: upstream signs ETHFALCON with real sampler randomness.
+tectonic-fn-dsa-sign = { path = "vendor/tectonic-fn-dsa-sign" }
 # helios-opstack -> libp2p 0.51.3 -> multiaddr 0.17 -> multihash 0.17 ->
 # core2 ^0.4.0 (yanked from crates.io). The unmodified upstream source of
 # 0.4.0 still lives at this commit on bbqsrc/core2, so we point cargo
@@ -217,9 +251,14 @@ installMode = "both"
 
 [package.metadata.packager.deb]
 section = "utils"
+# hidapi's linux-native backend (via the udev crate), pulled in by
+# ctap-hid-fido2 for security-key signing, links libudev.so.1 at runtime.
+depends = ["libudev1"]
 
 [package.metadata.packager.appimage]
 
 [package.metadata.packager.pacman]
+# Arch ships libudev.so.1 in systemd-libs (systemd itself depends on it).
+depends = ["systemd-libs"]
 
 [package.metadata.packager.dmg]

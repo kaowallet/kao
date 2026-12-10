@@ -93,3 +93,21 @@ pub(crate) fn click_text<M>(mut el: Element<'_, M>, needle: &str) -> Vec<M> {
     }
     published
 }
+
+/// A security-key smart account (Kernel, the fork run's key): one with a bundler of its own.
+pub(crate) fn security_key_account() -> crate::wallet::AccountDescriptor {
+    crate::wallet::security_key_account(
+        crate::aa::account::Implementation::Kernel,
+        0,
+        crate::aa::zerodev::WebAuthnKey {
+            x: alloy::primitives::uint!(
+                0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256
+            ),
+            y: alloy::primitives::uint!(
+                0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256
+            ),
+            credential_id: alloy::primitives::bytes!("000102030405060708090a0b0c0d0e0f"),
+        },
+    )
+    .expect("security-key account")
+}

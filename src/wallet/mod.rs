@@ -11,7 +11,7 @@ use alloy::signers::trezor::{HDPath as AlloyTrezorHDPath, TrezorSigner};
 use alloy::sol_types::{Eip712Domain, SolStruct};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 pub mod contacts;
@@ -169,6 +169,64 @@ pub enum AccountDescriptor {
         name: Option<String>,
         address: [u8; 20],
     },
+    /// An ERC-4337 smart account owned by a FIDO2 security key (see
+    /// `crate::aa`). Not an EOA: it has no secp256k1 key, can't sign a
+    /// transaction or a message the way the variants above do, and can't own
+    /// a Safe. Everything written for EOAs treats it as it treats a view-only
+    /// account; sending goes through user operations instead.
+    ///
+    /// Appended last: accounts are stored as postcard, which numbers variants
+    /// by position.
+    SecurityKey {
+        name: Option<String>,
+        /// Which contract implementation the account is. Fixed at creation:
+        /// the same key has a different address under each.
+        implementation: crate::aa::account::Implementation,
+        /// Distinguishes several accounts on the same credential.
+        index: u32,
+        /// The credential's P-256 public key, big-endian coordinates.
+        public_key_x: [u8; 32],
+        public_key_y: [u8; 32],
+        /// The credential id the key returned at creation, needed to ask it
+        /// to sign.
+        credential_id: Vec<u8>,
+        /// The account's address as derived at creation. Stored rather than
+        /// re-derived so the address the user funded is the one shown, and a
+        /// derivation that ever disagrees with it is an error at signing
+        /// time (`security_key_account_of`) instead of a silent move.
+        address: [u8; 20],
+    },
+    /// An ERC-4337 smart account owned by a post-quantum key (see
+    /// `crate::aa::pq`): ML-DSA-44 or ETHFALCON, checked on-chain by a
+    /// validator module. Like `SecurityKey` it is not an EOA, and everything
+    /// written for EOAs treats it as view-only.
+    ///
+    /// The key comes from the seed phrase the wallet was created with
+    /// (`m/44'/60'/0'/0'/index'`, `aa::pq::derive_seed`), so the phrase
+    /// restores it. Only the 32-byte generation seed is stored.
+    ///
+    /// Appended last: accounts are stored as postcard, which numbers variants
+    /// by position.
+    PostQuantum {
+        name: Option<String>,
+        /// Which contract implementation the account is.
+        implementation: crate::aa::account::Implementation,
+        /// Which scheme, and so which verifier, owns it.
+        verifier: crate::aa::pq::Verifier,
+        /// The validator module the account was created with. Stored because
+        /// the account's address depends on it: a later Kao that knows a
+        /// different validator for the verifier must not move this account.
+        validator: [u8; 20],
+        /// The derivation index the key came from.
+        index: u32,
+        /// The key's 32-byte generation seed. Secret.
+        seed: SecretKeyBytes,
+        /// The public key's standard encoding, as derived at creation. A seed
+        /// that no longer gives this key is refused at signing time.
+        public_key: Vec<u8>,
+        /// The account's address as derived at creation (see `SecurityKey`).
+        address: [u8; 20],
+    },
 }
 
 impl AccountDescriptor {
@@ -180,7 +238,9 @@ impl AccountDescriptor {
             AccountDescriptor::Local { name, .. }
             | AccountDescriptor::Ledger { name, .. }
             | AccountDescriptor::Trezor { name, .. }
-            | AccountDescriptor::ViewOnly { name, .. } => name.as_deref(),
+            | AccountDescriptor::ViewOnly { name, .. }
+            | AccountDescriptor::SecurityKey { name, .. }
+            | AccountDescriptor::PostQuantum { name, .. } => name.as_deref(),
         }
     }
 
@@ -200,7 +260,9 @@ impl AccountDescriptor {
             AccountDescriptor::Local { name, .. }
             | AccountDescriptor::Ledger { name, .. }
             | AccountDescriptor::Trezor { name, .. }
-            | AccountDescriptor::ViewOnly { name, .. } => name,
+            | AccountDescriptor::ViewOnly { name, .. }
+            | AccountDescriptor::SecurityKey { name, .. }
+            | AccountDescriptor::PostQuantum { name, .. } => name,
         };
         *slot = cleaned;
     }
@@ -214,11 +276,34 @@ impl AccountDescriptor {
         }
     }
 
-    /// Whether this account holds (or reaches, via a device) a key that can
-    /// sign: `Local`, `Ledger` and `Trezor` do, `ViewOnly` never does. Only
-    /// these may be linked as a Safe signer.
+    /// Whether this account holds (or reaches, via a device) an EOA key that
+    /// can sign: `Local`, `Ledger` and `Trezor` do, `ViewOnly` never does.
+    /// Only these may be linked as a Safe signer. A `SecurityKey` account
+    /// signs user operations with a P-256 key, which is none of the things
+    /// callers of this mean, so it is `false` too.
     pub fn can_sign(&self) -> bool {
-        !matches!(self, AccountDescriptor::ViewOnly { .. })
+        matches!(
+            self,
+            AccountDescriptor::Local { .. }
+                | AccountDescriptor::Ledger { .. }
+                | AccountDescriptor::Trezor { .. }
+        )
+    }
+
+    /// Whether this is an ERC-4337 account owned by a security key.
+    pub fn is_security_key(&self) -> bool {
+        matches!(self, AccountDescriptor::SecurityKey { .. })
+    }
+
+    /// Whether this is an ERC-4337 account owned by a post-quantum key.
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, AccountDescriptor::PostQuantum { .. })
+    }
+
+    /// Whether this is an ERC-4337 smart account: it sends through a bundler of its own
+    /// ([`WalletDescriptor::bundlers`]) and its address comes from a factory.
+    pub fn is_smart_account(&self) -> bool {
+        self.is_security_key() || self.is_post_quantum()
     }
 }
 
@@ -242,6 +327,13 @@ pub struct WalletDescriptor {
     /// nothing in it was written by the old onboarding.
     #[serde(default)]
     pub sibling_links_repaired: bool,
+    /// Each smart account's bundler, by the account's address. Saved beside the accounts in the
+    /// same write, so an account and its bundler never disagree on disk. An account with no
+    /// entry uses [`BundlerSettings::default`]: Pimlico's public endpoint, no key.
+    ///
+    /// [`BundlerSettings::default`]: crate::aa::provider::BundlerSettings
+    #[serde(default)]
+    pub bundlers: BTreeMap<Address, crate::aa::provider::BundlerSettings>,
 }
 
 impl WalletDescriptor {
@@ -251,7 +343,55 @@ impl WalletDescriptor {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
+    }
+
+    /// The bundler `address`'s operations go to.
+    #[cfg(test)]
+    pub fn bundler_for(&self, address: Address) -> crate::aa::provider::BundlerSettings {
+        self.bundlers.get(&address).cloned().unwrap_or_default()
+    }
+
+    /// Give every smart account that has no bundler of its own `legacy`, the setting that used
+    /// to apply to all of them. Whether any account took it.
+    pub fn adopt_legacy_bundler(&mut self, legacy: &crate::aa::provider::BundlerSettings) -> bool {
+        let lacking: Vec<Address> = self
+            .accounts
+            .iter()
+            .filter(|a| a.is_smart_account())
+            .filter_map(account_address)
+            .filter(|a| !self.bundlers.contains_key(a))
+            .collect();
+        for address in &lacking {
+            self.set_bundler(*address, legacy.clone());
+        }
+        !lacking.is_empty()
+    }
+
+    /// Set `address`'s bundler. Sanitized, as every stored setting is.
+    pub fn set_bundler(
+        &mut self,
+        address: Address,
+        settings: crate::aa::provider::BundlerSettings,
+    ) {
+        self.bundlers.insert(address, settings.sanitized());
+    }
+
+    /// Every smart account's bundler with its keys dropped ([`BundlerSettings::without_keys`]),
+    /// for the "most private" preset. Whether anything changed.
+    ///
+    /// [`BundlerSettings::without_keys`]: crate::aa::provider::BundlerSettings::without_keys
+    pub fn drop_bundler_keys(&mut self) -> bool {
+        let mut changed = false;
+        for settings in self.bundlers.values_mut() {
+            let private = settings.clone().without_keys();
+            if private != *settings {
+                *settings = private;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn active(&self) -> &AccountDescriptor {
@@ -859,7 +999,9 @@ pub fn account_address(account: &AccountDescriptor) -> Option<Address> {
         }
         AccountDescriptor::Ledger { address, .. }
         | AccountDescriptor::Trezor { address, .. }
-        | AccountDescriptor::ViewOnly { address, .. } => Some(Address::from(*address)),
+        | AccountDescriptor::ViewOnly { address, .. }
+        | AccountDescriptor::SecurityKey { address, .. }
+        | AccountDescriptor::PostQuantum { address, .. } => Some(Address::from(*address)),
     }
 }
 
@@ -1303,6 +1445,12 @@ pub async fn build_owner_signer(desc: &AccountDescriptor) -> Result<KaoSigner, S
         AccountDescriptor::ViewOnly { .. } => {
             Err("view-only account has no signing key".to_string())
         }
+        AccountDescriptor::SecurityKey { .. } => {
+            Err("a security-key account cannot sign as an owner".to_string())
+        }
+        AccountDescriptor::PostQuantum { .. } => {
+            Err("a post-quantum account cannot sign as an owner".to_string())
+        }
     }
 }
 
@@ -1469,6 +1617,197 @@ pub fn local_account(signer: &PrivateKeySigner) -> AccountDescriptor {
     }
 }
 
+/// Build the descriptor of a new security-key account: `key` under
+/// `implementation`, with the address that implementation derives for it.
+pub fn security_key_account(
+    implementation: crate::aa::account::Implementation,
+    index: u32,
+    key: crate::aa::zerodev::WebAuthnKey,
+) -> Result<AccountDescriptor, crate::aa::AaError> {
+    let account = implementation.account(key.clone(), alloy::primitives::U256::from(index))?;
+    Ok(AccountDescriptor::SecurityKey {
+        name: None,
+        implementation,
+        index,
+        public_key_x: key.x.to_be_bytes(),
+        public_key_y: key.y.to_be_bytes(),
+        credential_id: key.credential_id.to_vec(),
+        address: account.address().into_array(),
+    })
+}
+
+/// The ERC-4337 account behind a `SecurityKey` descriptor, or `None` for any
+/// other kind.
+///
+/// Fails if the address derived now differs from the one stored at creation.
+/// That can only mean the derivation changed since, and an operation built
+/// from it would be for a different account than the one the user sees and
+/// funded, so nothing may be signed.
+pub fn security_key_account_of(
+    desc: &AccountDescriptor,
+) -> Option<Result<Box<dyn crate::aa::account::Account>, crate::aa::AaError>> {
+    let AccountDescriptor::SecurityKey {
+        implementation,
+        index,
+        public_key_x,
+        public_key_y,
+        credential_id,
+        address,
+        ..
+    } = desc
+    else {
+        return None;
+    };
+    let key = crate::aa::zerodev::WebAuthnKey {
+        x: alloy::primitives::U256::from_be_bytes(*public_key_x),
+        y: alloy::primitives::U256::from_be_bytes(*public_key_y),
+        credential_id: credential_id.clone().into(),
+    };
+    Some(
+        implementation
+            .account(key, alloy::primitives::U256::from(*index))
+            .and_then(|account| {
+                if account.address() == Address::from(*address) {
+                    Ok(account)
+                } else {
+                    Err(crate::aa::AaError::Mismatch(
+                        "this account's stored address no longer matches its security key".into(),
+                    ))
+                }
+            }),
+    )
+}
+
+/// Build the descriptor of a new post-quantum account: the key `secret`
+/// holds, under `implementation`, through Kao's validator for its verifier.
+///
+/// Refused while that validator isn't deployed (`aa::pq::Verifier::validator`):
+/// the address would depend on a contract that doesn't exist.
+pub fn post_quantum_account(
+    implementation: crate::aa::account::Implementation,
+    index: u32,
+    secret: &crate::aa::pq::PqSecret,
+) -> Result<AccountDescriptor, crate::aa::AaError> {
+    let owner = crate::aa::owner::Owner::post_quantum(secret.public_key())?;
+    post_quantum_account_with(implementation, index, secret, owner)
+}
+
+fn post_quantum_account_with(
+    implementation: crate::aa::account::Implementation,
+    index: u32,
+    secret: &crate::aa::pq::PqSecret,
+    owner: crate::aa::owner::Owner,
+) -> Result<AccountDescriptor, crate::aa::AaError> {
+    let validator = owner.validator();
+    let account = implementation.account(owner, alloy::primitives::U256::from(index))?;
+    Ok(AccountDescriptor::PostQuantum {
+        name: None,
+        implementation,
+        verifier: secret.verifier(),
+        validator: validator.into_array(),
+        index,
+        seed: SecretKeyBytes::new(*secret.seed()),
+        public_key: secret.public_key().bytes().to_vec(),
+        address: account.address().into_array(),
+    })
+}
+
+/// The post-quantum account number 0 of `phrase` under `verifier` and
+/// `implementation`: the key derived as `aa::pq::derive_seed` describes, from
+/// the phrase's BIP-39 seed with no passphrase.
+///
+/// Creating a wallet and importing its phrase both come here, which is what
+/// makes an import add back the account the creation made.
+pub fn post_quantum_account_from_phrase(
+    phrase: &str,
+    verifier: crate::aa::pq::Verifier,
+    implementation: crate::aa::account::Implementation,
+) -> Result<AccountDescriptor, String> {
+    let secret = post_quantum_secret_from_phrase(phrase, verifier)?;
+    post_quantum_account(implementation, 0, &secret).map_err(|e| e.to_string())
+}
+
+/// A post-quantum account from a fixed seed, under a stand-in validator: Kao's own validators
+/// aren't deployed yet.
+#[cfg(test)]
+pub(crate) fn post_quantum_test_account(
+    implementation: crate::aa::account::Implementation,
+    verifier: crate::aa::pq::Verifier,
+) -> AccountDescriptor {
+    let secret = crate::aa::pq::PqSecret::from_seed(verifier, Zeroizing::new([7u8; 32]));
+    let owner = crate::aa::owner::PqOwner::new(
+        secret.public_key(),
+        alloy::primitives::address!("0x000000000000000000000000000000000000Ba5e"),
+    );
+    post_quantum_account_with(implementation, 0, &secret, owner.into()).unwrap()
+}
+
+/// The post-quantum key number 0 of `phrase` under `verifier`.
+fn post_quantum_secret_from_phrase(
+    phrase: &str,
+    verifier: crate::aa::pq::Verifier,
+) -> Result<crate::aa::pq::PqSecret, String> {
+    let mnemonic = coins_bip39::Mnemonic::<English>::new_from_phrase(phrase)
+        .map_err(|e| WalletError::Mnemonic(e.to_string()).to_string())?;
+    let seed = mnemonic
+        .to_seed(None)
+        .map_err(|e| WalletError::Mnemonic(e.to_string()).to_string())?;
+    let mut bip39_seed = Zeroizing::new([0u8; 64]);
+    bip39_seed.copy_from_slice(&seed[..]);
+    Ok(crate::aa::pq::PqSecret::from_seed(
+        verifier,
+        crate::aa::pq::derive_seed(verifier, &bip39_seed, 0),
+    ))
+}
+
+/// A post-quantum account and the key that signs for it.
+pub type PostQuantumSigner = (
+    Box<dyn crate::aa::account::Account>,
+    crate::aa::pq::PqSecret,
+);
+
+/// The ERC-4337 account behind a `PostQuantum` descriptor and the key that
+/// signs for it, or `None` for any other kind.
+///
+/// Fails if the stored seed no longer gives the stored public key, or the
+/// address derived now differs from the stored one: either means the
+/// derivation changed since creation, and nothing may be signed for an
+/// account other than the one the user funded.
+pub fn post_quantum_account_of(
+    desc: &AccountDescriptor,
+) -> Option<Result<PostQuantumSigner, crate::aa::AaError>> {
+    let AccountDescriptor::PostQuantum {
+        implementation,
+        verifier,
+        validator,
+        index,
+        seed,
+        public_key,
+        address,
+        ..
+    } = desc
+    else {
+        return None;
+    };
+    let secret = crate::aa::pq::PqSecret::from_seed(*verifier, Zeroizing::new(*seed.as_array()));
+    Some((|| {
+        let key = secret.public_key();
+        if key.bytes()[..] != public_key[..] {
+            return Err(crate::aa::AaError::Mismatch(
+                "this account's stored key no longer matches its seed".into(),
+            ));
+        }
+        let owner = crate::aa::owner::PqOwner::new(key, Address::from(*validator));
+        let account = implementation.account(owner, alloy::primitives::U256::from(*index))?;
+        if account.address() != Address::from(*address) {
+            return Err(crate::aa::AaError::Mismatch(
+                "this account's stored address no longer matches its key".into(),
+            ));
+        }
+        Ok((account, secret))
+    })())
+}
+
 /// Convenience: build a `ViewOnly` account descriptor from an address.
 pub fn view_only_account(address: Address) -> AccountDescriptor {
     AccountDescriptor::ViewOnly {
@@ -1505,6 +1844,290 @@ pub fn account_short_address(account: &AccountDescriptor) -> String {
 mod tests {
     use super::*;
     use alloy::primitives::U256;
+
+    /// The key of the mainnet-fork runs in `crate::aa` (see `aa::zerodev::tests::fork_key`).
+    fn fork_webauthn_key() -> crate::aa::zerodev::WebAuthnKey {
+        use alloy::primitives::{bytes, uint};
+        crate::aa::zerodev::WebAuthnKey {
+            x: uint!(0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256),
+            y: uint!(0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256),
+            credential_id: bytes!(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            ),
+        }
+    }
+
+    /// A security-key descriptor carries the address its implementation derives: the ones the
+    /// fork runs deployed to.
+    #[test]
+    fn security_key_account_stores_the_implementations_address() {
+        use crate::aa::account::Implementation;
+        use alloy::primitives::address;
+        for (implementation, want) in [
+            (
+                Implementation::Kernel,
+                address!("0x5fD897f9C689885D3e21b812Dda1BcE23f41Ebf3"),
+            ),
+            (
+                Implementation::Nexus,
+                address!("0xD85cd3198598ddaADD34d3c78F0D18a7C3B072C2"),
+            ),
+        ] {
+            let desc = security_key_account(implementation, 0, fork_webauthn_key()).unwrap();
+            assert_eq!(account_address(&desc), Some(want));
+            let account = security_key_account_of(&desc).unwrap().unwrap();
+            assert_eq!(account.address(), want);
+            assert_eq!(account.implementation(), implementation);
+            assert_eq!(
+                account.owner(),
+                &crate::aa::owner::Owner::from(fork_webauthn_key())
+            );
+        }
+        // Another index is another account on the same key.
+        let zero = security_key_account(Implementation::Kernel, 0, fork_webauthn_key()).unwrap();
+        let one = security_key_account(Implementation::Kernel, 1, fork_webauthn_key()).unwrap();
+        assert_ne!(account_address(&zero), account_address(&one));
+    }
+
+    /// Any stored field that no longer derives the stored address stops the account from being
+    /// used, rather than quietly becoming a different account.
+    #[test]
+    fn security_key_account_refuses_a_stored_address_it_cannot_derive() {
+        use crate::aa::account::Implementation;
+        let good = security_key_account(Implementation::Kernel, 0, fork_webauthn_key()).unwrap();
+        let edits: [fn(&mut AccountDescriptor); 5] = [
+            |d| {
+                if let AccountDescriptor::SecurityKey { address, .. } = d {
+                    address[19] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { index, .. } = d {
+                    *index += 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { implementation, .. } = d {
+                    *implementation = Implementation::Nexus;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { public_key_x, .. } = d {
+                    public_key_x[31] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::SecurityKey { credential_id, .. } = d {
+                    credential_id.push(0);
+                }
+            },
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert!(
+                matches!(
+                    security_key_account_of(&bad),
+                    Some(Err(crate::aa::AaError::Mismatch(_)))
+                ),
+                "edit {i}"
+            );
+        }
+        assert!(security_key_account_of(&view_only_account(Address::ZERO)).is_none());
+    }
+
+    /// A security-key account is not an EOA signer anywhere EOA signers are asked for.
+    #[tokio::test]
+    async fn security_key_account_is_not_an_eoa_signer() {
+        let mut desc = security_key_account(
+            crate::aa::account::Implementation::Nexus,
+            0,
+            fork_webauthn_key(),
+        )
+        .unwrap();
+        assert!(!desc.can_sign());
+        assert!(desc.is_security_key());
+        assert!(build_owner_signer(&desc).await.is_err());
+        assert_eq!(desc.display_name(2), "Account 3");
+        desc.set_name(Some("  Key  ".into()));
+        assert_eq!(desc.name(), Some("Key"));
+    }
+
+    /// Accounts are stored as postcard, which writes a variant as its position. The existing
+    /// kinds must keep theirs, and the new one must be the next.
+    #[test]
+    fn account_variant_numbers_are_stable_on_disk() {
+        let first_byte = |d: &AccountDescriptor| postcard::to_stdvec(d).unwrap()[0];
+        assert_eq!(
+            first_byte(&AccountDescriptor::Local {
+                name: None,
+                key_bytes: SecretKeyBytes::new([1; 32]),
+            }),
+            0
+        );
+        assert_eq!(first_byte(&view_only_account(Address::ZERO)), 3);
+        let key =
+            |implementation| security_key_account(implementation, 0, fork_webauthn_key()).unwrap();
+        let kernel = postcard::to_stdvec(&key(crate::aa::account::Implementation::Kernel)).unwrap();
+        let nexus = postcard::to_stdvec(&key(crate::aa::account::Implementation::Nexus)).unwrap();
+        // variant 4, name None (0), then the implementation's own number.
+        assert_eq!(kernel[..3], [4, 0, 0]);
+        assert_eq!(nexus[..3], [4, 0, 1]);
+    }
+
+    #[test]
+    fn a_post_quantum_account_is_refused_until_its_validator_exists() {
+        for verifier in crate::aa::pq::Verifier::ALL {
+            let secret = crate::aa::pq::PqSecret::from_seed(verifier, Zeroizing::new([7u8; 32]));
+            assert!(matches!(
+                post_quantum_account(crate::aa::account::Implementation::Kernel, 0, &secret),
+                Err(crate::aa::AaError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_post_quantum_account_survives_the_wallet_file_and_signs_for_its_address() {
+        use crate::aa::account::Implementation;
+        use crate::aa::pq::Verifier;
+        for verifier in Verifier::ALL {
+            let desc = post_quantum_test_account(Implementation::Kernel, verifier);
+            let bytes = postcard::to_stdvec(&desc).unwrap();
+            // Variant 5, appended after the security-key one.
+            assert_eq!(bytes[0], 5);
+            let back: AccountDescriptor = postcard::from_bytes(&bytes).unwrap();
+            let (account, secret) = post_quantum_account_of(&back).unwrap().unwrap();
+            assert_eq!(Some(account.address()), account_address(&desc));
+            assert_eq!(secret.verifier(), verifier);
+            let hash = alloy::primitives::keccak256(b"op");
+            let signature = crate::aa::send::owner_signature(
+                account.owner(),
+                hash,
+                1,
+                &crate::aa::send::Credential::PostQuantum(&secret),
+            )
+            .unwrap();
+            assert!(secret.public_key().verify(hash, &signature));
+            // The seed never shows in a debug print.
+            let printed = format!("{back:?}");
+            assert!(!printed.contains("[7, 7"), "{printed}");
+            assert!(back.is_post_quantum() && !back.can_sign() && !back.is_security_key());
+        }
+        assert!(post_quantum_account_of(&view_only_account(Address::ZERO)).is_none());
+    }
+
+    #[test]
+    fn a_post_quantum_account_refuses_stored_fields_it_cannot_derive() {
+        use crate::aa::account::Implementation;
+        use crate::aa::pq::Verifier;
+        let good = post_quantum_test_account(Implementation::Kernel, Verifier::MlDsa44);
+        let edits: [fn(&mut AccountDescriptor); 6] = [
+            |d| {
+                if let AccountDescriptor::PostQuantum { address, .. } = d {
+                    address[19] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::PostQuantum { index, .. } = d {
+                    *index += 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::PostQuantum { implementation, .. } = d {
+                    *implementation = Implementation::Nexus;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::PostQuantum { validator, .. } = d {
+                    validator[0] ^= 1;
+                }
+            },
+            |d| {
+                if let AccountDescriptor::PostQuantum { seed, .. } = d {
+                    *seed = SecretKeyBytes::new([8; 32]);
+                }
+            },
+            |d| {
+                if let AccountDescriptor::PostQuantum { public_key, .. } = d {
+                    public_key[40] ^= 1;
+                }
+            },
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert!(
+                matches!(
+                    post_quantum_account_of(&bad),
+                    Some(Err(crate::aa::AaError::Mismatch(_)))
+                ),
+                "edit {i}"
+            );
+        }
+    }
+
+    /// The phrase alone fixes the key: the seed is ZKNOX's vector for "abandon … about", and
+    /// the same phrase typed again (as an import does) gives the same key.
+    #[test]
+    fn a_phrase_gives_back_the_same_post_quantum_key() {
+        use crate::aa::pq::Verifier;
+        const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                               abandon abandon abandon about";
+        let secret = post_quantum_secret_from_phrase(ABANDON, Verifier::MlDsa44).unwrap();
+        assert_eq!(
+            alloy::primitives::B256::from(*secret.seed()),
+            alloy::primitives::b256!(
+                "0x0f2e6178b06ddff10673dd4e02f5579cd7faf0a6cea4f1cb8b195ea778e67578"
+            )
+        );
+        for verifier in Verifier::ALL {
+            let a = post_quantum_secret_from_phrase(ABANDON, verifier).unwrap();
+            let b = post_quantum_secret_from_phrase(ABANDON, verifier).unwrap();
+            assert_eq!(a.public_key(), b.public_key());
+        }
+        assert!(post_quantum_secret_from_phrase("not a phrase", Verifier::MlDsa44).is_err());
+        // And it goes no further while no validator is deployed.
+        assert!(
+            post_quantum_account_from_phrase(
+                ABANDON,
+                Verifier::MlDsa44,
+                crate::aa::account::Implementation::Kernel
+            )
+            .is_err()
+        );
+    }
+
+    /// The bundler that used to apply to every account becomes each smart account's own, for
+    /// those without one; other accounts get nothing, and one already set is left alone.
+    #[test]
+    fn smart_accounts_adopt_the_legacy_bundler_once() {
+        use crate::aa::provider::{BundlerProvider, BundlerSettings};
+        let smart = crate::ui::wallet_dashboard::test_support::security_key_account();
+        let smart_address = account_address(&smart).unwrap();
+        let local = view_only_account(Address::repeat_byte(0x42));
+        let mut desc = WalletDescriptor::single(smart);
+        desc.accounts.push(local);
+        let legacy = BundlerSettings {
+            provider: BundlerProvider::Alchemy,
+            alchemy_key: Some("alch_abcdef0123456789".into()),
+            ..BundlerSettings::default()
+        };
+        assert!(desc.adopt_legacy_bundler(&legacy));
+        assert_eq!(desc.bundlers.len(), 1, "only the smart account");
+        assert_eq!(desc.bundler_for(smart_address), legacy);
+        // Once it has one, nothing more is adopted.
+        assert!(!desc.adopt_legacy_bundler(&BundlerSettings::default()));
+        assert_eq!(desc.bundler_for(smart_address), legacy);
+    }
+
+    #[tokio::test]
+    async fn a_post_quantum_account_is_not_an_eoa_signer() {
+        let desc = post_quantum_test_account(
+            crate::aa::account::Implementation::Kernel,
+            crate::aa::pq::Verifier::EthFalcon,
+        );
+        assert!(build_owner_signer(&desc).await.is_err());
+    }
 
     /// Which EIP-712 failures leave a personal-message signature of the same hash as a silent
     /// fallback (nothing was shown), which mean the device showed the prompt and refused it, and
@@ -1749,6 +2372,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 1,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         let encoded = postcard::to_stdvec(&desc).unwrap();
         let decoded: WalletDescriptor = postcard::from_bytes(&encoded).unwrap();
@@ -1876,6 +2500,7 @@ mod tests {
             // Bogus index larger than accounts.len(); active() must clamp.
             active_index: 99,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         match desc.active() {
             AccountDescriptor::Local { key_bytes, .. } => {
@@ -2456,6 +3081,7 @@ mod tests {
             safes: Vec::new(),
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         };
         let addrs = desc.addresses();
         assert_eq!(addrs, vec![addr_a, addr_b]);
@@ -2575,6 +3201,7 @@ mod tests {
             safes,
             active_index: 0,
             sibling_links_repaired: true,
+            bundlers: Default::default(),
         }
     }
 

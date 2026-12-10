@@ -1,4 +1,7 @@
+pub mod address_check;
+pub mod choose_bundler;
 pub mod connect_ledger;
+pub mod connect_security_key;
 pub mod connect_trezor;
 pub mod create_password;
 pub mod import_address;
@@ -7,6 +10,7 @@ pub mod import_seed_phrase;
 pub mod kao_theme;
 pub mod kao_widgets;
 pub mod network_setup;
+pub mod post_quantum_choice;
 pub mod safe_onboarding;
 pub mod select_hardware_wallet;
 pub mod select_hd_account;

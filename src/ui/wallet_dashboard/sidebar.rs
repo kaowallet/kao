@@ -186,33 +186,45 @@ fn account_card<'a>(
     let kao = kaomoji_for_account(active_index);
 
     let badge_label = if is_safe { "SAFE" } else { "WALLET" };
-    let badge = container(text(badge_label).size(9).color(t.a1).font(mono_bold()))
-        .padding(Padding::from([2, 6]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(with_alpha(t.a1, 0.14))),
-            border: Border {
-                color: with_alpha(t.a1, 0.3),
-                width: 1.0,
-                radius: Radius::from(6),
-            },
-            text_color: Some(t.a1),
-            ..container::Style::default()
-        });
+    let badge = container(
+        text(badge_label)
+            .size(9)
+            .color(t.a1)
+            .font(mono_bold())
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([2, 6]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(with_alpha(t.a1, 0.14))),
+        border: Border {
+            color: with_alpha(t.a1, 0.3),
+            width: 1.0,
+            radius: Radius::from(6),
+        },
+        text_color: Some(t.a1),
+        ..container::Style::default()
+    });
 
-    let name_row = row![
-        text(display_name).size(15).color(t.text).font(bold()),
+    // The badge rides the address line, not the name line: a long account
+    // name (e.g. "Kao Multisig — Safe 1 of 1") would otherwise claim the
+    // whole row and squeeze the chip narrower than its own label. The
+    // shortened address is a fixed width, so the badge always has room, and
+    // the name is free to wrap onto a second line.
+    let addr_row = row![
+        text(short_address(display_addr))
+            .size(11)
+            .color(t.sub)
+            .font(mono())
+            .wrapping(Wrapping::None),
         Space::new().width(7),
         badge,
     ]
     .align_y(Alignment::Center);
 
     let info = column![
-        name_row,
-        Space::new().height(2),
-        text(short_address(display_addr))
-            .size(11)
-            .color(t.sub)
-            .font(mono()),
+        text(display_name).size(15).color(t.text).font(bold()),
+        Space::new().height(3),
+        addr_row,
     ]
     .spacing(0);
 
@@ -220,7 +232,8 @@ fn account_card<'a>(
         avatar(t, kao, 38.0, t.ab1),
         Space::new().width(11),
         container(info).width(Length::Fill),
-        text("▾").size(13).color(t.sub),
+        Space::new().width(6),
+        text("▾").size(13).color(t.sub).wrapping(Wrapping::None),
     ]
     .align_y(Alignment::Center)
     .width(Length::Fill);

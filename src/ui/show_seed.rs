@@ -7,12 +7,14 @@ use iced::{Alignment, Background, Border, Element, Length, Padding, Subscription
 use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
+use crate::aa::pq::Verifier;
 use crate::settings;
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
-    auth_background, auth_card, bold, hint_pill, kao_hero, link_button, mono, mono_bold,
-    primary_button, screen_subtitle, screen_title, secondary_button, vspace,
+    auth_background, auth_card, bold, hint_pill, kao_hero, kao_scrollable_style, link_button, mono,
+    mono_bold, primary_button, screen_subtitle, screen_title, secondary_button, vspace,
 };
+use crate::ui::post_quantum_choice::{PostQuantumChoice, Purpose};
 use crate::wallet;
 
 #[derive(Debug, Clone)]
@@ -25,6 +27,10 @@ pub enum Message {
     Continue,
     BackPressed,
     KeyboardEvent(keyboard::Event),
+    /// The post-quantum toggle was clicked.
+    TogglePostQuantum,
+    /// A verifier was picked from the list the toggle shows.
+    ChooseVerifier(Verifier),
 }
 
 /// Outcome signals emitted by this screen to its parent.
@@ -56,6 +62,9 @@ pub struct ShowSeedScreen {
     /// auto-clear-on-exit behavior so we don't clobber unrelated clipboard
     /// contents when the user never copied. Reset per-instance.
     did_copy: bool,
+    /// The post-quantum toggle: create an ERC-4337 account owned by a
+    /// post-quantum key from this seed, instead of the seed's first address.
+    post_quantum: PostQuantumChoice,
 }
 
 impl ShowSeedScreen {
@@ -69,6 +78,7 @@ impl ShowSeedScreen {
             key_bytes,
             address,
             did_copy: false,
+            post_quantum: PostQuantumChoice::default(),
         })
     }
 
@@ -83,7 +93,25 @@ impl ShowSeedScreen {
             key_bytes,
             address,
             did_copy: false,
+            post_quantum: PostQuantumChoice::default(),
         }
+    }
+
+    /// Restore the toggle as it was when the user left, coming back from the
+    /// verify screen.
+    pub fn with_post_quantum(mut self, choice: Option<Verifier>) -> Self {
+        self.post_quantum = PostQuantumChoice::from_chosen(choice);
+        self
+    }
+
+    /// The post-quantum account to create, if the toggle is on.
+    pub fn post_quantum(&self) -> Option<Verifier> {
+        self.post_quantum.chosen()
+    }
+
+    /// Why Continue is unavailable, if it is.
+    fn blocked(&self) -> Option<String> {
+        self.post_quantum.blocked(Purpose::Create)
     }
 
     /// Consume the screen and return data needed by the verify screen.
@@ -106,6 +134,9 @@ impl ShowSeedScreen {
     /// Build the (Task, Outcome) pair that moves the user *past* this screen,
     /// overwriting the clipboard if we put the seed there.
     fn continue_outcome(&self) -> (Task<Message>, Option<Outcome>) {
+        if self.blocked().is_some() {
+            return (Task::none(), None);
+        }
         (self.clear_clipboard_task(), Some(Outcome::Continue))
     }
 
@@ -119,9 +150,19 @@ impl ShowSeedScreen {
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Outcome>) {
         crate::trace_msg!("show_seed", &message);
         let copied_before = self.did_copy;
+        let choice_before = self.post_quantum();
         let (task, outcome) = self.update_inner(message);
         if copied_before != self.did_copy {
             crate::trace::state("show_seed", "did_copy", copied_before, self.did_copy);
+        }
+        if choice_before != self.post_quantum() {
+            let label = |c: Option<Verifier>| c.map_or("off", Verifier::label);
+            crate::trace::state(
+                "show_seed",
+                "post_quantum",
+                label(choice_before),
+                label(self.post_quantum()),
+            );
         }
         if let Some(o) = &outcome {
             crate::trace::outcome("show_seed", o.name());
@@ -154,6 +195,14 @@ impl ShowSeedScreen {
             Message::ClipboardWritten => (Task::none(), None),
             Message::Continue => self.continue_outcome(),
             Message::BackPressed => self.back_outcome(),
+            Message::TogglePostQuantum => {
+                self.post_quantum.toggle();
+                (Task::none(), None)
+            }
+            Message::ChooseVerifier(verifier) => {
+                self.post_quantum.choose(verifier);
+                (Task::none(), None)
+            }
             Message::KeyboardEvent(keyboard::Event::KeyPressed { key, .. }) => match key {
                 keyboard::Key::Named(keyboard::key::Named::Escape) => self.back_outcome(),
                 keyboard::Key::Named(keyboard::key::Named::Enter) => self.continue_outcome(),
@@ -208,12 +257,18 @@ impl ShowSeedScreen {
             ..container::Style::default()
         });
 
+        let blocked = self.blocked();
+        let continue_button = primary_button(t, "Continue →", blocked.is_none());
+        let continue_button = if blocked.is_none() {
+            continue_button.on_press(Message::Continue)
+        } else {
+            continue_button
+        };
         let action_row = row![
             container(secondary_button(t, "Copy ⎘").on_press(Message::CopySeed))
                 .width(Length::FillPortion(1)),
             Space::new().width(10),
-            container(primary_button(t, "Continue →", true).on_press(Message::Continue))
-                .width(Length::FillPortion(2)),
+            container(continue_button).width(Length::FillPortion(2)),
         ]
         .width(Length::Fill);
 
@@ -231,8 +286,16 @@ impl ShowSeedScreen {
         .width(Length::Fill)
         .center_x(Length::Fill);
 
-        let content = column![
-            kao_hero(t, "(¬‿¬)", 56.0),
+        let mut content = column![
+            kao_hero(
+                t,
+                "(¬‿¬)",
+                if self.post_quantum.is_on() {
+                    40.0
+                } else {
+                    56.0
+                }
+            ),
             vspace(10),
             screen_title(t, "Your Seed Phrase"),
             vspace(6),
@@ -241,15 +304,36 @@ impl ShowSeedScreen {
             grid,
             vspace(16),
             warning,
-            vspace(18),
-            action_row,
             vspace(14),
-            hint,
+            self.post_quantum.view(
+                t,
+                Purpose::Create,
+                Message::TogglePostQuantum,
+                Message::ChooseVerifier
+            ),
         ]
         .width(Length::Fill)
         .align_x(Alignment::Center);
+        if let Some(why) = blocked {
+            content = content
+                .push(vspace(10))
+                .push(text(why).size(11).color(t.down).width(Length::Fill));
+        }
+        let content = content
+            .push(vspace(18))
+            .push(action_row)
+            .push(vspace(14))
+            .push(hint);
 
         let card = auth_card(t, 560.0, content.into());
+        // The verifier list makes the card taller than a small window.
+        let card: Element<'_, Message> = if self.post_quantum.is_on() {
+            iced::widget::scrollable(card)
+                .style(move |_, status| kao_scrollable_style(t, status))
+                .into()
+        } else {
+            card
+        };
 
         let back_bar = container(link_button(t, "← Back").on_press(Message::BackPressed))
             .padding(Padding::from([12, 14]))
@@ -408,5 +492,140 @@ mod tests {
 
         let (_, outcome) = s.update(messages.into_iter().next().expect("one message"));
         assert!(matches!(outcome, Some(Outcome::Back)));
+    }
+
+    /// Clicking the toggle's label turns it on and shows every verifier and the 4337 note.
+    #[test]
+    fn the_toggle_shows_the_verifiers_and_the_4337_note() {
+        let mut s = screen();
+        {
+            let mut ui = simulator(s.view());
+            assert!(ui.find("ML-DSA-44").is_err(), "hidden while off");
+        }
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("Post-quantum account")
+                .expect("the toggle's label");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(messages.as_slice(), [Message::TogglePostQuantum]),
+            "{messages:?}"
+        );
+        let _ = s.update(Message::TogglePostQuantum);
+        assert_eq!(s.post_quantum(), Some(Verifier::MlDsa44));
+        let mut ui = simulator(s.view());
+        for verifier in Verifier::ALL {
+            assert!(ui.find(verifier.label()).is_ok(), "{verifier:?}");
+        }
+        assert!(
+            ui.find("This creates an ERC-4337 account, not a regular address")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_verifier_card_picks_its_verifier() {
+        let mut s = screen();
+        let _ = s.update(Message::TogglePostQuantum);
+        let messages = {
+            let mut ui = simulator(s.view());
+            ui.click("ETHFALCON").expect("the ETHFALCON card");
+            ui.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChooseVerifier(Verifier::EthFalcon)]
+            ),
+            "{messages:?}"
+        );
+        let _ = s.update(Message::ChooseVerifier(Verifier::EthFalcon));
+        assert_eq!(s.post_quantum(), Some(Verifier::EthFalcon));
+        // Off and on again keeps the choice.
+        let _ = s.update(Message::TogglePostQuantum);
+        assert_eq!(s.post_quantum(), None);
+        let _ = s.update(Message::TogglePostQuantum);
+        assert_eq!(s.post_quantum(), Some(Verifier::EthFalcon));
+    }
+
+    /// No verifier has a deployed validator yet, so with the toggle on neither the button nor
+    /// Enter leaves the screen, and the screen says why. Off again, Continue works.
+    #[test]
+    fn continue_waits_for_a_deployed_validator() {
+        let mut s = screen();
+        let _ = s.update(Message::TogglePostQuantum);
+        for verifier in Verifier::ALL {
+            let _ = s.update(Message::ChooseVerifier(verifier));
+            assert!(verifier.validator().is_none());
+            let (_, outcome) = s.update(Message::Continue);
+            assert!(outcome.is_none(), "{verifier:?}");
+            let (_, outcome) = s.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }));
+            assert!(outcome.is_none(), "{verifier:?}");
+            // Tall enough that the button is inside the scrolled card's viewport.
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(900.0, 1400.0),
+                s.view(),
+            );
+            assert!(ui.find("Validator not deployed yet").is_ok());
+            ui.click("Continue →").expect("the button is shown");
+            assert!(ui.into_messages().next().is_none(), "disabled");
+        }
+        let _ = s.update(Message::TogglePostQuantum);
+        let (_, outcome) = s.update(Message::Continue);
+        assert!(matches!(outcome, Some(Outcome::Continue)));
+    }
+
+    #[test]
+    fn coming_back_restores_the_choice() {
+        let s = screen();
+        let (phrase, key, address) = s.into_wallet_data();
+        let back = ShowSeedScreen::from_existing(phrase, key, address)
+            .with_post_quantum(Some(Verifier::EthFalcon));
+        assert_eq!(back.post_quantum(), Some(Verifier::EthFalcon));
+        let (phrase, key, address) = back.into_wallet_data();
+        let off = ShowSeedScreen::from_existing(phrase, key, address).with_post_quantum(None);
+        assert_eq!(off.post_quantum(), None);
+    }
+
+    /// Writes the screen with the toggle off and on as PNGs into `KAO_SNAPSHOT_DIR`:
+    ///
+    ///   KAO_SNAPSHOT_DIR=/tmp/kao cargo test --locked show_seed::tests::render -- --ignored
+    #[test]
+    #[ignore = "writes images for visual review; set KAO_SNAPSHOT_DIR"]
+    fn render_the_toggle() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("KAO_SNAPSHOT_DIR").expect("set KAO_SNAPSHOT_DIR"),
+        );
+        let off = screen();
+        let mut on = screen();
+        let _ = on.update(Message::TogglePostQuantum);
+        let mut falcon = screen();
+        let _ = falcon.update(Message::TogglePostQuantum);
+        let _ = falcon.update(Message::ChooseVerifier(Verifier::EthFalcon));
+        for (name, s, height) in [
+            ("seed-1-off", &off, 760.0),
+            ("seed-2-on", &on, 1300.0),
+            ("seed-3-falcon", &falcon, 1300.0),
+        ] {
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(900.0, height),
+                s.view(),
+            );
+            let snapshot = ui.snapshot(&iced::Theme::Dark).expect("snapshot");
+            snapshot.matches_image(dir.join(name)).expect("write image");
+        }
     }
 }

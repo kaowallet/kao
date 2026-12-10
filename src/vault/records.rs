@@ -264,11 +264,11 @@ impl fmt::Debug for SignedPayload {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignedKind {
-    /// `personal_sign` by an EOA.
+    /// `personal_sign` by an EOA, or by a security-key smart account (an ERC-1271 signature).
     #[default]
     Message,
-    /// EIP-712 typed data by an EOA: a dapp's `eth_signTypedData(_v4)`, or a CoW order /
-    /// cancellation.
+    /// EIP-712 typed data by an EOA or a security-key smart account: a dapp's
+    /// `eth_signTypedData(_v4)`, or a CoW order / cancellation.
     TypedData,
     /// Either of the above by a Safe (an EIP-1271 SafeMessage its owners signed).
     SafeMessage,

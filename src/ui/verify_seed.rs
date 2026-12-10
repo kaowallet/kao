@@ -42,6 +42,8 @@ pub enum Outcome {
         phrase: SecretString,
         key_bytes: Zeroizing<[u8; 32]>,
         address: Address,
+        /// The post-quantum choice from the seed screen, to show it again.
+        post_quantum: Option<crate::aa::pq::Verifier>,
     },
 }
 
@@ -66,6 +68,9 @@ pub struct VerifySeedScreen {
     verified: bool,
     focused: usize,
     error: Option<String>,
+    /// The post-quantum account to create once the words check out, chosen
+    /// on the seed screen.
+    post_quantum: Option<crate::aa::pq::Verifier>,
 }
 
 impl VerifySeedScreen {
@@ -93,7 +98,24 @@ impl VerifySeedScreen {
             verified: false,
             focused: 0,
             error: None,
+            post_quantum: None,
         }
+    }
+
+    /// Carry the seed screen's post-quantum choice.
+    pub fn with_post_quantum(mut self, choice: Option<crate::aa::pq::Verifier>) -> Self {
+        self.post_quantum = choice;
+        self
+    }
+
+    /// The post-quantum account to create, if one was chosen.
+    pub fn post_quantum(&self) -> Option<crate::aa::pq::Verifier> {
+        self.post_quantum
+    }
+
+    /// The phrase being verified, which a post-quantum key is derived from.
+    pub fn phrase(&self) -> &SecretString {
+        &self.full_phrase
     }
 
     pub fn focus_initial_task(&self) -> Task<Message> {
@@ -120,6 +142,7 @@ impl VerifySeedScreen {
             phrase: self.full_phrase.clone(),
             key_bytes: self.key_bytes.clone(),
             address: self.address,
+            post_quantum: self.post_quantum,
         }
     }
 
@@ -424,17 +447,21 @@ mod tests {
     fn back_pressed_returns_phrase_and_keys_unmodified() {
         let key_bytes = [0xab; 32];
         let address = Address::from([0x11; 20]);
-        let mut s = VerifySeedScreen::new(secret_phrase(), Zeroizing::new(key_bytes), address);
+        let mut s = VerifySeedScreen::new(secret_phrase(), Zeroizing::new(key_bytes), address)
+            .with_post_quantum(Some(crate::aa::pq::Verifier::EthFalcon));
+        assert_eq!(s.post_quantum(), Some(crate::aa::pq::Verifier::EthFalcon));
         let (_, outcome) = s.update(Message::BackPressed);
         match outcome {
             Some(Outcome::Back {
                 phrase,
                 key_bytes: kb,
                 address: a,
+                post_quantum,
             }) => {
                 assert_eq!(phrase.expose_secret(), PHRASE);
                 assert_eq!(*kb, key_bytes);
                 assert_eq!(a, address);
+                assert_eq!(post_quantum, Some(crate::aa::pq::Verifier::EthFalcon));
             }
             other => panic!("expected Back, got {other:?}"),
         }

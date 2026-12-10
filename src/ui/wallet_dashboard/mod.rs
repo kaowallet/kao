@@ -22,6 +22,7 @@ mod activity;
 mod appearance;
 mod approvals_app;
 mod apps;
+pub mod bundler_settings;
 mod connection_history_settings;
 mod contacts_settings;
 mod function_panel;
@@ -43,6 +44,8 @@ mod sim_view;
 mod swap;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod tests_iced;
 /// For the App's tests, which drive Settings → Connection history from outside.
 #[cfg(test)]
 pub(crate) use connection_history_settings::Message as ConnectionHistoryMessage;
@@ -259,6 +262,9 @@ impl SignOutcome {
 pub enum SignTag {
     /// EOA send (overlay kept open until this lands).
     Send,
+    /// A security-key smart account's operation, once it is in a block (or
+    /// failed on the way there).
+    UserOp,
     /// Safe send, direct sign+execute.
     SafeSendExecute,
     /// Safe send, propose to the transaction service.
@@ -299,6 +305,11 @@ pub enum WcSignKind {
     Personal,
     Typed,
     EoaTx,
+    /// A security-key smart account's operation, answered with the hash of the transaction
+    /// that included it.
+    UserOp,
+    /// A security-key smart account's message signature (ERC-1271 / ERC-6492).
+    KeyMessage,
     SafeExecute,
     SafePropose,
     SafeMessage,
@@ -396,6 +407,8 @@ pub enum Message {
     OpenTxDetails(usize),
     AccountDropdown(account_dropdown::Message),
     Receive(receive::Message),
+    /// Each chain's answer about a smart account's address ([`crate::ui::address_check`]).
+    AddressChecked(Address, crate::ui::address_check::Answers),
     Send(send::Message),
     Swap(swap::Message),
     TxDetails(tx_details::Message),
@@ -410,6 +423,9 @@ pub enum Message {
     AccountsSettings(accounts_settings::Message),
     OpenAppearanceSettings,
     CloseAppearanceSettings,
+    /// Open Settings → Bundler (from the Settings root).
+    OpenBundlerSettings,
+    BundlerSettings(bundler_settings::Message),
     OpenContactsSettings,
     /// Open Settings → Signed messages (from the Settings root).
     OpenSignedMessagesSettings,
@@ -512,6 +528,12 @@ pub enum Message {
     /// raw-tx legs, or Safe `execTransaction` / EIP-1271 steps). `seq` round-trips
     /// so a result for a review the user cancelled or replaced is dropped. `Err`
     /// carries a build/decode failure to surface to the user.
+    /// A smart account's operation was signed and the bundler took it. Carries
+    /// the bundler so the wait for its receipt asks the same one.
+    UserOpSubmitted {
+        hash: B256,
+        bundler: Box<crate::aa::bundler::Bundler>,
+    },
     SignReviewPrepared {
         seq: u64,
         steps: Result<Vec<sign_review::SignStep>, String>,
@@ -771,6 +793,16 @@ pub enum Outcome {
         chain_id: u64,
         url: Option<String>,
     },
+    /// User saved the active smart account's bundler in Settings → Bundler. The dashboard has
+    /// already mirrored it; the App stores it with the account and persists.
+    SetBundler {
+        address: Address,
+        settings: crate::aa::provider::BundlerSettings,
+    },
+    /// The "most private" preset was saved in Settings → Network: every smart account's bundler
+    /// drops its API keys (keyless Pimlico, or a custom URL kept). The dashboard has already
+    /// mirrored it; the App applies it to the wallet and persists.
+    DropBundlerKeys,
     /// User renamed a Safe — from the header in Safe mode or in Settings →
     /// Safes. Applies to every chain `address` is saved on; `None` clears
     /// back to the "Safe N" default. The dashboard has already mirrored
@@ -845,6 +877,8 @@ impl Outcome {
             Outcome::SaveContacts(_) => "SaveContacts",
             Outcome::NeedsHardwareReconnect { .. } => "NeedsHardwareReconnect",
             Outcome::SetSafeServiceUrl { .. } => "SetSafeServiceUrl",
+            Outcome::SetBundler { .. } => "SetBundler",
+            Outcome::DropBundlerKeys => "DropBundlerKeys",
             Outcome::RenameSafe { .. } => "RenameSafe",
             Outcome::RemoveSafe { .. } => "RemoveSafe",
             Outcome::RenameAccount { .. } => "RenameAccount",
@@ -914,6 +948,7 @@ enum SettingsPane {
     Safes(SafesPane),
     Accounts(AccountsPane),
     Appearance,
+    Bundler(bundler_settings::BundlerPane),
     Contacts(ContactsPane),
     SignedMessages(SignedMessagesPane),
     Connections(ConnectionsPane),
@@ -928,6 +963,7 @@ impl SettingsPane {
             SettingsPane::Safes(_) => "Safes",
             SettingsPane::Accounts(_) => "Accounts",
             SettingsPane::Appearance => "Appearance",
+            SettingsPane::Bundler(_) => "Bundler",
             SettingsPane::Contacts(_) => "Contacts",
             SettingsPane::SignedMessages(_) => "SignedMessages",
             SettingsPane::Connections(_) => "Connections",
@@ -992,6 +1028,13 @@ pub struct WalletScreen {
     /// linked owners. Updated whenever the App pushes a new
     /// `WalletDescriptor` (e.g. after Safe onboarding completes).
     safes: Vec<SafeDescriptor>,
+    /// Each smart account's bundler, by address, as the App holds it in the wallet
+    /// ([`crate::wallet::WalletDescriptor::bundlers`]). Pushed in by [`Self::set_bundlers`];
+    /// an account without an entry uses the default.
+    bundlers: std::collections::BTreeMap<Address, crate::aa::provider::BundlerSettings>,
+    /// What each chain's account factory said about a smart account's address, by address.
+    /// Asked when Receive opens until every chain has confirmed it; kept for the session.
+    address_checks: std::collections::HashMap<Address, crate::ui::address_check::AddressChecks>,
     active_index: usize,
     theme_kind: ThemeKind,
     nav: Nav,
@@ -1233,6 +1276,8 @@ impl WalletScreen {
             address,
             accounts,
             safes,
+            bundlers: Default::default(),
+            address_checks: std::collections::HashMap::new(),
             active_index,
             theme_kind: settings::theme(),
             nav: initial_nav.unwrap_or(Nav::Home),
@@ -1844,7 +1889,55 @@ impl WalletScreen {
         if let Some(safe) = self.active_safe_descriptor() {
             return safe.trust.permits_signing() && self.has_signable_linked_owner(safe);
         }
-        self.signer.can_sign()
+        // A security-key account signs with the key itself, at review time.
+        self.signer.can_sign() || self.active_is_security_key()
+    }
+
+    /// Whether the active account is a smart account owned by a security key.
+    /// Ask each chain about `address` if it is the active smart account's and not every chain
+    /// has confirmed it yet. Answers land as [`Message::AddressChecked`].
+    fn ask_about_address(&mut self, address: Address) -> Option<Task<Message>> {
+        if self.active_safe.is_some() {
+            return None;
+        }
+        let desc = self
+            .accounts
+            .get(self.active_index)
+            .filter(|d| d.is_smart_account() && account_address(d) == Some(address))?;
+        if self
+            .address_checks
+            .get(&address)
+            .is_some_and(|c| c.all_confirmed() || c.is_pending())
+        {
+            return None;
+        }
+        let asking = crate::ui::address_check::check(self.network.clone(), desc)?;
+        self.address_checks.insert(
+            address,
+            crate::ui::address_check::AddressChecks::pending(address),
+        );
+        Some(Task::perform(asking, |(address, answers)| {
+            Message::AddressChecked(address, answers)
+        }))
+    }
+
+    /// The wallet's per-account bundlers, from the App.
+    pub fn set_bundlers(
+        &mut self,
+        bundlers: std::collections::BTreeMap<Address, crate::aa::provider::BundlerSettings>,
+    ) {
+        self.bundlers = bundlers;
+    }
+
+    /// The bundler the smart account at `address` sends through.
+    fn bundler_for(&self, address: Address) -> crate::aa::provider::BundlerSettings {
+        self.bundlers.get(&address).cloned().unwrap_or_default()
+    }
+
+    fn active_is_security_key(&self) -> bool {
+        self.accounts
+            .get(self.active_index)
+            .is_some_and(AccountDescriptor::is_security_key)
     }
 
     /// Whether the Swap **app** can function for the active identity at all —
@@ -1875,7 +1968,14 @@ impl WalletScreen {
     /// own signer is irrelevant — the linked-owner count `swap_available`
     /// already checked is the whole question.
     fn can_swap(&self) -> bool {
-        self.swap_available() && (self.active_safe.is_some() || self.signer.can_sign())
+        self.swap_available()
+            && (self.active_safe.is_some() || self.signer.can_sign() || self.cow_presigns())
+    }
+
+    /// Whether the active identity places CoW orders by pre-signing them on chain: a
+    /// security-key smart account, which has no signature the orderbook would take.
+    fn cow_presigns(&self) -> bool {
+        self.active_safe.is_none() && self.active_is_security_key()
     }
 
     /// The address that owns / receives CoW orders for the active identity —
@@ -1973,7 +2073,10 @@ impl WalletScreen {
     /// is ever built for a signer that can't sign).
     fn build_eoa_context(&self) -> Result<SignerContext, String> {
         let desc = self.active_signer_descriptor();
-        if matches!(desc, AccountDescriptor::ViewOnly { .. }) {
+        if desc.is_security_key() {
+            return Err("a security-key account can't sign this yet".to_string());
+        }
+        if !desc.can_sign() {
             return Err("this account is watch-only and can't sign".to_string());
         }
         // The active EOA's address — exactly what `order_owner()` returned for the
@@ -2024,7 +2127,21 @@ impl WalletScreen {
     /// — or is another flow's (a result landing on a rebuilt dashboard), which
     /// must not have its signing phase cleared.
     fn resolve_cow_error(&mut self, host: CowHost, msg: String) {
-        if let Some(r) = self
+        if let Some(r) = self.sign_review.as_mut().filter(|r| is_cow_user_op(r)) {
+            // The operation is on chain; only the order's posting failed. The review
+            // can only be closed now, so the pane keeps the reason too.
+            r.signing_since = None;
+            r.signing_progress = None;
+            r.error = Some(msg.clone());
+            match host {
+                CowHost::Modal => {
+                    if let Modal::Swap(p) = &mut self.modal {
+                        p.placement_failed(msg);
+                    }
+                }
+                CowHost::Apps => self.apps.placement_failed(msg),
+            }
+        } else if let Some(r) = self
             .sign_review
             .as_mut()
             .filter(|r| matches!(r.action, sign_review::SignAction::Cow { .. }))
@@ -2369,6 +2486,12 @@ impl WalletScreen {
         // than the one that signs. Deposits/ragequits are refused in Safe mode
         // upstream, and watch-only is unrepresentable, so a non-signing account
         // can't open a pool review.
+        //
+        // A security-key smart account is that account too: the same calls ride
+        // in one operation its key signs.
+        if self.active_safe.is_none() && self.active_is_security_key() {
+            return self.open_pool_user_op_review(sign);
+        }
         let from = match self.build_eoa_context() {
             Ok(ctx) => ctx.display_from(),
             Err(msg) => {
@@ -2391,6 +2514,108 @@ impl WalletScreen {
         spawn_pool_prepare(self.network.clone(), seq, from, sign, local_names)
     }
 
+    /// A pool deposit or ragequit from a security-key smart account, as one
+    /// operation. An ERC-20 deposit's approval and the deposit go in together
+    /// and land or fail together, where an EOA sends two transactions. The
+    /// calldata is the same final bytes, so the smart account is the depositor
+    /// and the only one who can ragequit.
+    fn open_pool_user_op_review(&mut self, sign: sign_review::PoolSign) -> Task<Message> {
+        use crate::aa::erc7579::Call;
+        let (title, subtitle, note) = pool_review_labels(&sign);
+        let (chain, calls, note) = match &sign {
+            sign_review::PoolSign::Deposit {
+                chain,
+                to,
+                value,
+                calldata,
+                approve,
+                ..
+            } => {
+                let mut calls = Vec::new();
+                if let Some((token, data)) = approve {
+                    calls.push(Call {
+                        to: *token,
+                        value: U256::ZERO,
+                        data: data.clone(),
+                    });
+                }
+                calls.push(Call {
+                    to: *to,
+                    value: *value,
+                    data: calldata.clone(),
+                });
+                let note = if approve.is_some() {
+                    "One operation: the ERC-20 approval and the deposit, together or not at \
+                     all. The deposit is public; withdrawals are private."
+                } else {
+                    "The deposit is public; withdrawals are private."
+                };
+                (*chain, calls, Some(note.to_string()))
+            }
+            sign_review::PoolSign::Ragequit {
+                chain,
+                pool,
+                calldata,
+                ..
+            } => (
+                *chain,
+                vec![Call {
+                    to: *pool,
+                    value: U256::ZERO,
+                    data: calldata.clone(),
+                }],
+                note,
+            ),
+        };
+        self.open_user_op_review_for(
+            chain.into(),
+            self.address,
+            calls,
+            title,
+            subtitle,
+            note,
+            sign_review::UserOpOrigin::Pool(sign),
+        )
+    }
+
+    /// The user confirmed the reviewed deposit: commit its index so a later
+    /// deposit advances past it even before the re-scan lands. (Ragequits carry
+    /// no deposit index; a failed broadcast at worst leaves a one-index gap,
+    /// which note recovery tolerates.)
+    fn commit_pool_deposit_index(&mut self, sign: &sign_review::PoolSign) {
+        if matches!(sign, sign_review::PoolSign::Deposit { .. })
+            && let Some((pool, index)) = self.pending_pool_deposit.take()
+        {
+            let next = self.pool_session_deposits.entry(pool).or_insert(0);
+            *next = (*next).max(index + 1);
+            // Remember which pool this deposit is for; `PoolSubmitted` reads it
+            // back to animate that exact card until the deposit confirms.
+            self.pool_deposit_in_flight = Some(pool);
+        }
+    }
+
+    /// Hand a security-key operation's pool result to the same handler an EOA's
+    /// broadcast reports to. It reads `signer: None` as a relayed withdrawal's
+    /// proof ending, which this isn't: that flag is put back.
+    fn report_pool_user_op(
+        &mut self,
+        sign: &sign_review::PoolSign,
+        result: Result<TxHash, String>,
+    ) -> Task<Message> {
+        let kind = match sign {
+            sign_review::PoolSign::Deposit { .. } => pool_app::PoolTxKind::Deposit,
+            sign_review::PoolSign::Ragequit { .. } => pool_app::PoolTxKind::Ragequit,
+        };
+        let proving = self.pool_proof_in_flight;
+        let (task, _) = self.update_inner(Message::PoolSubmitted {
+            result: result.map(|h| Some(h.to_string())),
+            signer: None,
+            kind,
+        });
+        self.pool_proof_in_flight = proving;
+        task
+    }
+
     /// User confirmed a pool EOA tx — park the signer and broadcast.
     fn dispatch_pool_sign(&mut self, sign: sign_review::PoolSign) -> Task<Message> {
         if self.is_signing_busy() {
@@ -2403,19 +2628,7 @@ impl WalletScreen {
             ));
             return Task::none();
         }
-        // The user confirmed — commit the reviewed deposit's index so a
-        // subsequent deposit advances past it even before the re-scan lands.
-        // (Ragequits carry no deposit index; a failed broadcast at worst leaves a
-        // one-index gap, which note recovery tolerates.)
-        if matches!(sign, sign_review::PoolSign::Deposit { .. })
-            && let Some((pool, index)) = self.pending_pool_deposit.take()
-        {
-            let next = self.pool_session_deposits.entry(pool).or_insert(0);
-            *next = (*next).max(index + 1);
-            // Remember which pool this deposit is for; `PoolSubmitted` reads it
-            // back to animate that exact card until the deposit confirms.
-            self.pool_deposit_in_flight = Some(pool);
-        }
+        self.commit_pool_deposit_index(&sign);
         // Keep the review overlay up in its "waiting for a signature" phase for
         // the duration of the sign + broadcast; `PoolSubmitted` clears it once
         // the task resolves (success, rejected tx, or error).
@@ -2509,6 +2722,302 @@ impl WalletScreen {
         ));
         let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
         spawn_send_prepare(self.network.clone(), seq, seed, local_names)
+    }
+
+    /// Open the review of a send from a security-key smart account: the same
+    /// overlay, showing the ERC-4337 operation that will carry it. Prepare
+    /// reads the chain and asks the user's bundler for gas limits; nothing is
+    /// signed until the key is touched.
+    fn open_user_op_review(
+        &mut self,
+        plan: SendPlan,
+        amount: String,
+        token_idx: usize,
+        resolved_name: Option<String>,
+    ) -> Task<Message> {
+        if self.sign_review.is_some() {
+            return Task::none();
+        }
+        let Some(tk) = self.portfolio.get(token_idx) else {
+            warn!("user operation review: refused — token index out of range");
+            return Task::none();
+        };
+        let symbol = tk.symbol.clone();
+        let recipient = plan.recipient;
+        let picker = self.recipient_picker(Some(self.active_index), None);
+        let recipient_name = picker
+            .name_for(recipient)
+            .map(|s| s.to_string())
+            .or(resolved_name);
+        let (to, value, data) = plan.tx_target();
+        self.open_user_op_review_for(
+            plan.chain,
+            plan.from,
+            vec![crate::aa::erc7579::Call { to, value, data }],
+            format!("Send {amount} {symbol}"),
+            Some(format!(
+                "to {}",
+                recipient_name.unwrap_or_else(|| short_address(recipient))
+            )),
+            None,
+            sign_review::UserOpOrigin::Send,
+        )
+    }
+
+    /// Open the review of `calls` made by the active security-key account as
+    /// one operation on `net`. Every flow that has such an account do
+    /// something on-chain comes through here: the calls are all it brings.
+    /// `note` leads the review's note (a failed preflight, say).
+    #[allow(clippy::too_many_arguments)]
+    fn open_user_op_review_for(
+        &mut self,
+        net: crate::chain::NetworkId,
+        from: Address,
+        calls: Vec<crate::aa::erc7579::Call>,
+        title: String,
+        subtitle: Option<String>,
+        note: Option<String>,
+        origin: sign_review::UserOpOrigin,
+    ) -> Task<Message> {
+        self.open_user_op_review_from(
+            net,
+            from,
+            Box::pin(async move { Ok(calls) }),
+            title,
+            subtitle,
+            note,
+            origin,
+        )
+    }
+
+    /// [`Self::open_user_op_review_for`] for calls that take a read to build (a
+    /// name registrar's price): `calls` runs inside the prepare task.
+    #[allow(clippy::too_many_arguments)]
+    fn open_user_op_review_from(
+        &mut self,
+        net: crate::chain::NetworkId,
+        from: Address,
+        calls: UserOpCalls,
+        title: String,
+        subtitle: Option<String>,
+        note: Option<String>,
+        origin: sign_review::UserOpOrigin,
+    ) -> Task<Message> {
+        if self.sign_review.is_some() {
+            return Task::none();
+        }
+        let key_note = "Your security key signs this operation's hash. It can't show you what \
+                        it signs, so this screen is the check.";
+        let seq = next_task_seq();
+        self.sign_review = Some(sign_review::SignReview::pending(
+            title,
+            subtitle,
+            Vec::new(),
+            Some(match note {
+                Some(n) => format!("{n} {key_note}"),
+                None => key_note.to_string(),
+            }),
+            seq,
+            sign_review::SignAction::UserOp {
+                account_index: self.active_index,
+                prepared: None,
+                origin,
+            },
+        ));
+        let desc = self.active_signer_descriptor();
+        let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
+        spawn_user_op_prepare_from(
+            self.network.clone(),
+            seq,
+            desc,
+            net,
+            from,
+            self.bundler_for(from),
+            calls,
+            local_names,
+        )
+    }
+
+    /// Confirm on a smart account's operation: take the PIN out of the review,
+    /// have the key sign the pinned operation, and hand it to the bundler.
+    fn dispatch_user_op_sign(&mut self) -> Task<Message> {
+        let Some(review) = self.sign_review.as_ref() else {
+            return Task::none();
+        };
+        let sign_review::SignAction::UserOp {
+            account_index,
+            prepared: Some(prepared),
+            origin,
+        } = &review.action
+        else {
+            warn!("user operation: confirm dropped — not prepared yet");
+            return Task::none();
+        };
+        let (account_index, prepared, origin) = (*account_index, prepared.clone(), origin.clone());
+        if review.confirm_disabled || review.key_pin.expose().is_empty() {
+            return Task::none();
+        }
+        // The review pinned an account by position; it must still be the
+        // active one, and still derive the address the operation is from.
+        let account = match self
+            .accounts
+            .get(account_index)
+            .filter(|_| account_index == self.active_index)
+            .and_then(crate::wallet::security_key_account_of)
+        {
+            Some(Ok(a)) if a.address() == prepared.op.sender => a,
+            Some(Err(e)) => return self.user_op_error(e.to_string()),
+            Some(Ok(_)) | None => {
+                return self.user_op_error("the active account changed — review again".to_string());
+            }
+        };
+        if self.is_signing_busy() {
+            return self.user_op_error(
+                "another signing operation is in progress — try again in a moment".to_string(),
+            );
+        }
+        let url = match self
+            .bundler_for(prepared.op.sender)
+            .endpoint(prepared.chain_id)
+        {
+            Ok(u) => u,
+            Err(e) => return self.user_op_error(e.to_string()),
+        };
+        let bundler =
+            crate::aa::bundler::Bundler::new(url, prepared.entry_point, prepared.chain_id);
+        // Serializes signing: the Send pane's own busy flag for a send, the
+        // shared in-flight flag (cleared when the result lands) for the rest.
+        match &origin {
+            sign_review::UserOpOrigin::Send => {
+                if let Modal::Send(p) = &mut self.modal {
+                    p.mark_busy();
+                }
+            }
+            sign_review::UserOpOrigin::TxBuilder | sign_review::UserOpOrigin::Name(_) => {
+                self.order_op_in_flight = true
+            }
+            sign_review::UserOpOrigin::Pool(sign) => {
+                self.commit_pool_deposit_index(sign);
+                self.order_op_in_flight = true;
+            }
+            sign_review::UserOpOrigin::Cow { .. } | sign_review::UserOpOrigin::CowCancel { .. } => {
+                self.order_op_in_flight = true
+            }
+        }
+        // A swap tells the orderbook about the order between the key's signature
+        // and the bundler: a refusal there costs nothing.
+        let before_submit = match &origin {
+            sign_review::UserOpOrigin::Cow { draft, quote, .. } => Some(cow_presign_announce(
+                (**draft).clone(),
+                (**quote).clone(),
+                prepared.op.sender,
+            )),
+            _ => None,
+        };
+        let pin: secrecy::SecretString = match self.sign_review.as_mut() {
+            Some(r) => {
+                r.signing_since = Some(Instant::now());
+                r.signing_progress = Some(sign_review::SigningKind::SecurityKey);
+                r.error = None;
+                // The field is emptied either way: a retry types the PIN again.
+                let pin = mem::replace(&mut r.key_pin, "".into());
+                pin.expose().to_string().into()
+            }
+            None => return Task::none(),
+        };
+        info!(
+            chain_id = prepared.chain_id,
+            sender = %prepared.op.sender,
+            hash = %format!("{:#x}", prepared.hash),
+            "user operation: signing with the security key",
+        );
+        Task::perform(
+            async move {
+                let signed = tokio::task::spawn_blocking(move || {
+                    crate::aa::send::sign(
+                        &prepared,
+                        account.as_ref(),
+                        &crate::aa::send::Credential::Pin(&pin),
+                    )
+                })
+                .await
+                .map_err(|_| "signing with the security key stopped unexpectedly".to_string())?
+                .map_err(|e| e.to_string())?;
+                if let Some(announce) = before_submit {
+                    announce.await?;
+                }
+                let hash = crate::aa::send::submit(&bundler, &signed)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((hash, bundler))
+            },
+            |result| match result {
+                Ok((hash, bundler)) => Message::UserOpSubmitted {
+                    hash,
+                    bundler: Box::new(bundler),
+                },
+                Err(e) => Message::Signed {
+                    tag: SignTag::UserOp,
+                    signer: None,
+                    result: Err(e),
+                },
+            },
+        )
+    }
+
+    /// Put `message` on the open review and leave it in its confirm phase.
+    fn user_op_error(&mut self, message: String) -> Task<Message> {
+        warn!(error = %message, "user operation: not signed");
+        if let Some(r) = self.sign_review.as_mut() {
+            r.error = Some(message);
+        }
+        Task::none()
+    }
+
+    /// The bundler has the signed operation. From here it can't be signed
+    /// again from this review, whatever the wait for a block turns up.
+    fn on_user_op_submitted(
+        &mut self,
+        hash: B256,
+        bundler: crate::aa::bundler::Bundler,
+    ) -> Task<Message> {
+        info!(hash = %format!("{hash:#x}"), "user operation: accepted by the bundler");
+        if let Some(r) = self.sign_review.as_mut()
+            && matches!(r.action, sign_review::SignAction::UserOp { .. })
+        {
+            r.signing_progress = Some(sign_review::SigningKind::UserOpPending { hash });
+            r.broadcast = Some(hash);
+            r.error = None;
+        }
+        Task::perform(
+            async move {
+                let receipt = crate::aa::send::wait_for_receipt(
+                    &bundler,
+                    hash,
+                    USER_OP_POLL_INTERVAL,
+                    USER_OP_WAIT,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                if receipt.success {
+                    Ok(SignOutcome::Tx(receipt.transaction_hash))
+                } else {
+                    Err(match receipt.reason {
+                        Some(reason) => {
+                            format!("the operation was included but its call failed: {reason}")
+                        }
+                        None => "the operation was included but its call failed; the fee \
+                                 was still paid"
+                            .to_string(),
+                    })
+                }
+            },
+            |result| Message::Signed {
+                tag: SignTag::UserOp,
+                signer: None,
+                result,
+            },
+        )
     }
 
     /// User confirmed an EOA send review — park the signer, mark the host pane
@@ -2784,8 +3293,10 @@ impl WalletScreen {
                 Chain::Mainnet,
                 false,
                 None,
-                self.signer.supports_7702(),
-                self.build_eoa_context().is_ok(),
+                // A security-key account batches natively (one operation, any
+                // number of calls) and signs at review time.
+                self.signer.supports_7702() || self.active_is_security_key(),
+                self.build_eoa_context().is_ok() || self.active_is_security_key(),
             ),
         }
     }
@@ -2965,6 +3476,54 @@ impl WalletScreen {
     ) -> Task<Message> {
         if self.sign_review.is_some() || calls.is_empty() {
             return Task::none();
+        }
+        // A security-key account runs the queue as one operation: its own
+        // `execute` makes every call, all or nothing, with no delegation and no
+        // MultiSend in between.
+        if self.active_safe_descriptor().is_none() && self.active_is_security_key() {
+            let net = self.apps.txbuilder_selected_net();
+            let mut fee_caveats = fee_caveats;
+            fee_caveats.push(
+                "excludes what a smart account adds: signature verification and the \
+                 bundler's share. The Network fee card above is the ceiling."
+                    .to_string(),
+            );
+            let economics = build_batch_economics(
+                &calls,
+                sim.as_ref(),
+                matches!(preflight, tx_builder::Preflight::Passed { stale: true, .. }),
+                self.address,
+                net,
+                &self.portfolio,
+                fee_caveats,
+            );
+            let title = if calls.len() == 1 {
+                calls[0].title.clone()
+            } else {
+                format!("Batch of {} calls", calls.len())
+            };
+            let subtitle = (calls.len() > 1)
+                .then(|| "one operation — every call succeeds, or none does".to_string());
+            let task = self.open_user_op_review_for(
+                net,
+                self.address,
+                calls
+                    .iter()
+                    .map(|c| crate::aa::erc7579::Call {
+                        to: c.to,
+                        value: c.value,
+                        data: c.data.clone(),
+                    })
+                    .collect(),
+                title,
+                subtitle,
+                preflight.warning(),
+                sign_review::UserOpOrigin::TxBuilder,
+            );
+            if let Some(r) = self.sign_review.as_mut() {
+                r.economics = Some(economics);
+            }
+            return task;
         }
         let req = match self.build_txbuilder_request(&calls, queue_map) {
             Ok(r) => r,
@@ -4072,6 +4631,12 @@ impl WalletScreen {
         // overlay, no error, no spinner, nothing to read. `fail_name_pane`
         // routes the reason to the pane handler for this specific write, which
         // is where the user is looking.
+        //
+        // A security-key smart account has no signer context: the same registrar
+        // call rides in an operation its key signs, through the operation review.
+        if self.active_safe.is_none() && self.active_is_security_key() {
+            return self.open_name_user_op_review(sign, from);
+        }
         match self.build_signer_context(SafeNeed::Name) {
             Ok(ctx) if ctx.display_from() == from => {}
             Ok(ctx) => {
@@ -4109,6 +4674,46 @@ impl WalletScreen {
         spawn_name_prepare(self.network.clone(), seq, from, sign, local_names)
     }
 
+    /// A name write from a security-key smart account. The registrar call is
+    /// built inside the prepare (it reads the price), wrapped in one operation,
+    /// and that operation is what the review shows and the key signs — unlike the
+    /// EOA path, nothing is rebuilt between review and signature. Every registry
+    /// lives on mainnet.
+    fn open_name_user_op_review(
+        &mut self,
+        sign: sign_review::NameSign,
+        from: Address,
+    ) -> Task<Message> {
+        if from != self.address {
+            self.fail_name_pane(
+                &sign,
+                "This name write is addressed to a different account than the one that would \
+                 sign it. Switch accounts and try again."
+                    .into(),
+            );
+            return Task::none();
+        }
+        let (title, subtitle, note) = name_review_labels(&sign);
+        // Every note but the commit's is about a hardware wallet's blind-signing
+        // prompt; the operation review says the security key's version itself.
+        let note = note.filter(|_| matches!(sign, sign_review::NameSign::Commit(_)));
+        let network = self.network.clone();
+        let call_sign = sign.clone();
+        let calls: UserOpCalls = Box::pin(async move {
+            let (to, value, data, _) = build_name_call(network.as_ref(), &call_sign).await?;
+            Ok(vec![crate::aa::erc7579::Call { to, value, data }])
+        });
+        self.open_user_op_review_from(
+            crate::chain::NetworkId::Builtin(Chain::Mainnet),
+            from,
+            calls,
+            title,
+            subtitle,
+            note,
+            sign_review::UserOpOrigin::Name(sign),
+        )
+    }
+
     /// Open the review overlay for a CoW order and spawn the task that decodes its
     /// on-chain legs (ERC-20 approval, or the native EthFlow `createOrder`). The
     /// EIP-712 order itself is shown as a dedicated panel (it's typed data, not
@@ -4121,6 +4726,9 @@ impl WalletScreen {
     ) -> Task<Message> {
         if self.sign_review.is_some() {
             return Task::none();
+        }
+        if self.cow_presigns() {
+            return self.open_cow_user_op_review(host, draft, quote);
         }
         let seq = next_task_seq();
         let user = match self.build_signer_context(SafeNeed::Swap) {
@@ -4208,6 +4816,93 @@ impl WalletScreen {
         )
     }
 
+    /// A swap from a security-key smart account. It can't sign an order, so one
+    /// operation approves the sell token (when needed) and pre-signs the order at
+    /// the settlement contract; selling ETH is the same on-chain EthFlow order an
+    /// EOA places. The order panel is the one an EOA reviews, and the operation
+    /// under it carries the UID of exactly that order.
+    fn open_cow_user_op_review(
+        &mut self,
+        host: CowHost,
+        draft: SwapDraft,
+        quote: crate::cow::api::QuoteResponse,
+    ) -> Task<Message> {
+        let user = self.address;
+        let mut order = build_order_review(&draft, &quote, user);
+        order.presigned = !draft.is_native;
+        let title = format!(
+            "Swap {} {} → {}",
+            order.sell_amount, order.sell_symbol, order.buy_symbol
+        );
+        let note = if draft.is_native {
+            "Selling native ETH is an on-chain order."
+        } else {
+            "This account approves the order on chain (a pre-signature) instead of signing \
+             it, so placing it costs a fee. CoW solvers still pay to settle it."
+        };
+        let network = self.network.clone();
+        let (d, q) = (draft.clone(), quote.clone());
+        let calls: UserOpCalls =
+            Box::pin(async move { cow_user_op_calls(&network, &d, &q, user).await });
+        let task = self.open_user_op_review_from(
+            draft.chain.into(),
+            user,
+            calls,
+            title,
+            None,
+            Some(note.to_string()),
+            sign_review::UserOpOrigin::Cow {
+                host,
+                draft: Box::new(draft),
+                quote: Box::new(quote),
+            },
+        );
+        if let Some(r) = self.sign_review.as_mut() {
+            r.steps.push(sign_review::SignStep::Typed(order));
+        }
+        task
+    }
+
+    /// Cancel a security-key account's pre-signed order: `invalidateOrder` at the
+    /// settlement contract, which no signature could do for it.
+    fn open_cow_cancel_user_op_review(&mut self, host: CowHost, uid: String) -> Task<Message> {
+        let Some(o) = self
+            .tracked_orders
+            .iter()
+            .find(|o| o.uid == uid && o.owner == self.address)
+        else {
+            return Task::none();
+        };
+        let Ok(raw) = alloy::hex::decode(&uid) else {
+            return Task::none();
+        };
+        let (sell_s, _) = crate::portfolio::format_token_balance(o.sell_amount, o.sell_decimals);
+        let title = format!(
+            "Cancel order — {} {} → {}",
+            trim_trailing_decimal_zeros(&sell_s),
+            o.sell_symbol,
+            o.buy_symbol
+        );
+        let chain = o.chain;
+        self.open_user_op_review_for(
+            chain.into(),
+            self.address,
+            vec![crate::aa::erc7579::Call {
+                to: cow::SETTLEMENT,
+                value: U256::ZERO,
+                data: cow::presign::invalidate_calldata(&raw),
+            }],
+            title,
+            Some(format!("Order {}", short_order_uid(&uid))),
+            Some(
+                "On-chain cancellation: this account invalidates the order at CoW's \
+                 settlement contract. It costs a fee."
+                    .to_string(),
+            ),
+            sign_review::UserOpOrigin::CowCancel { host, uid },
+        )
+    }
+
     /// Open a confirm gate for an off-chain order cancellation. It's an EIP-712
     /// signature (no calldata, no value), so there are no legs to decode — just a
     /// "this is what you're cancelling" panel the user confirms.
@@ -4224,6 +4919,9 @@ impl WalletScreen {
         // Without this the overlay opened with Confirm live over a signature
         // that cannot be produced, and confirming parked the view-only signer
         // (blocking add-account) to buy an alloy `UnsupportedOperation` string.
+        if self.cow_presigns() {
+            return self.open_cow_cancel_user_op_review(host, uid);
+        }
         if let Err(msg) = self.build_signer_context(SafeNeed::Swap) {
             self.resolve_cow_error(host, msg);
             return Task::none();
@@ -4307,6 +5005,15 @@ impl WalletScreen {
         {
             return self.dispatch_send_sign();
         }
+        // A smart account's operation keeps its overlay open the same way,
+        // through the key's touch, the bundler, and the wait for a block.
+        if self
+            .sign_review
+            .as_ref()
+            .is_some_and(|r| matches!(r.action, sign_review::SignAction::UserOp { .. }))
+        {
+            return self.dispatch_user_op_sign();
+        }
         // Safe send: Confirm is the primary action — "sign & execute now" when the
         // wallet can execute, else "propose to co-signers". Overlay stays open.
         if let Some(review) = self.sign_review.as_ref()
@@ -4374,6 +5081,7 @@ impl WalletScreen {
             // unreachable but keep the match exhaustive.
             sign_review::SignAction::Send { .. } => Task::none(),
             sign_review::SignAction::SafeSend { .. } => Task::none(),
+            sign_review::SignAction::UserOp { .. } => Task::none(),
             // Handled by the keep-open early return above.
             sign_review::SignAction::TxBuilder { .. } => Task::none(),
             // Handled by the keep-open early return above. Unreachable; should
@@ -4464,6 +5172,9 @@ impl WalletScreen {
             // are unreachable; the already-taken review is dropped as a fallback.
             sign_review::SignAction::Send { .. } => {
                 error!(error = %e, "send: clear-sign review prepare failed");
+            }
+            sign_review::SignAction::UserOp { .. } => {
+                error!(error = %e, "user operation: clear-sign review prepare failed");
             }
             sign_review::SignAction::SafeSend { .. } => {
                 error!(error = %e, "safe-send: clear-sign review prepare failed");
@@ -5592,7 +6303,7 @@ impl WalletScreen {
                     self.chrome.open();
                     return (Task::none(), None);
                 }
-                if !self.signer.can_sign() {
+                if !self.signer.can_sign() && !self.active_is_security_key() {
                     // Hardware accounts can sign — they just need the device
                     // reconnected. Escalate so the App can push the matching
                     // connect screen and come back with a live signer +
@@ -5656,7 +6367,12 @@ impl WalletScreen {
                     if p.is_eoa() {
                         let plan = p.build_plan(&self.portfolio);
                         let amount = p.amount_str().to_string();
+                        let security_key = self.active_is_security_key();
                         return match plan {
+                            Some(pl) if security_key => (
+                                self.open_user_op_review(pl, amount, token_idx, resolved_name),
+                                None,
+                            ),
                             Some(pl) => (
                                 self.open_send_review(pl, amount, token_idx, resolved_name),
                                 None,
@@ -5732,6 +6448,145 @@ impl WalletScreen {
                 self.order_op_in_flight = false;
 
                 match tag {
+                    SignTag::UserOp => {
+                        let result = result.and_then(SignOutcome::tx);
+                        match &result {
+                            Ok(hash) => {
+                                info!(hash = %format!("{hash:#x}"), "user operation included")
+                            }
+                            Err(e) => warn!(error = %e, "user operation failed"),
+                        }
+                        let origin = self.sign_review.as_ref().and_then(|r| match &r.action {
+                            sign_review::SignAction::UserOp { origin, .. } => Some(origin.clone()),
+                            _ => None,
+                        });
+                        let Some(origin) = origin else {
+                            // The review is gone (the dashboard was rebuilt under
+                            // it); the operation's fate is on chain either way.
+                            return (Task::none(), None);
+                        };
+                        let hash = match result {
+                            Err(e) => {
+                                // The review stays up with the reason. Whether
+                                // Confirm is live again is the `broadcast` latch's
+                                // call: set once the bundler has the operation.
+                                let mut sent = false;
+                                if let Some(r) = self.sign_review.as_mut() {
+                                    r.signing_since = None;
+                                    r.signing_progress = None;
+                                    r.error = Some(e.clone());
+                                    sent = r.broadcast.is_some();
+                                }
+                                match origin {
+                                    sign_review::UserOpOrigin::Send => {
+                                        if let Modal::Send(p) = &mut self.modal {
+                                            let _ = p.update(send::Message::BroadcastDone(Err(e)));
+                                        }
+                                    }
+                                    // Once the bundler has it, the review can only
+                                    // be closed: the pane keeps the reason. Before
+                                    // that Confirm is live again and the pane was
+                                    // never told anything started.
+                                    sign_review::UserOpOrigin::Name(sign) if sent => {
+                                        self.fail_name_pane(&sign, e)
+                                    }
+                                    sign_review::UserOpOrigin::Pool(sign) if sent => {
+                                        return (self.report_pool_user_op(&sign, Err(e)), None);
+                                    }
+                                    sign_review::UserOpOrigin::Cow { host, .. }
+                                    | sign_review::UserOpOrigin::CowCancel { host, .. }
+                                        if sent =>
+                                    {
+                                        match host {
+                                            CowHost::Modal => {
+                                                if let Modal::Swap(p) = &mut self.modal {
+                                                    p.placement_failed(e);
+                                                }
+                                            }
+                                            CowHost::Apps => self.apps.placement_failed(e),
+                                        }
+                                    }
+                                    sign_review::UserOpOrigin::Name(_)
+                                    | sign_review::UserOpOrigin::Pool(_)
+                                    | sign_review::UserOpOrigin::Cow { .. }
+                                    | sign_review::UserOpOrigin::CowCancel { .. }
+                                    | sign_review::UserOpOrigin::TxBuilder => {}
+                                }
+                                return (Task::none(), None);
+                            }
+                            Ok(hash) => hash,
+                        };
+                        // A swap isn't done at inclusion: the order still has to be
+                        // with the orderbook. The review stays up, still waiting,
+                        // until `SignTag::Cow` reports the tracked order.
+                        if let sign_review::UserOpOrigin::Cow { host, draft, quote } = origin {
+                            self.order_op_in_flight = true;
+                            let user = self.address;
+                            return (
+                                Task::batch([
+                                    self.refresh_verification_task(),
+                                    spawn_cow_presign_finish(host, *draft, *quote, user),
+                                ]),
+                                None,
+                            );
+                        }
+                        self.sign_review = None;
+                        let mut tasks = vec![
+                            self.refresh_verification_task(),
+                            self.fetch_portfolio_task(),
+                        ];
+                        match origin {
+                            // Returned above.
+                            sign_review::UserOpOrigin::Cow { .. } => {}
+                            sign_review::UserOpOrigin::CowCancel { uid, .. } => {
+                                if let Some(o) =
+                                    self.tracked_orders.iter_mut().find(|o| o.uid == uid)
+                                {
+                                    o.status = OrderStatus::Cancelled;
+                                }
+                            }
+                            sign_review::UserOpOrigin::Send => {
+                                if let Modal::Send(p) = &mut self.modal {
+                                    let _ = p.update(send::Message::BroadcastDone(Ok(hash)));
+                                    let _ = p.update(send::Message::AdvanceToDone);
+                                }
+                            }
+                            sign_review::UserOpOrigin::TxBuilder => {
+                                self.apps.txbuilder_pane().on_executed(hash);
+                                tasks.push(self.drain_txbuilder_delegation_probe());
+                            }
+                            sign_review::UserOpOrigin::Pool(sign) => {
+                                tasks.push(self.report_pool_user_op(&sign, Ok(hash)));
+                            }
+                            sign_review::UserOpOrigin::Name(sign) => {
+                                let pane = self.apps.names_pane();
+                                match sign {
+                                    sign_review::NameSign::Commit(plan) => pane.on_commit(Ok(plan)),
+                                    sign_review::NameSign::Register(_)
+                                    | sign_review::NameSign::RegisterXns { .. } => {
+                                        pane.on_register(Ok(()))
+                                    }
+                                    sign_review::NameSign::Renew {
+                                        namespace, label, ..
+                                    } => pane.on_renew(Ok(format!("{label}{}", namespace.tld()))),
+                                    sign_review::NameSign::SetRecipient {
+                                        namespace,
+                                        label,
+                                        ..
+                                    } => pane.on_set_recipient(Ok(format!(
+                                        "{label}{}",
+                                        namespace.tld()
+                                    ))),
+                                }
+                            }
+                        }
+                        if self.history_loaded {
+                            self.history_loading = true;
+                            self.reset_history_pending();
+                            tasks.push(self.fetch_history_task());
+                        }
+                        return (Task::batch(tasks), None);
+                    }
                     SignTag::Send => {
                         let result = result.and_then(SignOutcome::tx);
                         match &result {
@@ -6018,6 +6873,7 @@ impl WalletScreen {
                                 // dashboard must not close another flow's review.
                                 if self.sign_review.as_ref().is_some_and(|r| {
                                     matches!(r.action, sign_review::SignAction::Cow { .. })
+                                        || is_cow_user_op(r)
                                 }) {
                                     self.sign_review = None;
                                 }
@@ -6167,8 +7023,28 @@ impl WalletScreen {
             Message::OpenReceive => {
                 // In Safe mode, hand the Safe's address to the
                 // existing Receive pane — it's address-agnostic.
-                self.modal = Modal::Receive(ReceivePane::new(self.display_address()));
+                let address = self.display_address();
+                let mut pane = ReceivePane::new(address);
+                let asking = self.ask_about_address(address);
+                if let Some(checks) = self.address_checks.get(&address) {
+                    pane.set_checks(checks.clone());
+                }
+                self.modal = Modal::Receive(pane);
+                // Open the chrome before handing back the address check: a modal shown without
+                // it can't start its close, so Escape, ✕ and the backdrop would all do nothing.
                 self.chrome.open();
+                if let Some(asking) = asking {
+                    return (asking, None);
+                }
+            }
+            Message::AddressChecked(address, answers) => {
+                if let Some(checks) = self.address_checks.get_mut(&address) {
+                    checks.land(address, answers);
+                    let checks = checks.clone();
+                    if let Modal::Receive(p) = &mut self.modal {
+                        p.set_checks(checks);
+                    }
+                }
             }
             Message::Receive(child_msg) => {
                 let Modal::Receive(p) = &mut self.modal else {
@@ -6206,7 +7082,12 @@ impl WalletScreen {
                         return (task, None);
                     }
                     Some(swap::Outcome::RequestQuote(draft)) => {
-                        let q = spawn_cow_quote(CowHost::Modal, draft, self.order_owner());
+                        let q = spawn_cow_quote(
+                            CowHost::Modal,
+                            draft,
+                            self.order_owner(),
+                            self.cow_presigns(),
+                        );
                         return (Task::batch([task, q]), None);
                     }
                     Some(swap::Outcome::RequestPlace { draft, quote }) => {
@@ -6243,7 +7124,12 @@ impl WalletScreen {
                 };
                 let (task, out): (Task<Message>, Option<Outcome>) = match outcome {
                     Some(apps::Outcome::RequestQuote(draft)) => (
-                        spawn_cow_quote(CowHost::Apps, draft, self.order_owner()),
+                        spawn_cow_quote(
+                            CowHost::Apps,
+                            draft,
+                            self.order_owner(),
+                            self.cow_presigns(),
+                        ),
                         None,
                     ),
                     Some(apps::Outcome::RequestPlace { draft, quote }) => {
@@ -6412,6 +7298,13 @@ impl WalletScreen {
                     return (self.cancel_sign_review(), None);
                 }
                 sign_review::Message::BoxClickIgnored | sign_review::Message::Key(_) => {}
+                sign_review::Message::PinInput(pin) => {
+                    if let Some(r) = self.sign_review.as_mut()
+                        && r.signing_since.is_none()
+                    {
+                        r.key_pin = pin;
+                    }
+                }
                 // Copy-toast kick — the widget already copied + marked the toast;
                 // processing this message is enough to start its animation tick.
                 sign_review::Message::AddressCopied => {}
@@ -6451,11 +7344,13 @@ impl WalletScreen {
                             Some(sign_review::SignAction::TxBuilder { .. }) => {
                                 return (self.dispatch_txbuilder(false), None);
                             }
-                            // A dapp's transaction whose prepare failed — or a Safe one
-                            // reopened on its execution already sent: "Re-check".
+                            // A dapp's transaction whose prepare failed (from an EOA or a
+                            // smart account) — or a Safe one reopened on its execution
+                            // already sent: "Re-check".
                             Some(sign_review::SignAction::WalletConnect {
                                 plan:
                                     sign_review::WcSignPlan::EoaTx { .. }
+                                    | sign_review::WcSignPlan::UserOp { .. }
                                     | sign_review::WcSignPlan::SafeTx {
                                         unconfirmed: Some(_),
                                         ..
@@ -6492,6 +7387,7 @@ impl WalletScreen {
                     );
                     return (Task::none(), None);
                 }
+                let mut focus_pin = false;
                 match steps {
                     Ok(new_steps) => {
                         // Append the prepared steps after any leading typed step
@@ -6523,6 +7419,20 @@ impl WalletScreen {
                             {
                                 *aq = Some(quote);
                             }
+                        }
+                        // A smart account's operation: pin the very operation the
+                        // card was drawn from. A shortfall blocks Confirm, since
+                        // the bundler would refuse it after the PIN and the touch.
+                        if let Some(pinned) = review.steps.iter().find_map(|s| match s {
+                            sign_review::SignStep::UserOp(r) => Some(r.prepared.clone()),
+                            _ => None,
+                        }) && let sign_review::SignAction::UserOp { prepared, .. } =
+                            &mut review.action
+                        {
+                            review.confirm_label = Some("Sign & send".to_string());
+                            review.confirm_disabled = pinned.shortfall().is_some();
+                            *prepared = Some(pinned);
+                            focus_pin = true;
                         }
                         // Safe send: pin the reviewed `(nonce, safeTxHash)` into the
                         // request (so the ceremony signs exactly what was shown) and
@@ -6656,6 +7566,10 @@ impl WalletScreen {
                         // the anti-clickjack arming window.
                         if review.is_walletconnect() {
                             self.wc_on_prepared();
+                            focus_pin |= self
+                                .sign_review
+                                .as_ref()
+                                .is_some_and(|r| r.needs_pin() && !r.confirm_disabled);
                         }
                         // Whoever would send and pay for a Safe execution is
                         // named before Confirm, in both flows that execute one.
@@ -6672,6 +7586,7 @@ impl WalletScreen {
                             review.action,
                             sign_review::SignAction::Send { .. }
                                 | sign_review::SignAction::SafeSend { .. }
+                                | sign_review::SignAction::UserOp { .. }
                                 | sign_review::SignAction::TxBuilder { .. }
                                 | sign_review::SignAction::WalletConnect { .. }
                         );
@@ -6689,6 +7604,15 @@ impl WalletScreen {
                         }
                     }
                 }
+                if focus_pin {
+                    return (
+                        iced::widget::operation::focus(sign_review::PIN_INPUT_ID),
+                        None,
+                    );
+                }
+            }
+            Message::UserOpSubmitted { hash, bundler } => {
+                return (self.on_user_op_submitted(hash, *bundler), None);
             }
             Message::ApprovalsHead { seq, result } => {
                 let next = self.apps.approvals_pane().on_head(seq, result);
@@ -7698,6 +8622,41 @@ impl WalletScreen {
             Message::CloseAppearanceSettings => {
                 self.settings_pane = SettingsPane::Root;
             }
+            Message::OpenBundlerSettings => {
+                let pane = match self.accounts.get(self.active_index) {
+                    Some(desc) if desc.is_smart_account() => {
+                        bundler_settings::BundlerPane::for_account(
+                            self.address,
+                            desc.display_name(self.active_index),
+                            self.bundler_for(self.address),
+                        )
+                    }
+                    _ => bundler_settings::BundlerPane::no_smart_account(),
+                };
+                self.settings_pane = SettingsPane::Bundler(pane);
+            }
+            Message::BundlerSettings(child_msg) => {
+                let SettingsPane::Bundler(pane) = &mut self.settings_pane else {
+                    return (Task::none(), None);
+                };
+                match pane.update(child_msg) {
+                    Some(bundler_settings::Outcome::Closed) => {
+                        self.settings_pane = SettingsPane::Root;
+                    }
+                    Some(bundler_settings::Outcome::Save(settings)) => {
+                        // Only ever the account the pane was opened for.
+                        if let Some(address) = pane.account() {
+                            let settings = settings.sanitized();
+                            self.bundlers.insert(address, settings.clone());
+                            return (
+                                Task::none(),
+                                Some(Outcome::SetBundler { address, settings }),
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
             Message::OpenContactsSettings => {
                 // Reached from Settings, not from a Send draft.
                 self.send_contact_return = None;
@@ -7913,6 +8872,7 @@ impl WalletScreen {
                     return (Task::none(), None);
                 };
                 let (task, outcome) = p.update(child_msg);
+                let drop_bundler_keys = p.drops_bundler_keys();
                 let task = task.map(Message::NetworkWizard);
                 match outcome {
                     Some(
@@ -7955,6 +8915,14 @@ impl WalletScreen {
                         } else {
                             Task::done(Message::RefreshPortfolio)
                         };
+                        // Saved with the preset: bundler keys go too (they're the wallet's).
+                        let applied = matches!(outcome, network_setup::Outcome::Completed);
+                        if applied && drop_bundler_keys {
+                            for settings in self.bundlers.values_mut() {
+                                *settings = settings.clone().without_keys();
+                            }
+                            return (Task::batch([task, refresh]), Some(Outcome::DropBundlerKeys));
+                        }
                         return (Task::batch([task, refresh]), None);
                     }
                     None => return (task, None),
@@ -8312,6 +9280,7 @@ impl WalletScreen {
                 SettingsPane::Safes(p) => p.view(t, &self.accounts).map(Message::SafesSettings),
                 SettingsPane::Accounts(p) => p.view(t).map(Message::AccountsSettings),
                 SettingsPane::Appearance => appearance::view(t, self.theme_kind),
+                SettingsPane::Bundler(p) => p.view(t).map(Message::BundlerSettings),
                 SettingsPane::Contacts(p) => p.view(t).map(Message::Contacts),
                 SettingsPane::SignedMessages(p) => p.view(t).map(Message::SignedMessagesSettings),
                 SettingsPane::Connections(p) => p.view(t).map(Message::ConnectionHistorySettings),
@@ -10734,6 +11703,137 @@ fn spawn_send_prepare(
     )
 }
 
+/// How often a submitted operation's receipt is asked for. A keyless bundler
+/// allows few requests a minute, so this is deliberately unhurried.
+const USER_OP_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// How long the review waits for a block before saying it may still land.
+const USER_OP_WAIT: Duration = Duration::from_secs(180);
+
+/// Prepare a security-key account's operation making `calls` and build its
+/// review step. The legs are decoded from the prepared operation's `callData`,
+/// not from `calls`, so the card can't show a call the hash doesn't commit to.
+#[allow(clippy::too_many_arguments)]
+fn spawn_user_op_prepare(
+    network: Arc<dyn BalanceFetcher>,
+    seq: u64,
+    desc: AccountDescriptor,
+    net: crate::chain::NetworkId,
+    from: Address,
+    bundler: crate::aa::provider::BundlerSettings,
+    calls: Vec<crate::aa::erc7579::Call>,
+    local_names: std::collections::HashMap<Address, String>,
+) -> Task<Message> {
+    spawn_user_op_prepare_from(
+        network,
+        seq,
+        desc,
+        net,
+        from,
+        bundler,
+        Box::pin(async move { Ok(calls) }),
+        local_names,
+    )
+}
+
+/// The calls an operation will carry, when working them out takes a read.
+type UserOpCalls = std::pin::Pin<
+    Box<dyn Future<Output = Result<Vec<crate::aa::erc7579::Call>, String>> + Send + 'static>,
+>;
+
+/// `bundler` is the sending account's own ([`WalletScreen::bundler_for`]).
+#[allow(clippy::too_many_arguments)]
+fn spawn_user_op_prepare_from(
+    network: Arc<dyn BalanceFetcher>,
+    seq: u64,
+    desc: AccountDescriptor,
+    net: crate::chain::NetworkId,
+    from: Address,
+    bundler: crate::aa::provider::BundlerSettings,
+    calls: UserOpCalls,
+    local_names: std::collections::HashMap<Address, String>,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let steps = async {
+                let calls = calls.await?;
+                let account = crate::wallet::security_key_account_of(&desc)
+                    .ok_or("the active account is not a security-key account")?
+                    .map_err(|e| e.to_string())?;
+                if account.address() != from {
+                    return Err("this was drafted for a different account".to_string());
+                }
+                let chain_id = net.chain_id();
+                if !crate::aa::send::supports_chain(chain_id) {
+                    return Err(format!(
+                        "security-key accounts can't send on {} yet",
+                        net.display_name()
+                    ));
+                }
+                let url = bundler.endpoint(chain_id).map_err(|e| e.to_string())?;
+                let provider_label = bundler.provider.label();
+                let bundler =
+                    crate::aa::bundler::Bundler::new(url, account.entry_point(), chain_id);
+                let provider = provider_for(&network, net)
+                    .await
+                    .ok_or("no execution RPCs configured")?;
+                let prepared =
+                    crate::aa::send::prepare(&provider, &bundler, account.as_ref(), &calls)
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                let shown = crate::aa::erc7579::decode_execute(&prepared.op.call_data)
+                    .map_err(|e| e.to_string())?;
+                let total = shown.len();
+                let mut legs = Vec::with_capacity(total);
+                for (i, call) in shown.into_iter().enumerate() {
+                    let decoded = decode_leg(
+                        network.as_ref(),
+                        net,
+                        prepared.op.sender,
+                        call.to,
+                        call.data.clone(),
+                        call.value,
+                        &local_names,
+                    )
+                    .await;
+                    legs.push(sign_review::ReviewLeg {
+                        title: if total == 1 {
+                            "Call".to_string()
+                        } else {
+                            format!("Call {} of {total}", i + 1)
+                        },
+                        to: call.to,
+                        value: call.value,
+                        net,
+                        self_admin: self_admin_warning(
+                            prepared.op.sender,
+                            false,
+                            call.to,
+                            &call.data,
+                        ),
+                        calldata: call.data,
+                        decoded: Box::new(decoded),
+                        sub_legs: Vec::new(),
+                    });
+                }
+                Ok(vec![sign_review::SignStep::UserOp(Box::new(
+                    sign_review::UserOpReview {
+                        account: prepared.op.sender,
+                        implementation: account.implementation(),
+                        net,
+                        calls: legs,
+                        prepared,
+                        bundler: provider_label,
+                    },
+                ))])
+            }
+            .await;
+            (seq, steps)
+        },
+        |(seq, steps)| Message::SignReviewPrepared { seq, steps },
+    )
+}
+
 /// Display metadata the coordinator knows at review-open time for a Safe send —
 /// the async prepare adds the pinned `(nonce, safeTxHash)` and the inner sim.
 struct SafeReviewSeed {
@@ -10950,6 +12050,7 @@ fn build_order_review(
     let eip712 =
         crate::sign::digest::Eip712Digests::of(&order, &crate::cow::order::cow_domain(draft.chain));
     sign_review::OrderReview {
+        presigned: false,
         chain: draft.chain,
         sell_amount,
         sell_symbol: draft.sell_symbol.clone(),
@@ -11384,7 +12485,7 @@ fn signable_owners_of(
         .iter()
         .filter_map(|&idx| {
             let desc = accounts.get(idx as usize)?;
-            if matches!(desc, AccountDescriptor::ViewOnly { .. }) {
+            if !desc.can_sign() {
                 return None;
             }
             Some((account_address(desc)?, desc.clone()))
@@ -12196,9 +13297,18 @@ fn spawn_broadcast_task(
 /// Build the `/quote` request for a draft. A native-ETH sell quotes against the
 /// EthFlow contract (eip1271, on-chain order); an ERC-20 sell quotes as the user
 /// (eip712). The receiver is always the user.
-fn cow_quote_request(draft: &SwapDraft, user: Address) -> crate::cow::api::QuoteRequest {
+///
+/// `presign`: the user is a contract account that pre-signs its orders on chain. The quote
+/// has to say so, or the orderbook won't match the order to it.
+fn cow_quote_request(
+    draft: &SwapDraft,
+    user: Address,
+    presign: bool,
+) -> crate::cow::api::QuoteRequest {
     let (from, signing_scheme, onchain_order) = if draft.is_native {
         (cow::ETHFLOW, "eip1271".to_string(), true)
+    } else if presign {
+        (user, "presign".to_string(), false)
     } else {
         (user, "eip712".to_string(), false)
     };
@@ -12481,11 +13591,218 @@ fn spawn_name_set_recipient(
     )
 }
 
+/// Whether `review` is a security-key account's swap: an operation whose result is an order.
+fn is_cow_user_op(review: &sign_review::SignReview) -> bool {
+    matches!(
+        review.action,
+        sign_review::SignAction::UserOp {
+            origin: sign_review::UserOpOrigin::Cow { .. },
+            ..
+        }
+    )
+}
+
+/// The EthFlow order a native sell creates, from the draft and quote under review.
+fn cow_ethflow_order(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> cow::ethflow::EthFlowData {
+    let q = &quote.quote;
+    cow::ethflow::build_ethflow_data(
+        draft.buy_token,
+        user,
+        q.sell_amount.saturating_add(q.fee_amount),
+        q.buy_amount,
+        q.valid_to,
+        quote.id.unwrap_or_default(),
+        draft.slippage_bps,
+        cow::market_app_data(draft.slippage_bps).1,
+    )
+}
+
+/// The order a security-key account pre-signs for the draft and quote under review. Review,
+/// signing and posting all build it here, so they can't name different orders.
+fn cow_presign_order(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> cow::presign::PresignOrder {
+    let q = &quote.quote;
+    cow::presign::build(
+        draft.chain,
+        user,
+        draft.sell_token,
+        draft.buy_token,
+        q.sell_amount.saturating_add(q.fee_amount),
+        q.buy_amount,
+        q.valid_to,
+        draft.slippage_bps,
+    )
+}
+
+/// The calls a security-key account's swap operation carries: selling ETH, the EthFlow
+/// `createOrder`; selling a token, whatever approval of the vault relayer is missing, then the
+/// order's pre-signature.
+async fn cow_user_op_calls(
+    network: &Arc<dyn BalanceFetcher>,
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<Vec<crate::aa::erc7579::Call>, String> {
+    use crate::aa::erc7579::Call;
+    if draft.is_native {
+        let data = cow_ethflow_order(draft, quote, user);
+        return Ok(vec![Call {
+            to: cow::ETHFLOW,
+            value: cow::ethflow::msg_value(&data),
+            data: cow::ethflow::create_order_calldata(&data),
+        }]);
+    }
+    let provider = provider_for(network, crate::chain::NetworkId::Builtin(draft.chain))
+        .await
+        .ok_or("no execution RPC configured")?;
+    let order = cow_presign_order(draft, quote, user);
+    let allowance = cow::onchain::read_allowance(&provider, draft.sell_token, user).await?;
+    let mut calls: Vec<Call> = cow::presign::approvals(allowance, order.order.sellAmount)
+        .into_iter()
+        .map(|data| Call {
+            to: draft.sell_token,
+            value: U256::ZERO,
+            data,
+        })
+        .collect();
+    calls.push(Call {
+        to: cow::SETTLEMENT,
+        value: U256::ZERO,
+        data: cow::presign::presign_calldata(&order.uid),
+    });
+    Ok(calls)
+}
+
+/// Tell the orderbook about a security-key account's order before its operation is sent, so a
+/// refusal (an expired quote, a token CoW won't trade) costs no fee. The order waits there for
+/// its pre-signature. Two answers are fine: it already has the order (Confirm was retried), or
+/// it won't take it until the approval in the same operation is on chain — then it is posted
+/// after inclusion ([`cow_presign_finish`], which posts either way).
+async fn cow_presign_announce(
+    draft: SwapDraft,
+    quote: crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<(), String> {
+    let chain = draft.chain;
+    if draft.is_native {
+        // The order is created on chain and never posted: only its appData is. Best-effort,
+        // as for an EOA.
+        let (full, hash) = cow::market_app_data(draft.slippage_bps);
+        if let Err(e) = cow::api::upload_app_data(chain, &format!("{hash:#x}"), &full).await {
+            warn!(error = %e, "cow: appData upload failed (native order may book as limit)");
+        }
+        return Ok(());
+    }
+    let order = cow_presign_order(&draft, &quote, user);
+    let body = cow::presign::order_body(&order, user, quote.id);
+    match cow::api::post_order(chain, &body).await {
+        Ok(_) => Ok(()),
+        Err(e) if cow::presign::already_posted(&e) => Ok(()),
+        Err(e) if cow_waits_for_chain(&e) => {
+            info!(error = %e, "cow: the orderbook wants the approval on chain first");
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "CoW didn't take the order, so nothing was sent: {e}"
+        )),
+    }
+}
+
+/// Whether the orderbook's refusal is about balance or allowance: state the operation itself
+/// (or the block it lands in) changes.
+fn cow_waits_for_chain(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("allowance") || e.contains("balance") || e.contains("transfer")
+}
+
+/// A security-key account's swap operation is in a block: make sure the orderbook has the
+/// order, and hand back the order to track. Posting again is how this finds out; "already
+/// have it" is the usual answer. The orderbook can lag the chain by a few seconds, so a refusal
+/// about allowance is retried.
+async fn cow_presign_finish(
+    draft: &SwapDraft,
+    quote: &crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Result<TrackedOrder, String> {
+    let chain = draft.chain;
+    let q = &quote.quote;
+    let (uid, buy_amount) = if draft.is_native {
+        let data = cow_ethflow_order(draft, quote, user);
+        (
+            cow::order::uid_hex(&cow::ethflow::ethflow_uid(&data, chain)?),
+            cow::order::apply_slippage(q.buy_amount, draft.slippage_bps),
+        )
+    } else {
+        let order = cow_presign_order(draft, quote, user);
+        let body = cow::presign::order_body(&order, user, quote.id);
+        let mut attempt = 0u32;
+        loop {
+            match cow::api::post_order(chain, &body).await {
+                Ok(_) => break,
+                Err(e) if cow::presign::already_posted(&e) => break,
+                Err(e) if attempt < 5 && cow_waits_for_chain(&e) => {
+                    attempt += 1;
+                    warn!(attempt, error = %e, "cow: orderbook is behind the chain; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "The order is approved on chain, but CoW didn't take it ({e}). Nothing \
+                         will trade, and the pre-signature is void once the order expires."
+                    ));
+                }
+            }
+        }
+        (cow::order::uid_hex(&order.uid), order.order.buyAmount)
+    };
+    Ok(TrackedOrder {
+        uid,
+        chain,
+        owner: user,
+        kind: cow::order::OrderKind::Sell,
+        sell_token: draft.sell_token,
+        buy_token: draft.buy_token,
+        sell_symbol: draft.sell_symbol.clone(),
+        buy_symbol: draft.buy_symbol.clone(),
+        sell_amount: draft.sell_amount,
+        buy_amount,
+        sell_decimals: draft.sell_decimals,
+        buy_decimals: draft.buy_decimals,
+        valid_to: q.valid_to,
+        status: OrderStatus::Open,
+        executed: None,
+        is_ethflow: draft.is_native,
+    })
+}
+
+fn spawn_cow_presign_finish(
+    host: CowHost,
+    draft: SwapDraft,
+    quote: crate::cow::api::QuoteResponse,
+    user: Address,
+) -> Task<Message> {
+    Task::perform(
+        async move { cow_presign_finish(&draft, &quote, user).await },
+        move |result| Message::Signed {
+            tag: SignTag::Cow { host },
+            signer: None,
+            result: result.map(|order| SignOutcome::Order(Box::new(order))),
+        },
+    )
+}
+
 /// Fetch a quote (the first network call — only ever from an explicit click).
-fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address) -> Task<Message> {
+fn spawn_cow_quote(host: CowHost, draft: SwapDraft, user: Address, presign: bool) -> Task<Message> {
     let chain = draft.chain;
     let seq = draft.quote_seq;
-    let req = cow_quote_request(&draft, user);
+    let req = cow_quote_request(&draft, user, presign);
     Task::perform(
         async move { crate::cow::api::get_quote(chain, &req).await },
         move |result| Message::CowQuote { host, seq, result },
@@ -13717,6 +15034,7 @@ fn cow_pin_from_steps(steps: &[sign_review::SignStep]) -> Option<sign_review::Co
             | sign_review::SignStep::Typed(_)
             | sign_review::SignStep::Send(_)
             | sign_review::SignStep::SafeSend(_)
+            | sign_review::SignStep::UserOp(_)
             | sign_review::SignStep::WcOrigin(_)
             | sign_review::SignStep::WcMessage(_)
             | sign_review::SignStep::WcTyped(_)
@@ -15906,6 +17224,7 @@ mod tests {
             }),
             sign_review::SignStep::SafeMessage(sign_review::SafeMessageReview {
                 order: sign_review::OrderReview {
+                    presigned: false,
                     chain: Chain::Mainnet,
                     sell_amount: "1".into(),
                     sell_symbol: "A".into(),
@@ -15970,6 +17289,7 @@ mod tests {
                 | sign_review::SignStep::Delegation(_)
                 | sign_review::SignStep::SafeExec(_)
                 | sign_review::SignStep::SafeMessage(_)
+                | sign_review::SignStep::UserOp(_)
                 | sign_review::SignStep::Send(_)
                 | sign_review::SignStep::SafeSend(_)
                 | sign_review::SignStep::WcOrigin(_)
@@ -19211,6 +20531,421 @@ mod tests {
         assert!(err.contains("watch-only"), "{err}");
     }
 
+    /// A dashboard whose active account is a security-key smart account.
+    fn screen_with_security_key() -> WalletScreen {
+        let key = crate::aa::zerodev::WebAuthnKey {
+            x: alloy::primitives::uint!(
+                0x1a95ef719e7507b81bc314e69a400069e66af53c7e5f9088ad044848317926b0_U256
+            ),
+            y: alloy::primitives::uint!(
+                0xd45de53b172da38834ac9c8e0b60e5762559e552142549f237f4baea6c855908_U256
+            ),
+            credential_id: alloy::primitives::bytes!("000102030405060708090a0b0c0d0e0f"),
+        };
+        let account =
+            crate::wallet::security_key_account(crate::aa::account::Implementation::Kernel, 0, key)
+                .expect("security-key account");
+        let address = account_address(&account).expect("address");
+        WalletScreen::new(
+            KaoSigner::ViewOnly(address),
+            vec![account],
+            Vec::new(),
+            0,
+            Arc::new(MockFetcher::new()),
+            new_cache(),
+            Arc::new(RwLock::new(ContactsBook::new())),
+            None,
+        )
+    }
+
+    #[test]
+    fn txbuilder_runs_a_security_key_batch_as_one_operation() {
+        let mut s = screen_with_security_key();
+        let (_, _, is_safe, _, can_batch, can_sign) = s.txbuilder_identity();
+        assert!(!is_safe && can_batch && can_sign);
+
+        let calls = vec![
+            queued(1, addr(0xC1), 0, vec![0x01]),
+            queued(2, addr(0xC2), 5, vec![0x02]),
+        ];
+        let _ = s.open_txbuilder_review(
+            calls,
+            tx_builder::QueueMap::default(),
+            PASSED_CLEAN,
+            None,
+            Vec::new(),
+        );
+        assert!(s.apps.txbuilder_pane().error_text().is_none());
+        let review = s.sign_review.as_ref().expect("review opened");
+        assert_eq!(review.title, "Batch of 2 calls");
+        assert!(review.economics.is_some());
+        assert!(review.needs_pin(), "the key's PIN is asked for");
+        assert!(matches!(
+            review.action,
+            sign_review::SignAction::UserOp {
+                account_index: 0,
+                prepared: None,
+                origin: sign_review::UserOpOrigin::TxBuilder,
+            }
+        ));
+        // No delegation, no MultiSend: nothing of the EOA or Safe paths.
+        assert!(!matches!(
+            review.action,
+            sign_review::SignAction::TxBuilder { .. }
+        ));
+    }
+
+    #[test]
+    fn a_security_key_batch_result_lands_on_the_builder() {
+        let open = || {
+            let mut s = screen_with_security_key();
+            let _ = s.open_txbuilder_review(
+                vec![queued(1, addr(0xC1), 0, vec![0x01])],
+                tx_builder::QueueMap::default(),
+                PASSED_CLEAN,
+                None,
+                Vec::new(),
+            );
+            s.order_op_in_flight = true;
+            s
+        };
+
+        // A failure keeps the review, with the reason, and frees signing.
+        let mut failed = open();
+        let _ = failed.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("wrong security key PIN".into()),
+        });
+        let review = failed.sign_review.as_ref().expect("review kept");
+        assert_eq!(review.error.as_deref(), Some("wrong security key PIN"));
+        assert!(review.signing_since.is_none());
+        assert!(!failed.order_op_in_flight);
+
+        // Inclusion closes it and tells the builder, which records the hash.
+        let mut done = open();
+        let hash = B256::repeat_byte(0x77);
+        let _ = done.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(hash)),
+        });
+        assert!(done.sign_review.is_none());
+        assert!(!done.order_op_in_flight);
+        assert!(done.apps.txbuilder_pane().error_text().is_none());
+    }
+
+    /// A name write from a security-key account opens the operation review (not
+    /// the EOA one, which has no signer for it) and reports back to the Names pane.
+    #[tokio::test]
+    async fn a_security_key_name_write_runs_as_an_operation() {
+        use crate::names::registrar::Namespace;
+        let open = || {
+            let mut s = screen_with_security_key();
+            let _ = s.handle_name_outcome(names_app::Outcome::SetRecipient {
+                namespace: Namespace::Ens,
+                label: "kao".into(),
+                recipient: addr(0xC1),
+            });
+            s
+        };
+
+        let s = open();
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                prepared: None,
+                origin: sign_review::UserOpOrigin::Name(sign_review::NameSign::SetRecipient { .. }),
+                ..
+            }
+        ));
+        let note = review.note.as_deref().unwrap_or_default();
+        assert!(note.contains("security key"), "{note}");
+        assert!(!note.contains("hardware wallet"), "{note}");
+
+        // Inclusion closes the review and the pane says what changed.
+        let mut done = open();
+        done.order_op_in_flight = true;
+        let _ = done.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(done.sign_review.is_none());
+        assert!(!done.order_op_in_flight);
+        let (is_error, text) = done.apps.names_pane().manage_notice().cloned().unwrap();
+        assert!(!is_error && text.contains("kao.eth"), "{text}");
+
+        // A failure before the bundler has it (a wrong PIN) stays on the review:
+        // the pane was never told anything started.
+        let mut early = open();
+        let _ = early.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("wrong security key PIN".into()),
+        });
+        assert!(early.sign_review.as_ref().unwrap().error.is_some());
+        assert!(early.apps.names_pane().manage_notice().is_none());
+
+        // After it, the review can only be closed, so the pane keeps the reason.
+        let mut late = open();
+        late.sign_review.as_mut().unwrap().broadcast = Some(B256::repeat_byte(0x55));
+        let _ = late.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("may still be included".into()),
+        });
+        let (is_error, text) = late.apps.names_pane().manage_notice().cloned().unwrap();
+        assert!(is_error && text.contains("may still be included"), "{text}");
+    }
+
+    /// A pool deposit from a security-key account is one operation: the approval
+    /// and the deposit together, with the deposit-index bookkeeping an EOA gets.
+    #[tokio::test]
+    async fn a_security_key_pool_deposit_runs_as_one_operation() {
+        let pool = addr(0xB0);
+        let deposit = || sign_review::PoolSign::Deposit {
+            chain: Chain::Mainnet,
+            symbol: "USDC".into(),
+            to: addr(0xE0),
+            value: U256::ZERO,
+            calldata: Bytes::from(vec![0xde, 0xad]),
+            approve: Some((addr(0xA0), Bytes::from(vec![0x09, 0x5e]))),
+        };
+        let open = || {
+            let mut s = screen_with_security_key();
+            s.pending_pool_deposit = Some((pool, 3));
+            let _ = s.open_pool_review(deposit());
+            s
+        };
+
+        let mut s = open();
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::Pool(sign_review::PoolSign::Deposit { .. }),
+                ..
+            }
+        ));
+        let note = review.note.as_deref().unwrap();
+        assert!(note.contains("One operation"), "{note}");
+        assert!(!note.contains("Two transactions"), "{note}");
+
+        // Confirm's bookkeeping: the next deposit goes past this index.
+        s.commit_pool_deposit_index(&deposit());
+        assert_eq!(s.pool_session_deposits.get(&pool), Some(&4));
+        assert_eq!(s.pool_deposit_in_flight, Some(pool));
+        assert!(s.pending_pool_deposit.is_none());
+
+        // Inclusion closes the review; a proof running elsewhere isn't called off.
+        s.order_op_in_flight = true;
+        s.pool_proof_in_flight = true;
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_none());
+        assert!(!s.order_op_in_flight);
+        assert!(s.pool_proof_in_flight);
+        assert!(s.pool_deposit_in_flight.is_none());
+        assert!(s.apps.pool_pane().error().is_none());
+
+        // A wrong PIN stays on the review; the pane hears nothing.
+        let mut early = open();
+        let _ = early.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("wrong security key PIN".into()),
+        });
+        assert!(early.sign_review.as_ref().unwrap().error.is_some());
+        assert!(early.apps.pool_pane().error().is_none());
+
+        // Once the bundler has it, the pane keeps the reason.
+        let mut late = open();
+        late.sign_review.as_mut().unwrap().broadcast = Some(B256::repeat_byte(0x55));
+        let _ = late.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Err("may still be included".into()),
+        });
+        assert_eq!(late.apps.pool_pane().error(), Some("may still be included"));
+    }
+
+    /// A security-key account's swap is an operation plus an order: the review
+    /// shows the order as approved on chain, inclusion hands over to the posting
+    /// step, and only the tracked order closes the review.
+    #[tokio::test]
+    async fn a_security_key_swap_presigns_its_order() {
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        assert!(s.cow_presigns() && s.can_swap());
+        let _ = s.open_cow_review(CowHost::Apps, sample_swap_draft(), sample_quote());
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(review.needs_pin());
+        assert!(is_cow_user_op(review));
+        assert!(matches!(
+            review.steps.as_slice(),
+            [sign_review::SignStep::Typed(o)] if o.presigned && o.receiver == me
+        ));
+        assert!(review.note.as_deref().unwrap().contains("pre-signature"));
+
+        // Inclusion: still open, still serialized, waiting on the orderbook.
+        s.order_op_in_flight = true;
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_some(), "the order isn't placed yet");
+        assert!(s.order_op_in_flight);
+
+        // The tracked order closes it.
+        let order = tracked_order("0xabc", me, OrderStatus::Open, 1_900_000_000);
+        let _ = s.update(Message::Signed {
+            tag: SignTag::Cow {
+                host: CowHost::Apps,
+            },
+            signer: None,
+            result: Ok(SignOutcome::Order(Box::new(order))),
+        });
+        assert!(s.sign_review.is_none());
+        assert!(!s.order_op_in_flight);
+        assert!(s.tracked_orders.iter().any(|o| o.uid == "0xabc"));
+    }
+
+    /// On chain but not with the orderbook: the review says so and stays shut to
+    /// a second signature.
+    #[tokio::test]
+    async fn a_presigned_order_the_orderbook_refuses_is_reported_on_the_review() {
+        let mut s = screen_with_security_key();
+        let _ = s.open_cow_review(CowHost::Apps, sample_swap_draft(), sample_quote());
+        let r = s.sign_review.as_mut().unwrap();
+        r.signing_since = Some(Instant::now());
+        r.broadcast = Some(B256::repeat_byte(0x55));
+        let _ = s.update(Message::Signed {
+            tag: SignTag::Cow {
+                host: CowHost::Apps,
+            },
+            signer: None,
+            result: Err("CoW didn't take it".into()),
+        });
+        let r = s.sign_review.as_ref().expect("review kept");
+        assert_eq!(r.error.as_deref(), Some("CoW didn't take it"));
+        assert!(r.signing_since.is_none());
+        assert!(r.broadcast.is_some());
+    }
+
+    /// The operation carries exactly the reviewed order's UID, after whatever
+    /// approval is missing; the quote and the order body say "presign".
+    #[test]
+    fn a_presigned_swap_is_bound_to_the_reviewed_order() {
+        let (draft, quote, me) = (sample_swap_draft(), sample_quote(), addr(0x5A));
+        let order = cow_presign_order(&draft, &quote, me);
+        let review = build_order_review(&draft, &quote, me);
+        assert_eq!(order.uid[..32], review.eip712.digest[..]);
+        assert_eq!(order.order.receiver, me);
+        assert_eq!(
+            order.order.buyAmount,
+            cow::order::apply_slippage(quote.quote.buy_amount, draft.slippage_bps)
+        );
+        assert_eq!(
+            cow_quote_request(&draft, me, true).signing_scheme,
+            "presign"
+        );
+        assert_eq!(
+            cow_quote_request(&draft, me, false).signing_scheme,
+            "eip712"
+        );
+        let mut native = draft.clone();
+        native.is_native = true;
+        assert_eq!(
+            cow_quote_request(&native, me, true).signing_scheme,
+            "eip1271"
+        );
+        assert!(cow_waits_for_chain(
+            "cow create order: 400: InsufficientAllowance"
+        ));
+        assert!(!cow_waits_for_chain("cow create order: 400: QuoteNotFound"));
+    }
+
+    /// A pre-signed order is cancelled on chain, and only its owner's.
+    #[tokio::test]
+    async fn a_security_key_order_is_cancelled_on_chain() {
+        let uid = format!("0x{}", "ab".repeat(56));
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        s.tracked_orders
+            .push(tracked_order(&uid, me, OrderStatus::Open, 1_900_000_000));
+        let _ = s.open_cow_cancel_review(CowHost::Apps, uid.clone());
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::CowCancel { .. },
+                ..
+            }
+        ));
+        assert!(review.note.as_deref().unwrap().contains("On-chain"));
+        let _ = s.update(Message::Signed {
+            tag: SignTag::UserOp,
+            signer: None,
+            result: Ok(SignOutcome::Tx(B256::repeat_byte(0x77))),
+        });
+        assert!(s.sign_review.is_none());
+        assert_eq!(s.tracked_orders[0].status, OrderStatus::Cancelled);
+
+        let mut other = screen_with_security_key();
+        other.tracked_orders.push(tracked_order(
+            &uid,
+            addr(0xEE),
+            OrderStatus::Open,
+            1_900_000_000,
+        ));
+        let _ = other.open_cow_cancel_review(CowHost::Apps, uid);
+        assert!(other.sign_review.is_none());
+    }
+
+    /// The pane is told which name write finished, not just that one did.
+    #[tokio::test]
+    async fn a_security_key_commit_hands_the_pane_its_plan() {
+        let mut s = screen_with_security_key();
+        let me = s.address;
+        let plan = RegisterPlan {
+            namespace: crate::names::registrar::Namespace::Ens,
+            label: "kao".into(),
+            owner: me,
+            duration_secs: crate::names::registrar::ens_duration_secs(1),
+            secret: B256::repeat_byte(0x01),
+        };
+        let _ = s.open_name_review(sign_review::NameSign::Commit(plan), me);
+        let review = s.sign_review.as_ref().expect("a review opened");
+        assert!(matches!(
+            &review.action,
+            sign_review::SignAction::UserOp {
+                origin: sign_review::UserOpOrigin::Name(sign_review::NameSign::Commit(_)),
+                ..
+            }
+        ));
+        // The commit's own note survives beside the key's.
+        assert!(review.note.as_deref().unwrap().contains("blinded hash"));
+
+        // Addressed to anyone else, nothing opens.
+        let mut other = screen_with_security_key();
+        let _ = other.open_name_review(
+            sign_review::NameSign::RegisterXns {
+                namespace: "kao".into(),
+                label: "me".into(),
+            },
+            addr(0xEE),
+        );
+        assert!(other.sign_review.is_none());
+    }
+
     #[test]
     fn txbuilder_revoke_review_refuses_a_watch_only_account() {
         let mut s = screen_for(addr(0xAA), new_cache());
@@ -21489,6 +23224,7 @@ mod tests {
     /// The review's order panel for `order` — only `eip712` feeds the fingerprints.
     fn cow_order_review(order: &cow::order::Order, chain: Chain) -> sign_review::OrderReview {
         sign_review::OrderReview {
+            presigned: false,
             chain,
             sell_amount: String::new(),
             sell_symbol: String::new(),

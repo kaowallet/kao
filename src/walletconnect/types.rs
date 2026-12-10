@@ -189,6 +189,16 @@ pub enum EoaKind {
     Local,
     Ledger,
     Trezor,
+    /// A smart account owned by a security key. Not an EOA, but bound to a session the same
+    /// way: by an address that is the same on every chain. It answers transaction requests with
+    /// ERC-4337 operations, and message requests with a signature its contract checks
+    /// (ERC-1271; wrapped per ERC-6492 until the account is deployed), never a 65-byte one.
+    ///
+    /// `messages`: the account's contract ties a message signature to the account
+    /// (`Implementation::signs_messages`). Without that Kao signs no messages from it.
+    SecurityKey {
+        messages: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +249,14 @@ impl IdentityCaps {
     }
     pub fn messages(&self) -> Result<(), Refusal> {
         match &self.kind {
+            IdentityKind::Eoa(EoaCaps {
+                kind: EoaKind::SecurityKey { messages: false },
+                ..
+            }) => Err(Refusal::unsupported(
+                "This account can't sign messages.",
+                "this account's contract doesn't tie a message signature to one account, so \
+                 Kao signs no messages with it",
+            )),
             IdentityKind::Eoa(_) => Ok(()),
             IdentityKind::Safe(s) => {
                 if let Some(why) = &s.signing_block {
@@ -275,6 +293,10 @@ impl IdentityCaps {
                 "Trezor can't sign EIP-712 typed data.",
                 "Kao's Trezor support has no EIP-712 signing path",
             )),
+            IdentityKind::Eoa(EoaCaps {
+                kind: EoaKind::SecurityKey { .. },
+                ..
+            }) => self.messages(),
             IdentityKind::Eoa(_) => Ok(()),
             IdentityKind::Safe(_) => self.messages(),
         }
@@ -1566,6 +1588,29 @@ mod tests {
         }
 
         assert!(full.serves_chain(1) && !full.serves_chain(8453));
+    }
+
+    /// A security-key account is a contract: transactions always, messages only when its
+    /// contract ties the signature to the account, and never any device-screen affordance.
+    #[test]
+    fn security_key_caps_follow_whether_the_contract_binds_message_signatures() {
+        let binds = eoa(EoaKind::SecurityKey { messages: true }, false);
+        assert!(binds.messages().is_ok());
+        assert!(binds.typed_data().is_ok());
+        assert!(binds.transactions().is_ok());
+
+        let unbound = eoa(EoaKind::SecurityKey { messages: false }, false);
+        let e = unbound.messages().unwrap_err();
+        assert_eq!(e.code, codes::UNSUPPORTED_METHOD);
+        assert_eq!(e.message, "This account can't sign messages.");
+        assert!(e.detail.contains("one account"), "{}", e.detail);
+        // Typed data is a message too, refused for the same reason.
+        assert_eq!(unbound.typed_data().unwrap_err(), e);
+        assert!(unbound.transactions().is_ok());
+
+        for c in [&binds, &unbound] {
+            assert!(!c.hardware() && !c.typed_hash_mode());
+        }
     }
 
     #[test]

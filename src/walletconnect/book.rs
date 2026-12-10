@@ -5079,6 +5079,30 @@ mod tests {
         assert_eq!(responds(&fx).len(), 1);
     }
 
+    /// A smart account's signature is as long as its contract makes it (481 bytes bare, over a
+    /// thousand with its deployment): the history keeps all of it, under the kind of what was
+    /// signed.
+    #[test]
+    fn a_smart_accounts_long_signature_is_logged_whole() {
+        for len in [481usize, 1248] {
+            let mut book = WcBook::new();
+            let t = bound(&mut book, 1, eoa());
+            queue(&mut book, &t, 1);
+            to_signing(&mut book, &key(&t, 1), 1);
+            let signature = json!(format!("0x{}", "6a".repeat(len)));
+            let fx = book.answer(&key(&t, 1), Answer::Result(signature));
+            let [LogEffect::MessageSigned(signed)] = fx.log.as_slice() else {
+                panic!("one MessageSigned: {:?}", fx.log);
+            };
+            assert_eq!(signed.kind, SignedKind::Message);
+            assert_eq!(signed.signature.len(), len);
+            assert!(signed.signature.iter().all(|b| *b == 0x6a));
+            assert_eq!(signed.delivery, Delivery::Sending);
+            let fx = book.on_responded(&key(&t, 1), RespondResult::Delivered);
+            assert_eq!(deliveries(&fx), vec![(1, Delivery::Delivered)]);
+        }
+    }
+
     #[test]
     fn a_safe_message_is_logged_as_one() {
         let mut book = WcBook::new();

@@ -36,6 +36,10 @@ const PRIORITY_FEE_BUMP_PERCENT: u128 = 125;
 
 const MAX_REMOTE_TEXT: usize = 200;
 
+/// Verification gas for the account paying its prefund to the `EntryPoint` (a value call, and
+/// a deposit written from zero), which an estimate made with zero fees never ran.
+const PREFUND_PAYMENT_GAS: u128 = 40_000;
+
 /// An operation ready to be reviewed and signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
@@ -158,10 +162,31 @@ pub async fn prepare<P: Provider<Ethereum>>(
         paymaster: None,
         signature: account.owner().dummy_signature(chain_id),
     };
-    bundler.estimate_gas(&op).await?.apply(&mut op)?;
+    // Estimated at the real fees, simulation makes the account prepay the most the operation
+    // could cost, and one that can't is refused with `AA21` before the review could show by how
+    // much it falls short. ERC-7769 estimation with zero fees needs no prefund: fall back to it,
+    // and let the review name the shortfall (or, if the bundler simulated with limits larger
+    // than it returns, let the operation go ahead).
+    let (estimate, prefund_skipped) = match bundler.estimate_gas(&op).await {
+        Err(AaError::Rejected { message, .. }) if message.contains("AA21") => {
+            let free = UserOp {
+                max_fee_per_gas: 0,
+                max_priority_fee_per_gas: 0,
+                ..op.clone()
+            };
+            (bundler.estimate_gas(&free).await?, true)
+        }
+        other => (other?, false),
+    };
+    estimate.apply(&mut op)?;
     op.verification_gas_limit = op
         .verification_gas_limit
-        .saturating_add(account.owner().verification_gas_margin());
+        .saturating_add(account.owner().verification_gas_margin())
+        .saturating_add(if prefund_skipped {
+            PREFUND_PAYMENT_GAS
+        } else {
+            0
+        });
 
     let hash = op.hash(entry_point, chain_id)?;
     let value = calls
@@ -364,6 +389,16 @@ mod tests {
         deployed: bool,
         balance: u64,
     ) -> (url::Url, super::super::bundler::tests::Calls) {
+        world_with(deployed, balance, false).await
+    }
+
+    /// `prefund_checked`: the bundler refuses an estimate at nonzero fees with `AA21`, as one
+    /// does for an account that can't prepay them.
+    async fn world_with(
+        deployed: bool,
+        balance: u64,
+        prefund_checked: bool,
+    ) -> (url::Url, super::super::bundler::tests::Calls) {
         let sender = format!("{:#x}", account().address());
         serve(move |method, params| match method {
             "eth_chainId" => Ok(json!("0x1")),
@@ -398,6 +433,14 @@ mod tests {
                 "gasUsedRatio": [0.5],
                 "reward": [["0x77359400"]],
             })),
+            "eth_estimateUserOperationGas"
+                if prefund_checked && params[0]["maxFeePerGas"] != json!("0x0") =>
+            {
+                Err(json!({
+                    "code": -32500,
+                    "message": "UserOperation reverted during simulation with reason: AA21 didn't pay prefund",
+                }))
+            }
             "eth_estimateUserOperationGas" => Ok(json!({
                 "preVerificationGas": "0xc350",
                 "verificationGasLimit": "0x30d40",
@@ -466,6 +509,74 @@ mod tests {
         let required = U256::from(7u8) + poor.max_cost - U256::from(1_000u64);
         assert_eq!(poor.required(), required);
         assert_eq!(poor.shortfall(), Some(required - U256::from(1_000u64)));
+    }
+
+    #[tokio::test]
+    async fn an_estimate_refused_for_the_prefund_is_retried_free_and_the_shortfall_shown() {
+        let (url, calls) = world_with(true, 1_000, true).await;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(url.clone());
+        let bundler = Bundler::new(url, EntryPoint::V07, 1);
+        let p = prepare(&provider, &bundler, account().as_ref(), &[transfer(7)])
+            .await
+            .unwrap();
+
+        // The operation keeps its real fees; only the retried estimate ran without them.
+        assert!(p.op.max_fee_per_gas > 0);
+        assert!(p.op.max_priority_fee_per_gas > 0);
+        let estimates: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "eth_estimateUserOperationGas")
+            .map(|c| c.1[0]["maxFeePerGas"].clone())
+            .collect();
+        assert_eq!(estimates.len(), 2);
+        assert_ne!(estimates[0], json!("0x0"));
+        assert_eq!(estimates[1], json!("0x0"));
+        // Room for the prefund payment the free estimate skipped.
+        assert_eq!(
+            p.op.verification_gas_limit,
+            200_000 + account().owner().verification_gas_margin() + PREFUND_PAYMENT_GAS
+        );
+        assert!(p.shortfall().is_some());
+    }
+
+    #[tokio::test]
+    async fn another_estimate_rejection_is_not_retried() {
+        let (url, calls) = serve(|method, _| match method {
+            "eth_chainId" => Ok(json!("0x1")),
+            "eth_supportedEntryPoints" => Ok(json!([V07])),
+            "eth_getCode" => Ok(json!("0x6001")),
+            "eth_call" => Ok(word(U256::ZERO)),
+            "eth_getBalance" => Ok(json!("0x0")),
+            "eth_feeHistory" => Ok(json!({
+                "oldestBlock": "0x1",
+                "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
+                "gasUsedRatio": [0.5],
+                "reward": [["0x77359400"]],
+            })),
+            "eth_estimateUserOperationGas" => Err(json!({
+                "code": -32500,
+                "message": "UserOperation reverted during simulation with reason: AA23 reverted",
+            })),
+            other => unreachable!("{other}"),
+        })
+        .await;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(url.clone());
+        let bundler = Bundler::new(url, EntryPoint::V07, 1);
+        let err = prepare(&provider, &bundler, account().as_ref(), &[transfer(7)]).await;
+        assert!(matches!(err, Err(AaError::Rejected { code: -32500, .. })));
+        let estimates = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "eth_estimateUserOperationGas")
+            .count();
+        assert_eq!(estimates, 1);
     }
 
     #[tokio::test]

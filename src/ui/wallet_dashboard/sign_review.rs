@@ -1912,8 +1912,9 @@ fn user_op_panel<'a>(
         fee = fee.push(Space::new().height(6));
         fee = fee.push(
             text(format!(
-                "The account is {} ETH short of what this needs.",
-                format_eth(short)
+                "The account is {} ETH short of what this needs on {}.",
+                format_eth(short),
+                r.net.display_name()
             ))
             .size(12)
             .color(t.down)

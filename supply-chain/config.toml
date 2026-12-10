@@ -363,7 +363,7 @@ version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ark-crypto-primitives]]
-version = "0.5.0"
+version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.ark-crypto-primitives-macros]]
@@ -3431,15 +3431,15 @@ version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]

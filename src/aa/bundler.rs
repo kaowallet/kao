@@ -158,6 +158,41 @@ impl Bundler {
         Ok(())
     }
 
+    /// The bundler's own fee floor, as `(max_fee_per_gas, max_priority_fee_per_gas)`, if it
+    /// publishes one. Bundlers refuse an operation whose fees are below what they need to
+    /// include it, and their floor can sit above what the node suggests (Pimlico's minimum tip on
+    /// Base is above the node's). Pimlico and Alto answer `pimlico_getUserOperationGasPrice`
+    /// (the `fast` tier, which the SDKs use); Alchemy's Rundler answers
+    /// `rundler_maxPriorityFeePerGas` with a bare minimum tip, which moves with the chain, so it is
+    /// raised by a quarter as Alchemy advises. `None` from a bundler that answers neither: the
+    /// node's suggestion stands.
+    pub async fn fee_floor(&self) -> Option<(u128, u128)> {
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Tier {
+            max_fee_per_gas: U256,
+            max_priority_fee_per_gas: U256,
+        }
+        #[derive(Debug, Clone, Deserialize)]
+        struct Tiers {
+            fast: Tier,
+        }
+        if let Ok(tiers) = self
+            .request::<_, Tiers>("pimlico_getUserOperationGasPrice", NO_PARAMS)
+            .await
+        {
+            let fee = u128::try_from(tiers.fast.max_fee_per_gas).ok()?;
+            let tip = u128::try_from(tiers.fast.max_priority_fee_per_gas).ok()?;
+            return Some((fee.max(tip), tip));
+        }
+        let tip: U256 = self
+            .request("rundler_maxPriorityFeePerGas", NO_PARAMS)
+            .await
+            .ok()?;
+        let tip = u128::try_from(tip).ok()?.saturating_mul(125) / 100;
+        Some((tip, tip))
+    }
+
     /// Ask the bundler to simulate `op` and size its gas limits.
     ///
     /// `op.signature` must be the owner's
@@ -325,6 +360,37 @@ pub(super) mod tests {
     }
 
     const V07: &str = "0x0000000071727de22e5e9d8baf0edac6f37da032";
+
+    #[tokio::test]
+    async fn the_fee_floor_is_pimlicos_fast_tier_or_rundlers_raised_tip_or_none() {
+        let not_found = || Err(json!({"code": -32601, "message": "Method not found"}));
+        let (pimlico, calls) = serve(|method, _| match method {
+            "pimlico_getUserOperationGasPrice" => Ok(json!({
+                "slow": {"maxFeePerGas": "0x1", "maxPriorityFeePerGas": "0x1"},
+                "standard": {"maxFeePerGas": "0x2", "maxPriorityFeePerGas": "0x2"},
+                "fast": {"maxFeePerGas": "0x3e8", "maxPriorityFeePerGas": "0x64"},
+            })),
+            _ => unreachable!(),
+        })
+        .await;
+        let floor = Bundler::new(pimlico, EntryPoint::V07, 1).fee_floor().await;
+        assert_eq!(floor, Some((1_000, 100)));
+        assert_eq!(calls.lock().unwrap()[0].1, json!([]));
+
+        let (rundler, _) = serve(move |method, _| match method {
+            "rundler_maxPriorityFeePerGas" => Ok(json!("0x64")),
+            _ => not_found(),
+        })
+        .await;
+        let floor = Bundler::new(rundler, EntryPoint::V07, 1).fee_floor().await;
+        assert_eq!(floor, Some((125, 125)));
+
+        let (neither, _) = serve(move |_, _| not_found()).await;
+        assert_eq!(
+            Bundler::new(neither, EntryPoint::V07, 1).fee_floor().await,
+            None
+        );
+    }
 
     #[tokio::test]
     async fn check_accepts_a_matching_bundler_and_names_a_mismatch() {

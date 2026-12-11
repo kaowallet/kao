@@ -53,6 +53,8 @@ pub enum Message {
     LoadSeed,
     ShowBackup,
     HideBackup,
+    /// Copy the shown phrase.
+    CopyBackup,
     SelectChain(Chain),
     /// Reserve a fresh branch and start setting a Safe up on the chosen chain.
     StartCreate,
@@ -100,10 +102,13 @@ pub enum Outcome {
     Activate(SafeKey),
     /// Open a rotate-only operation for the (active) bunker Safe.
     Rotate(SafeKey),
+    /// Copy with the coordinator's auto-clear. Can carry the seed phrase.
     CopyText(String),
 }
 
 impl Outcome {
+    /// Variant name for the GUI state trace, never the payload: `CopyText` can
+    /// carry the seed phrase.
     pub fn name(&self) -> &'static str {
         match self {
             Outcome::Close => "Close",
@@ -320,6 +325,10 @@ impl BunkerApp {
                 self.backup = None;
                 None
             }
+            Message::CopyBackup => self
+                .backup
+                .as_ref()
+                .map(|p| Outcome::CopyText(p.expose_secret().to_string())),
             Message::SelectChain(c) => {
                 self.chain = c;
                 None
@@ -739,7 +748,19 @@ fn backup_card<'a>(t: KaoTheme, phrase: &SecretString) -> Element<'a, Message> {
             Space::new().height(10),
             grid,
             Space::new().height(10),
-            small_secondary_button(t, "Done").on_press(Message::HideBackup),
+            row![
+                small_secondary_button(t, "Copy").on_press(Message::CopyBackup),
+                small_secondary_button(t, "Done").on_press(Message::HideBackup),
+            ]
+            .spacing(8),
+            Space::new().height(6),
+            text(
+                "Copying puts the words on the clipboard, where other apps can read them. Kao \
+                 clears it after 10 seconds, but not if you lock or quit first, and a clipboard \
+                 manager may keep a copy.",
+            )
+            .size(11)
+            .color(t.sub),
         ]
         .into(),
     )
@@ -844,6 +865,20 @@ mod tests {
             app.update(Message::CreateSeed),
             Some(Outcome::CreateSeed)
         ));
+    }
+
+    #[test]
+    fn the_phrase_is_copied_only_while_shown() {
+        let phrase = "test test test test test test test test test test test junk";
+        let mut app = BunkerApp::new();
+        assert!(app.update(Message::CopyBackup).is_none());
+        app.show_backup(SecretString::from(phrase));
+        assert!(matches!(
+            app.update(Message::CopyBackup),
+            Some(Outcome::CopyText(s)) if s == phrase
+        ));
+        app.update(Message::HideBackup);
+        assert!(app.update(Message::CopyBackup).is_none());
     }
 
     #[test]

@@ -87,6 +87,29 @@ impl WalletScreen {
         }
     }
 
+    /// The App resolved branch `slot`'s chain for a resumed setup: `chain`
+    /// is where the branch belongs, `asked` what was selected.
+    pub fn on_bunker_slot_resumed(
+        &mut self,
+        chain: Chain,
+        slot: u32,
+        asked: Chain,
+    ) -> Task<Message> {
+        let pane = self.apps.bunker_pane();
+        let outcome = pane.on_slot_reserved(chain, slot);
+        if chain != asked {
+            pane.set_error(Some(format!(
+                "This branch belongs to {} — its setup continues there, not on {}.",
+                chain.label(),
+                asked.label()
+            )));
+        }
+        match outcome {
+            Some(o) => self.handle_bunker_outcome(o).0,
+            None => Task::none(),
+        }
+    }
+
     /// The wallet's bunker Safes, for the Bunker app.
     pub(super) fn bunker_rows(&self) -> Vec<super::bunker_app::BunkerRow> {
         self.safes
@@ -416,6 +439,11 @@ impl WalletScreen {
             r.error = None;
         }
         let network = self.network.clone();
+        let Some(root) = self.bunker_root.clone() else {
+            return self
+                .finish_bunker(Err("the bunker seed isn't loaded".to_string()))
+                .0;
+        };
         Task::perform(
             async move {
                 let result = async {
@@ -425,23 +453,11 @@ impl WalletScreen {
                         .ok_or("no execution RPCs configured")?;
                     crate::cow::onchain::wait_for_receipt(&provider, hash, BUNKER_RECEIPT_POLLS)
                         .await
-                        .map_err(|e| {
-                            format!(
-                                "{e} — the owner key may not have rotated; the next bunker \
-                                 operation finds out and carries on from the Safe's actual owner"
-                            )
-                        })?;
-                    // The node that served the receipt can lag on state for a
-                    // moment; ask a few times before calling it.
-                    let mut last = String::new();
-                    for _ in 0..5 {
-                        match exec::confirm(network.as_ref(), &prepared).await {
-                            Ok(state) => return Ok((hash, state, prepared.rotation.next)),
-                            Err(e) => last = e,
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    Err(last)
+                        .map_err(|e| exec::receipt_failure(&e, &prepared))?;
+                    Ok((
+                        hash,
+                        settle_rotation(network.as_ref(), &provider, &root, &prepared).await,
+                    ))
                 }
                 .await;
                 (safe, result)
@@ -456,22 +472,36 @@ impl WalletScreen {
     pub(super) fn on_bunker_settled(
         &mut self,
         safe: SafeKey,
-        result: Result<(TxHash, BunkerState, Address), String>,
+        result: Result<(TxHash, Option<(BunkerState, Address)>), String>,
     ) -> (Task<Message>, Option<Outcome>) {
-        let (hash, state, owner) = match result {
+        let (hash, advance) = match result {
             Ok(r) => r,
             Err(e) => return self.finish_bunker(Err(e)),
         };
-        info!(
-            hash = %format!("{hash:#x}"),
-            index = state.index,
-            "bunker: owner key rotated",
-        );
-        let outcome = self.bunker_record_advance(safe, state, owner);
-        let (task, _notice) = self.finish_bunker(Ok(hash));
+        // The receipt says the batch — rotation included — went through. If
+        // the new owner wasn't seen yet, the operation still succeeded: the
+        // position is left as it is and the next prepare walks it forward.
+        let outcome = match advance {
+            Some((state, owner)) => {
+                info!(
+                    hash = %format!("{hash:#x}"),
+                    index = state.index,
+                    "bunker: owner key rotated",
+                );
+                self.bunker_record_advance(safe, state, owner)
+            }
+            None => {
+                warn!(
+                    hash = %format!("{hash:#x}"),
+                    "bunker: in a block, new owner not seen yet — the next operation reconciles",
+                );
+                None
+            }
+        };
+        let (task, notice) = self.finish_bunker(Ok(hash));
         // The App persists the new position; a rotation's notice is folded in
-        // as a log line (one outcome per update).
-        (task, outcome)
+        // as a log line (one outcome per update) unless there is no advance.
+        (task, outcome.or(notice))
     }
 
     /// Mirror a bunker Safe's new key-chain position and owner, and ask the
@@ -483,6 +513,14 @@ impl WalletScreen {
         owner: Address,
     ) -> Option<Outcome> {
         let s = self.safes.iter_mut().find(|s| s.key() == safe)?;
+        // Only a bunker Safe, and only ever forward along its own branch.
+        if !s
+            .bunker
+            .is_some_and(|b| b.slot == state.slot && b.index <= state.index)
+        {
+            warn!("bunker: refusing a key-chain position that isn't this Safe's next");
+            return None;
+        }
         s.bunker = Some(state);
         s.owners = vec![owner.into()];
         s.threshold = 1;
@@ -635,20 +673,33 @@ impl WalletScreen {
                     let spent = if deployed { 0 } else { setup::DEPLOY_GAS } + setup::FORWARD_GAS;
                     let estimate =
                         have.saturating_sub(U256::from(spent) * U256::from(fees.max_fee_per_gas));
+                    // A Safe that already rotated is adopted at its current
+                    // key, which is the one to fund.
+                    let at = setup::locate(network.as_ref(), &root, &plan)
+                        .await?
+                        .unwrap_or(BunkerState::new(plan.slot));
+                    let owner = root.address(at.slot, at.index)?;
                     let decoded = decode_leg(
                         network.as_ref(),
                         net,
                         plan.setup_key,
-                        plan.owner,
+                        owner,
                         Bytes::new(),
                         estimate,
                         &local_names,
                     )
                     .await;
                     steps.push(sign_review::SignStep::RawTx(sign_review::ReviewLeg {
-                        title: "Then: the rest of the setup key's ETH to key 1 (≈, for gas)"
-                            .to_string(),
-                        to: plan.owner,
+                        title: format!(
+                            "{}: the rest of the setup key's ETH to key {} (≈, for gas)",
+                            if deployed {
+                                "This Safe already exists"
+                            } else {
+                                "Then"
+                            },
+                            at.index
+                        ),
+                        to: owner,
                         value: estimate,
                         net,
                         self_admin: None,
@@ -700,7 +751,7 @@ impl WalletScreen {
                         .provider(plan.chain)
                         .await
                         .ok_or("no execution RPCs configured")?;
-                    setup::run(
+                    let done = setup::run(
                         network.as_ref(),
                         &provider,
                         &root,
@@ -708,7 +759,8 @@ impl WalletScreen {
                         BUNKER_RECEIPT_POLLS,
                     )
                     .await?;
-                    bunker_descriptor(network.as_ref(), &plan, name).await
+                    let owner = root.address(done.state.slot, done.state.index)?;
+                    bunker_descriptor(network.as_ref(), &plan, done.state, owner, name).await
                 }
                 .await;
                 (plan, result)
@@ -764,6 +816,12 @@ impl WalletScreen {
             O::LoadSeed => return (Task::none(), Some(Outcome::BunkerLoadSeed)),
             O::ReserveSlot { chain } => {
                 return (Task::none(), Some(Outcome::BunkerReserveSlot { chain }));
+            }
+            O::ResumeSlot { slot, chain } => {
+                return (
+                    Task::none(),
+                    Some(Outcome::BunkerResumeSlot { slot, chain }),
+                );
             }
             O::CheckFunding { seq, plan } => {
                 let network = self.network.clone();
@@ -878,6 +936,8 @@ pub(super) fn spawn_bunker_prepare(
                     exec::prepare(network.as_ref(), &provider, &root, safe, chain, state, legs)
                         .await
                         .map_err(|e| e.to_string())?;
+                // The same call again, on light-client-verified state.
+                exec::verified_preflight(network.clone(), &prepared).await?;
                 let (shown, _) = rotate::unwrap(safe, &prepared.input)?;
                 let net = crate::chain::NetworkId::Builtin(chain);
                 let total = shown
@@ -947,6 +1007,8 @@ pub(super) fn spawn_bunker_prepare(
 async fn bunker_descriptor(
     net: &dyn BalanceFetcher,
     plan: &SetupPlan,
+    state: BunkerState,
+    owner: Address,
     name: String,
 ) -> Result<SafeDescriptor, String> {
     let skeleton = SafeDescriptor {
@@ -956,7 +1018,7 @@ async fn bunker_descriptor(
         version: contracts::SAFE_VERSION.to_string(),
         trust: crate::wallet::SafeTrust::Canonical,
         threshold: 1,
-        owners: vec![plan.owner.into()],
+        owners: vec![owner.into()],
         modules: Vec::new(),
         guard: None,
         fallback_handler: Some(contracts::FALLBACK_HANDLER.into()),
@@ -965,11 +1027,11 @@ async fn bunker_descriptor(
         cached_at: 0,
         tx_service_url: None,
         module_guard: None,
-        bunker: Some(BunkerState::new(plan.slot)),
+        bunker: Some(state),
     };
     let (mut fresh, _) = crate::safe::refresh_one(net, &skeleton).await?;
     if !matches!(fresh.trust, crate::wallet::SafeTrust::Canonical)
-        || fresh.owners != [<[u8; 20]>::from(plan.owner)]
+        || fresh.owners != [<[u8; 20]>::from(owner)]
         || fresh.threshold != 1
         || !fresh.modules.is_empty()
         || fresh.guard.is_some()
@@ -980,6 +1042,787 @@ async fn bunker_descriptor(
         ));
     }
     fresh.name = Some(name);
-    fresh.bunker = Some(BunkerState::new(plan.slot));
+    fresh.bunker = Some(state);
     Ok(fresh)
+}
+
+/// After a successful receipt: see the Safe's owner move on (the node that
+/// served the receipt can lag on state for a moment), then have the retired
+/// key send its unused gas money back to the Safe. `None` when the new owner
+/// wasn't seen in time — the transaction still succeeded.
+pub(super) async fn settle_rotation(
+    net: &dyn BalanceFetcher,
+    provider: &alloy::providers::RootProvider<alloy::network::Ethereum>,
+    root: &BunkerRoot,
+    prepared: &Prepared,
+) -> Option<(BunkerState, Address)> {
+    let mut advance = None;
+    for attempt in 0..10 {
+        match exec::confirm(net, prepared).await {
+            Ok(state) => {
+                advance = Some((state, prepared.rotation.next));
+                break;
+            }
+            Err(e) if attempt == 9 => warn!(error = %e, "bunker: rotation not seen yet"),
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+    // Only a key seen to be retired sweeps: until then it may still own the
+    // Safe and need its gas.
+    if advance.is_some() {
+        match exec::sweep_retired(provider, root, prepared).await {
+            Ok(Some(hash)) => {
+                info!(hash = %format!("{hash:#x}"), "bunker: retired key's gas sent back to the Safe");
+            }
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "bunker: sweeping the retired key failed"),
+        }
+    }
+    advance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::MockFetcher;
+    use crate::wallet::{KaoSigner, view_only_account};
+    use secrecy::SecretString;
+
+    const SLOT: u32 = 7;
+
+    fn root() -> Arc<BunkerRoot> {
+        Arc::new(
+            BunkerRoot::from_phrase(&SecretString::from(
+                "test test test test test test test test test test test junk",
+            ))
+            .unwrap(),
+        )
+    }
+
+    fn eoa() -> Address {
+        Address::repeat_byte(0x01)
+    }
+
+    /// The bunker Safe of branch `slot`, as the wallet holds it at `index`:
+    /// its one owner is a bunker-seed key, and no wallet account is linked.
+    fn bunker_safe(slot: u32, index: u32, chain: Chain) -> SafeDescriptor {
+        let r = root();
+        let plan = setup::plan(&r, chain, slot).unwrap();
+        SafeDescriptor {
+            name: None,
+            chain_id: chain.chain_id(),
+            address: plan.safe.into(),
+            version: contracts::SAFE_VERSION.to_string(),
+            trust: crate::wallet::SafeTrust::Canonical,
+            threshold: 1,
+            owners: vec![r.address(slot, index).unwrap().into()],
+            modules: Vec::new(),
+            guard: None,
+            fallback_handler: Some(contracts::FALLBACK_HANDLER.into()),
+            linked_signer_indices: Vec::new(),
+            sibling_chains: Vec::new(),
+            cached_at: 0,
+            tx_service_url: None,
+            module_guard: None,
+            bunker: Some(BunkerState { slot, index }),
+        }
+    }
+
+    fn plain_safe(byte: u8) -> SafeDescriptor {
+        SafeDescriptor {
+            address: [byte; 20],
+            owners: vec![eoa().into()],
+            linked_signer_indices: vec![0],
+            fallback_handler: None,
+            bunker: None,
+            ..bunker_safe(SLOT, 1, Chain::Base)
+        }
+    }
+
+    fn screen(safes: Vec<SafeDescriptor>) -> WalletScreen {
+        WalletScreen::new(
+            KaoSigner::ViewOnly(eoa()),
+            vec![view_only_account(eoa())],
+            safes,
+            0,
+            Arc::new(MockFetcher::new()),
+            crate::portfolio::new_cache(),
+            Arc::new(RwLock::new(ContactsBook::new())),
+            None,
+        )
+    }
+
+    /// A dashboard in the bunker Safe of branch [`SLOT`] at key 3, seed loaded.
+    fn bunker_screen() -> WalletScreen {
+        let mut s = screen(vec![bunker_safe(SLOT, 3, Chain::Base)]);
+        s.active_safe = Some(0);
+        s.set_bunker_root(Some(root()), Some(SLOT + 1), false);
+        s
+    }
+
+    fn prepared_for(s: &WalletScreen, index: u32) -> Prepared {
+        let d = &s.safes[0];
+        exec::test_prepared(
+            &root(),
+            d.address(),
+            Chain::Base,
+            BunkerState { slot: SLOT, index },
+            vec![Leg::Call {
+                to: Address::repeat_byte(0xb0),
+                value: U256::from(5),
+                data: Bytes::new(),
+            }],
+        )
+    }
+
+    /// Put a prepared, confirmable bunker review on screen.
+    fn arm(s: &mut WalletScreen, prepared: Prepared, origin: sign_review::BunkerOrigin) {
+        let key = s.safes[0].key();
+        let mut review = sign_review::SignReview::pending(
+            "Rotate bunker key".to_string(),
+            None,
+            Vec::new(),
+            None,
+            1,
+            sign_review::SignAction::Bunker {
+                safe: key,
+                prepared: Some(prepared),
+                origin,
+            },
+        );
+        review.legs_loading = false;
+        s.sign_review = Some(review);
+    }
+
+    fn review_error(s: &WalletScreen) -> Option<&str> {
+        s.sign_review.as_ref().and_then(|r| r.error.as_deref())
+    }
+
+    // ── Identity ────────────────────────────────────────────────────────
+
+    #[test]
+    fn legs_of_keeps_calls_in_order_as_plain_calls() {
+        let calls = vec![
+            crate::aa::erc7579::Call {
+                to: Address::repeat_byte(1),
+                value: U256::from(2),
+                data: Bytes::from_static(&[3, 4]),
+            },
+            crate::aa::erc7579::Call {
+                to: Address::repeat_byte(5),
+                value: U256::ZERO,
+                data: Bytes::new(),
+            },
+        ];
+        assert_eq!(
+            legs_of(calls),
+            vec![
+                Leg::Call {
+                    to: Address::repeat_byte(1),
+                    value: U256::from(2),
+                    data: Bytes::from_static(&[3, 4]),
+                },
+                Leg::Call {
+                    to: Address::repeat_byte(5),
+                    value: U256::ZERO,
+                    data: Bytes::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn only_an_active_bunker_safe_is_the_active_bunker() {
+        let mut s = screen(vec![plain_safe(0x55), bunker_safe(SLOT, 3, Chain::Base)]);
+        assert!(s.active_bunker().is_none(), "EOA mode");
+        assert!(!s.active_is_bunker());
+        s.active_safe = Some(0);
+        assert!(s.active_bunker().is_none(), "a plain Safe");
+        assert!(!s.active_is_bunker());
+        s.active_safe = Some(1);
+        let (key, address, chain, state) = s.active_bunker().unwrap();
+        assert_eq!(key, s.safes[1].key());
+        assert_eq!(address, s.safes[1].address());
+        assert_eq!(chain, Chain::Base);
+        assert_eq!(
+            state,
+            BunkerState {
+                slot: SLOT,
+                index: 3
+            }
+        );
+        assert!(s.active_is_bunker());
+    }
+
+    #[test]
+    fn bunker_rows_are_the_bunker_safes_with_the_active_one_marked() {
+        let mut s = screen(vec![
+            plain_safe(0x55),
+            bunker_safe(SLOT, 3, Chain::Base),
+            bunker_safe(SLOT + 1, 1, Chain::Mainnet),
+        ]);
+        s.active_safe = Some(2);
+        let rows = s.bunker_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, s.safes[1].key());
+        assert_eq!(rows[0].chain, Chain::Base);
+        assert_eq!(rows[0].state.index, 3);
+        assert!(!rows[0].active);
+        assert_eq!(rows[1].key, s.safes[2].key());
+        assert_eq!(rows[1].chain, Chain::Mainnet);
+        assert!(rows[1].active);
+    }
+
+    /// Every rotation persists through the App, which pushes the whole Safe
+    /// list back (`SafesUpdated`). A bunker Safe has no linked account — its
+    /// signer is the bunker seed — and must not be taken for a watch-only
+    /// Safe and dropped out of Safe mode by that update.
+    #[test]
+    fn a_bunker_safe_stays_active_across_safe_list_updates() {
+        let mut s = bunker_screen();
+        let _ = s.update(Message::SafesUpdated(vec![bunker_safe(
+            SLOT,
+            4,
+            Chain::Base,
+        )]));
+        assert_eq!(s.active_safe, Some(0));
+        assert_eq!(
+            s.active_bunker().map(|b| b.3.index),
+            Some(4),
+            "the advanced key-chain position is adopted"
+        );
+        // Still found by key when the list is reordered around it.
+        let _ = s.update(Message::SafesUpdated(vec![
+            plain_safe(0x55),
+            bunker_safe(SLOT, 4, Chain::Base),
+        ]));
+        assert_eq!(s.active_safe, Some(1));
+        // Gone from the wallet: Safe mode ends.
+        let _ = s.update(Message::SafesUpdated(vec![plain_safe(0x55)]));
+        assert_eq!(s.active_safe, None);
+    }
+
+    /// The Safe's co-signer queue is never asked about a bunker Safe: nothing
+    /// is ever proposed for one, and the request would name it to the service.
+    #[test]
+    fn the_transaction_service_queue_is_never_fetched_for_a_bunker_safe() {
+        let s = bunker_screen();
+        assert!(s.fetch_safe_pending_task(1).is_none());
+    }
+
+    // ── Opening a review ────────────────────────────────────────────────
+
+    fn rotate(s: &mut WalletScreen) {
+        let _ = s.open_bunker_review(
+            exec::rotate_only(),
+            "Rotate bunker key".to_string(),
+            None,
+            None,
+            sign_review::BunkerOrigin::Rotate,
+        );
+    }
+
+    #[test]
+    fn a_bunker_review_opens_only_for_the_active_bunker_safe() {
+        // EOA mode and a plain Safe: nothing opens.
+        let mut s = screen(vec![plain_safe(0x55), bunker_safe(SLOT, 3, Chain::Base)]);
+        s.set_bunker_root(Some(root()), Some(SLOT + 1), false);
+        rotate(&mut s);
+        assert!(s.sign_review.is_none());
+        s.active_safe = Some(0);
+        rotate(&mut s);
+        assert!(s.sign_review.is_none());
+
+        // The bunker Safe: a pending review, nothing prepared yet.
+        s.active_safe = Some(1);
+        rotate(&mut s);
+        let review = s.sign_review.as_ref().expect("a review");
+        assert!(review.legs_loading);
+        match &review.action {
+            sign_review::SignAction::Bunker {
+                safe,
+                prepared,
+                origin,
+            } => {
+                assert_eq!(*safe, s.safes[1].key());
+                assert!(prepared.is_none());
+                assert!(matches!(origin, sign_review::BunkerOrigin::Rotate));
+            }
+            other => panic!("not a bunker review: {other:?}"),
+        }
+        assert!(
+            review
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("one-time key"))
+        );
+    }
+
+    #[test]
+    fn a_bunker_review_never_replaces_an_open_review() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        let _ = s.open_bunker_review(
+            vec![],
+            "Another".to_string(),
+            None,
+            None,
+            sign_review::BunkerOrigin::Rotate,
+        );
+        assert_eq!(s.sign_review.as_ref().unwrap().title, "Rotate bunker key");
+    }
+
+    #[test]
+    fn without_the_seed_nothing_opens_and_the_flow_is_told() {
+        let mut s = bunker_screen();
+        s.set_bunker_root(None, None, true);
+        rotate(&mut s);
+        assert!(s.sign_review.is_none());
+        let e = s.apps.bunker_pane().error().expect("an error").to_string();
+        assert!(e.contains("bunker seed isn't loaded"), "{e}");
+    }
+
+    /// Confirm before the prepare lands has nothing to send.
+    #[test]
+    fn confirm_does_nothing_until_the_batch_is_prepared() {
+        let mut s = bunker_screen();
+        rotate(&mut s);
+        let _ = s.dispatch_bunker_execute();
+        assert!(!s.is_signing_busy());
+        let review = s.sign_review.as_ref().unwrap();
+        assert!(review.signing_progress.is_none());
+        assert!(review.error.is_none());
+    }
+
+    // ── Confirm ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn confirm_sends_the_prepared_batch_and_holds_other_signing_out() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        let task = s.dispatch_bunker_execute();
+        assert!(task.units() > 0, "the send is dispatched");
+        assert!(s.is_signing_busy());
+        let review = s.sign_review.as_ref().unwrap();
+        assert!(matches!(
+            review.signing_progress,
+            Some(sign_review::SigningKind::Bunker)
+        ));
+        assert!(review.error.is_none());
+        // A second Confirm while it is out sends nothing more.
+        let again = s.dispatch_bunker_execute();
+        assert_eq!(again.units(), 0);
+        assert!(review_error(&s).is_some_and(|e| e.contains("in progress")));
+    }
+
+    #[test]
+    fn confirm_is_inert_while_disabled() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.sign_review.as_mut().unwrap().confirm_disabled = true;
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(!s.is_signing_busy());
+    }
+
+    #[test]
+    fn confirm_refuses_once_the_seed_is_gone() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.set_bunker_root(None, None, true);
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(review_error(&s).is_some_and(|e| e.contains("seed isn't loaded")));
+        assert!(!s.is_signing_busy());
+    }
+
+    /// The reviewed operation is only sent while the wallet still holds that
+    /// Safe on the same branch, at or behind the reviewed key.
+    #[test]
+    fn confirm_refuses_when_the_safe_changed_under_the_review() {
+        let changed =
+            |s: &WalletScreen| review_error(s).is_some_and(|e| e.contains("Safe changed"));
+
+        // Removed from the wallet.
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.safes.clear();
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(changed(&s));
+        assert!(!s.is_signing_busy());
+
+        // No longer a bunker Safe.
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.safes[0].bunker = None;
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(changed(&s));
+
+        // Another branch under the same Safe entry.
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.safes[0].bunker = Some(BunkerState {
+            slot: SLOT + 1,
+            index: 3,
+        });
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(changed(&s));
+
+        // The wallet already moved past the reviewed key: that key signed.
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        s.safes[0].bunker = Some(BunkerState {
+            slot: SLOT,
+            index: 4,
+        });
+        assert_eq!(s.dispatch_bunker_execute().units(), 0);
+        assert!(changed(&s));
+    }
+
+    /// The prepare heals a stored index that fell behind, so the reviewed key
+    /// may be ahead of the wallet's record — never behind it.
+    #[test]
+    fn confirm_accepts_a_review_healed_ahead_of_the_stored_index() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 5);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        assert!(s.dispatch_bunker_execute().units() > 0);
+        assert!(review_error(&s).is_none());
+    }
+
+    // ── Sent / settled ──────────────────────────────────────────────────
+
+    #[test]
+    fn a_send_that_never_left_reports_and_frees_the_review() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p.clone(), sign_review::BunkerOrigin::Rotate);
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let _ = s.on_bunker_sent(key, p, Err("estimate_gas: reverted".to_string()));
+        assert!(!s.is_signing_busy());
+        let review = s.sign_review.as_ref().expect("the review stays up");
+        assert!(review.signing_progress.is_none());
+        assert_eq!(review.error.as_deref(), Some("estimate_gas: reverted"));
+        // Nothing was signed: the key-chain position is untouched.
+        assert_eq!(s.safes[0].bunker.unwrap().index, 3);
+    }
+
+    #[test]
+    fn a_sent_transaction_shows_its_hash_while_the_receipt_is_awaited() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p.clone(), sign_review::BunkerOrigin::Rotate);
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let hash = TxHash::repeat_byte(0xab);
+        let task = s.on_bunker_sent(key, p, Ok(hash));
+        assert!(task.units() > 0, "the receipt is waited for");
+        let review = s.sign_review.as_ref().unwrap();
+        assert_eq!(review.broadcast, Some(hash));
+        assert!(matches!(
+            review.signing_progress,
+            Some(sign_review::SigningKind::Broadcasting { hash: h }) if h == hash
+        ));
+        assert!(s.is_signing_busy(), "still out until it settles");
+        // Not recorded as rotated before the chain says so.
+        assert_eq!(s.safes[0].bunker.unwrap().index, 3);
+    }
+
+    #[test]
+    fn a_settled_rotation_advances_the_mirror_and_asks_the_app_to_persist() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p.clone(), sign_review::BunkerOrigin::Rotate);
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let next = BunkerState {
+            slot: SLOT,
+            index: 4,
+        };
+        let (_, outcome) = s.on_bunker_settled(
+            key,
+            Ok((TxHash::repeat_byte(1), Some((next, p.rotation.next)))),
+        );
+        match outcome {
+            Some(Outcome::BunkerAdvance {
+                address,
+                chain_id,
+                state,
+                owner,
+            }) => {
+                assert_eq!((address, chain_id), key);
+                assert_eq!(state, next);
+                assert_eq!(owner, p.rotation.next);
+            }
+            other => panic!("expected BunkerAdvance, got {:?}", other.map(|o| o.name())),
+        }
+        assert_eq!(s.safes[0].bunker, Some(next));
+        assert_eq!(s.safes[0].owners, vec![p.rotation.next.into_array()]);
+        assert_eq!(s.safes[0].threshold, 1);
+        assert!(s.sign_review.is_none(), "a rotate-only review closes");
+        assert!(!s.is_signing_busy());
+        // The Bunker app shows the new key.
+        assert_eq!(s.apps.bunker_pane().rows()[0].state, next);
+    }
+
+    #[test]
+    fn a_failed_settlement_changes_nothing_and_says_why() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let before = s.safes[0].clone();
+        let (_, outcome) = s.on_bunker_settled(key, Err("transaction reverted".to_string()));
+        assert!(outcome.is_none());
+        assert_eq!(s.safes[0], before);
+        assert!(!s.is_signing_busy());
+        assert_eq!(review_error(&s), Some("transaction reverted"));
+    }
+
+    /// An operation from a shared flow (Send, a swap …) reports through the
+    /// smart-account tail; the key-chain advance is recorded all the same.
+    #[test]
+    fn a_settled_send_still_records_the_advance() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(
+            &mut s,
+            p.clone(),
+            sign_review::BunkerOrigin::Op(sign_review::UserOpOrigin::TxBuilder),
+        );
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let next = BunkerState {
+            slot: SLOT,
+            index: 4,
+        };
+        let (task, outcome) = s.on_bunker_settled(
+            key,
+            Ok((TxHash::repeat_byte(1), Some((next, p.rotation.next)))),
+        );
+        assert!(task.units() > 0, "the flow's own tail runs");
+        assert!(matches!(outcome, Some(Outcome::BunkerAdvance { state, .. }) if state == next));
+        assert_eq!(s.safes[0].bunker, Some(next));
+    }
+
+    /// In a block, but the new owner wasn't seen in time: the operation
+    /// succeeded and says so; the position waits for the next prepare.
+    #[test]
+    fn a_mined_operation_whose_rotation_was_not_seen_yet_is_still_a_success() {
+        let mut s = bunker_screen();
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        let _ = s.dispatch_bunker_execute();
+        let key = s.safes[0].key();
+        let (_, outcome) = s.on_bunker_settled(key, Ok((TxHash::repeat_byte(1), None)));
+        assert!(matches!(outcome, Some(Outcome::Notice(_))));
+        assert!(s.sign_review.is_none(), "reported as done, not as an error");
+        assert!(!s.is_signing_busy());
+        assert_eq!(s.safes[0].bunker.unwrap().index, 3);
+    }
+
+    /// The mirror only ever moves a bunker Safe forward along its own branch.
+    #[test]
+    fn an_advance_never_goes_backwards_across_branches_or_onto_a_plain_safe() {
+        let mut s = screen(vec![bunker_safe(SLOT, 3, Chain::Base), plain_safe(0x55)]);
+        let before = s.safes.clone();
+        let (bunker, plain) = (s.safes[0].key(), s.safes[1].key());
+        let owner = Address::repeat_byte(2);
+        let at = |slot, index| BunkerState { slot, index };
+        assert!(
+            s.bunker_record_advance(bunker, at(SLOT, 2), owner)
+                .is_none()
+        );
+        assert!(
+            s.bunker_record_advance(bunker, at(SLOT + 1, 4), owner)
+                .is_none()
+        );
+        assert!(s.bunker_record_advance(plain, at(SLOT, 4), owner).is_none());
+        assert_eq!(s.safes, before);
+        assert!(
+            s.bunker_record_advance(bunker, at(SLOT, 6), owner)
+                .is_some()
+        );
+        assert_eq!(s.safes[0].bunker, Some(at(SLOT, 6)));
+    }
+
+    #[test]
+    fn a_resumed_setup_continues_on_the_branchs_own_chain() {
+        use super::super::bunker_app::Outcome as O;
+        let mut s = bunker_screen();
+        let _ = s.on_bunker_slot_resumed(Chain::Base, SLOT + 3, Chain::Mainnet);
+        let e = s.apps.bunker_pane().error().expect("a note").to_string();
+        assert!(
+            e.contains(Chain::Base.label()) && e.contains(Chain::Mainnet.label()),
+            "{e}"
+        );
+        // Asked for the chain it belongs to: nothing to say.
+        let mut s = bunker_screen();
+        let _ = s.on_bunker_slot_resumed(Chain::Base, SLOT + 3, Chain::Base);
+        assert!(s.apps.bunker_pane().error().is_none());
+        // The request itself goes to the App, which knows the branch's chain.
+        assert!(matches!(
+            s.handle_bunker_outcome(O::ResumeSlot {
+                slot: 2,
+                chain: Chain::Base
+            })
+            .1,
+            Some(Outcome::BunkerResumeSlot {
+                slot: 2,
+                chain: Chain::Base
+            })
+        ));
+    }
+
+    #[test]
+    fn an_advance_for_a_safe_not_in_the_wallet_is_dropped() {
+        let mut s = bunker_screen();
+        let before = s.safes.clone();
+        let gone = ([0x99; 20], Chain::Base.chain_id());
+        let state = BunkerState {
+            slot: SLOT,
+            index: 4,
+        };
+        assert!(
+            s.bunker_record_advance(gone, state, Address::repeat_byte(2))
+                .is_none()
+        );
+        // The right address on another chain is another Safe.
+        let elsewhere = (s.safes[0].address, Chain::Mainnet.chain_id());
+        assert!(
+            s.bunker_record_advance(elsewhere, state, Address::repeat_byte(2))
+                .is_none()
+        );
+        assert_eq!(s.safes, before);
+    }
+
+    // ── Bunker app requests ─────────────────────────────────────────────
+
+    #[test]
+    fn rotate_now_is_only_for_the_active_bunker_safe() {
+        use super::super::bunker_app::Outcome as O;
+        let mut s = screen(vec![
+            bunker_safe(SLOT, 3, Chain::Base),
+            bunker_safe(SLOT + 1, 1, Chain::Base),
+        ]);
+        s.set_bunker_root(Some(root()), Some(SLOT + 2), false);
+        s.active_safe = Some(0);
+        let other = s.safes[1].key();
+        let _ = s.handle_bunker_outcome(O::Rotate(other));
+        assert!(s.sign_review.is_none());
+        assert!(
+            s.apps
+                .bunker_pane()
+                .error()
+                .is_some_and(|e| e.contains("switch to this Safe"))
+        );
+        let active = s.safes[0].key();
+        let _ = s.handle_bunker_outcome(O::Rotate(active));
+        assert!(matches!(
+            s.sign_review.as_ref().map(|r| &r.action),
+            Some(sign_review::SignAction::Bunker { safe, .. }) if *safe == active
+        ));
+    }
+
+    #[test]
+    fn switching_safes_from_the_bunker_app_waits_for_an_open_review() {
+        use super::super::bunker_app::Outcome as O;
+        let mut s = screen(vec![
+            bunker_safe(SLOT, 3, Chain::Base),
+            bunker_safe(SLOT + 1, 1, Chain::Base),
+        ]);
+        s.set_bunker_root(Some(root()), Some(SLOT + 2), false);
+        let (first, second) = (s.safes[0].key(), s.safes[1].key());
+        let _ = s.handle_bunker_outcome(O::Activate(first));
+        assert_eq!(s.active_safe, Some(0));
+        // A review is open for the first Safe: the identity can't move
+        // under it.
+        let p = prepared_for(&s, 3);
+        arm(&mut s, p, sign_review::BunkerOrigin::Rotate);
+        let _ = s.handle_bunker_outcome(O::Activate(second));
+        assert_eq!(s.active_safe, Some(0));
+        s.sign_review = None;
+        let _ = s.handle_bunker_outcome(O::Activate(second));
+        assert_eq!(s.active_safe, Some(1));
+        // Not in the wallet: nothing changes.
+        let _ = s.handle_bunker_outcome(O::Activate(([0x99; 20], 1)));
+        assert_eq!(s.active_safe, Some(1));
+    }
+
+    #[test]
+    fn seed_requests_go_to_the_app_which_holds_the_passphrase() {
+        use super::super::bunker_app::Outcome as O;
+        let mut s = bunker_screen();
+        assert!(matches!(
+            s.handle_bunker_outcome(O::CreateSeed).1,
+            Some(Outcome::BunkerCreateSeed)
+        ));
+        assert!(matches!(
+            s.handle_bunker_outcome(O::RevealSeed).1,
+            Some(Outcome::BunkerRevealSeed)
+        ));
+        assert!(matches!(
+            s.handle_bunker_outcome(O::LoadSeed).1,
+            Some(Outcome::BunkerLoadSeed)
+        ));
+        assert!(matches!(
+            s.handle_bunker_outcome(O::ReserveSlot { chain: Chain::Base })
+                .1,
+            Some(Outcome::BunkerReserveSlot { chain: Chain::Base })
+        ));
+    }
+
+    // ── Setup ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_setup_review_needs_the_seed_and_a_free_overlay() {
+        let plan = setup::plan(&root(), Chain::Base, SLOT + 5).unwrap();
+        let mut s = bunker_screen();
+        s.set_bunker_root(None, None, true);
+        let _ = s.open_bunker_setup_review(plan);
+        assert!(s.sign_review.is_none());
+
+        let mut s = bunker_screen();
+        let _ = s.open_bunker_setup_review(plan);
+        let review = s.sign_review.as_ref().expect("a review");
+        assert!(matches!(
+            review.action,
+            sign_review::SignAction::BunkerSetup { plan: p } if p == plan
+        ));
+        assert!(review.legs_loading);
+        // Confirm before the steps are in does nothing.
+        assert_eq!(s.dispatch_bunker_setup().units(), 0);
+        assert!(!s.is_signing_busy());
+    }
+
+    #[test]
+    fn a_finished_setup_hands_the_safe_to_the_app_and_a_failed_one_stays_up() {
+        let plan = setup::plan(&root(), Chain::Base, SLOT + 5).unwrap();
+        let mut s = bunker_screen();
+        let _ = s.open_bunker_setup_review(plan);
+        s.sign_review.as_mut().unwrap().legs_loading = false;
+        assert!(s.dispatch_bunker_setup().units() > 0);
+        assert!(s.is_signing_busy());
+
+        let (_, outcome) = s.on_bunker_setup_done(plan, Err("deploy preflight: boom".into()));
+        assert!(outcome.is_none());
+        assert!(!s.is_signing_busy());
+        assert_eq!(review_error(&s), Some("deploy preflight: boom"));
+
+        let desc = bunker_safe(SLOT + 5, 1, Chain::Base);
+        let (_, outcome) = s.on_bunker_setup_done(plan, Ok(desc.clone()));
+        assert!(s.sign_review.is_none());
+        match outcome {
+            Some(Outcome::BunkerAddSafe(d)) => assert_eq!(*d, desc),
+            other => panic!("expected BunkerAddSafe, got {:?}", other.map(|o| o.name())),
+        }
+    }
 }

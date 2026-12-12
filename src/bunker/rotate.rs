@@ -459,4 +459,435 @@ mod tests {
         };
         assert!(unwrap(SAFE, &input).is_err());
     }
+
+    // ── Byte layout ─────────────────────────────────────────────────────
+
+    fn call(to: Address, value: u64, data: &[u8]) -> Packed {
+        Packed {
+            operation: 0,
+            to,
+            value: U256::from(value),
+            data: Bytes::copy_from_slice(data),
+        }
+    }
+
+    fn swap() -> Packed {
+        call(SAFE, 0, &swap_owner_calldata(K1, K2))
+    }
+
+    /// A batch of exactly these sub-transactions, through `library`.
+    fn raw(library: Address, calls: &[Packed]) -> SafeTxInput {
+        SafeTxInput {
+            to: library,
+            value: U256::ZERO,
+            data: encode_multisend_calldata(&encode_packed(calls)),
+            operation: Operation::DelegateCall,
+        }
+    }
+
+    fn word(tail: &[u8]) -> Vec<u8> {
+        let mut w = vec![0u8; 32 - tail.len()];
+        w.extend_from_slice(tail);
+        w
+    }
+
+    /// MultiSend's packed format, written out by hand: `operation (1) ‖ to
+    /// (20) ‖ value (32) ‖ length (32) ‖ data`, sub-transactions back to back.
+    #[test]
+    fn packed_encoding_is_multisends_layout() {
+        let data = [0xde, 0xad, 0xbe, 0xef, 0x01];
+        let mut want = vec![0u8];
+        want.extend_from_slice(BOB.as_slice());
+        want.extend_from_slice(&word(&[0x01, 0x02]));
+        want.extend_from_slice(&word(&[5]));
+        want.extend_from_slice(&data);
+        want.push(1);
+        want.extend_from_slice(SIGN_MESSAGE_LIB.as_slice());
+        want.extend_from_slice(&word(&[]));
+        want.extend_from_slice(&word(&[]));
+        let got = encode_packed(&[
+            call(BOB, 0x0102, &data),
+            Packed {
+                operation: 1,
+                to: SIGN_MESSAGE_LIB,
+                value: U256::ZERO,
+                data: Bytes::new(),
+            },
+        ]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn swap_owner_calldata_is_selector_sentinel_old_new() {
+        let mut want = vec![0xe3, 0x18, 0xb5, 0x2b];
+        want.extend_from_slice(&word(&[1]));
+        want.extend_from_slice(&word(K1.as_slice()));
+        want.extend_from_slice(&word(K2.as_slice()));
+        assert_eq!(&swap_owner_calldata(K1, K2)[..], &want[..]);
+    }
+
+    /// `signMessage(bytes)` with the 32 bytes of the digest — what
+    /// `CompatibilityFallbackHandler.isValidSignature(bytes32, bytes)`
+    /// re-derives as `abi.encode(digest)`.
+    #[test]
+    fn sign_message_calldata_carries_the_digest_as_32_bytes() {
+        let d = B256::repeat_byte(0x42);
+        let mut want = vec![0x85, 0xa5, 0xaf, 0xfe];
+        want.extend_from_slice(&word(&[0x20]));
+        want.extend_from_slice(&word(&[0x20]));
+        want.extend_from_slice(d.as_slice());
+        assert_eq!(&sign_message_calldata(d)[..], &want[..]);
+    }
+
+    /// The whole `execTransaction` a bunker key sends: the batch, no refund
+    /// terms, and the 65-byte pre-validated signature naming the sender.
+    #[test]
+    fn exec_transaction_carries_the_batch_and_the_prevalidated_signature() {
+        let input = wrap(SAFE, &[send(5)], &rot(7)).unwrap();
+        let tx = crate::safe::tx::build_safe_tx_with_nonce(input.clone(), 9);
+        let data = crate::safe::tx::encode_exec_transaction(&tx, prevalidated_signature(K1));
+        let call = crate::safe::execTransactionCall::abi_decode(&data).unwrap();
+        assert_eq!(call.to, input.to);
+        assert_eq!(call.value, U256::ZERO);
+        assert_eq!(call.data, input.data);
+        assert_eq!(call.operation, Operation::DelegateCall as u8);
+        // No refund: with `safeTxGas == 0 && gasPrice == 0` a failing batch
+        // reverts the whole transaction (GS013) instead of burning the nonce
+        // — which is what lets the preflight catch it.
+        assert_eq!(call.safeTxGas, U256::ZERO);
+        assert_eq!(call.baseGas, U256::ZERO);
+        assert_eq!(call.gasPrice, U256::ZERO);
+        assert_eq!(call.gasToken, Address::ZERO);
+        assert_eq!(call.refundReceiver, Address::ZERO);
+        assert_eq!(call.signatures, prevalidated_signature(K1));
+    }
+
+    // ── wrap ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn legs_keep_their_order_and_the_rotation_comes_last() {
+        let d = B256::repeat_byte(7);
+        let legs = vec![
+            send(1),
+            Leg::SignMessage { digest: d },
+            Leg::Call {
+                to: BOB,
+                value: U256::ZERO,
+                data: Bytes::from_static(&[0xaa, 0xbb, 0xcc, 0xdd]),
+            },
+        ];
+        let calls = packed_legs(SAFE, &legs, &rot(3)).unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0], call(BOB, 1, &[]));
+        assert_eq!(calls[1].operation, 1);
+        assert_eq!(calls[1].to, SIGN_MESSAGE_LIB);
+        assert_eq!(calls[2], call(BOB, 0, &[0xaa, 0xbb, 0xcc, 0xdd]));
+        assert_eq!(calls[3], swap());
+        assert_eq!(calls[4], call(K2, 3, &[]));
+
+        let input = wrap(SAFE, &legs, &rot(3)).unwrap();
+        assert_eq!(input.to, MULTISEND);
+        assert_eq!(input.value, U256::ZERO);
+        let (back, r) = unwrap(SAFE, &input).unwrap();
+        assert_eq!(back, legs);
+        assert_eq!(r, rot(3));
+    }
+
+    /// The only delegatecall `wrap` can emit targets `SignMessageLib`; a
+    /// user call is a plain call whatever it is aimed at.
+    #[test]
+    fn user_calls_are_never_delegatecalls() {
+        for to in [SIGN_MESSAGE_LIB, MULTISEND, MULTISEND_CALL_ONLY, K1, K2] {
+            let leg = Leg::Call {
+                to,
+                value: U256::ZERO,
+                data: sign_message_calldata(B256::repeat_byte(1)),
+            };
+            let calls = packed_legs(SAFE, std::slice::from_ref(&leg), &rot(0)).unwrap();
+            assert_eq!(calls[0].operation, 0, "{to}");
+            let input = wrap(SAFE, std::slice::from_ref(&leg), &rot(0)).unwrap();
+            assert_eq!(input.to, MULTISEND_CALL_ONLY, "{to}");
+            assert_eq!(unwrap(SAFE, &input).unwrap().0, vec![leg]);
+        }
+    }
+
+    /// A user's plain ETH send to the next key is not mistaken for the
+    /// top-up, with or without one.
+    #[test]
+    fn a_send_to_the_next_key_is_not_the_topup() {
+        let to_next = Leg::Call {
+            to: K2,
+            value: U256::from(5),
+            data: Bytes::new(),
+        };
+        for topup in [0, 9] {
+            let input = wrap(SAFE, std::slice::from_ref(&to_next), &rot(topup)).unwrap();
+            let (legs, r) = unwrap(SAFE, &input).unwrap();
+            assert_eq!(legs, vec![to_next.clone()], "topup {topup}");
+            assert_eq!(r, rot(topup));
+        }
+    }
+
+    #[test]
+    fn self_calls_are_refused_wherever_they_sit_and_whatever_they_carry() {
+        for data in [
+            Bytes::new(),
+            swap_owner_calldata(K1, BOB),
+            Bytes::from_static(&[0x61, 0x0b, 0x59, 0x25]), // enableModule
+        ] {
+            let evil = Leg::Call {
+                to: SAFE,
+                value: U256::from(1),
+                data,
+            };
+            assert!(wrap(SAFE, std::slice::from_ref(&evil), &rot(0)).is_err());
+            assert!(wrap(SAFE, &[send(1), evil.clone(), send(2)], &rot(4)).is_err());
+        }
+    }
+
+    /// Deterministic pseudo-random batches survive `wrap` → `unwrap`
+    /// unchanged, and never through the wrong library.
+    #[test]
+    fn random_batches_round_trip() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let mut legs = Vec::new();
+            for _ in 0..(next() % 5) {
+                if next() % 4 == 0 {
+                    legs.push(Leg::SignMessage {
+                        digest: B256::from(U256::from(next())),
+                    });
+                } else {
+                    let len = (next() % 70) as usize;
+                    let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                    // Never the Safe itself (refused), otherwise anything.
+                    let mut to = Address::from_word(B256::from(U256::from(next())));
+                    if to == SAFE {
+                        to = BOB;
+                    }
+                    legs.push(Leg::Call {
+                        to,
+                        value: U256::from(next() % 3),
+                        data: Bytes::from(data),
+                    });
+                }
+            }
+            let r = rot(next() % 3);
+            let input = wrap(SAFE, &legs, &r).unwrap();
+            let has_message = legs.iter().any(|l| matches!(l, Leg::SignMessage { .. }));
+            assert_eq!(input.to == MULTISEND, has_message);
+            assert_eq!(unwrap(SAFE, &input).unwrap(), (legs, r));
+        }
+    }
+
+    // ── unwrap: everything `wrap` would not have produced ───────────────
+
+    #[test]
+    fn unwrap_refuses_the_wrong_outer_shape() {
+        let good = wrap(SAFE, &[send(1)], &rot(2)).unwrap();
+        assert!(unwrap(SAFE, &good).is_ok());
+
+        let mut valued = good.clone();
+        valued.value = U256::from(1);
+        assert!(unwrap(SAFE, &valued).is_err(), "outer value");
+
+        let mut called = good.clone();
+        called.operation = Operation::Call;
+        assert!(unwrap(SAFE, &called).is_err(), "a call to the library");
+
+        let mut elsewhere = good.clone();
+        elsewhere.to = SIGN_MESSAGE_LIB;
+        assert!(unwrap(SAFE, &elsewhere).is_err(), "unknown library");
+
+        // A batch that needs no delegatecall must not go through the library
+        // that allows them.
+        let mut full = good.clone();
+        full.to = MULTISEND;
+        assert!(unwrap(SAFE, &full).is_err(), "full MultiSend without need");
+
+        let mut short = good.clone();
+        short.data = Bytes::copy_from_slice(&good.data[..3]);
+        assert!(unwrap(SAFE, &short).is_err(), "no selector");
+
+        let mut other = good.data.to_vec();
+        other[0] ^= 0xff;
+        let mut wrong_fn = good.clone();
+        wrong_fn.data = Bytes::from(other);
+        assert!(unwrap(SAFE, &wrong_fn).is_err(), "not multiSend");
+
+        let mut empty = good.clone();
+        empty.data = encode_multisend_calldata(&[]);
+        assert!(unwrap(SAFE, &empty).is_err(), "no sub-transactions");
+    }
+
+    /// Bytes that decode to the same batch but aren't the canonical encoding
+    /// are refused: what is reviewed must be byte-for-byte what `wrap` makes.
+    #[test]
+    fn unwrap_refuses_non_canonical_encodings() {
+        let good = wrap(SAFE, &[send(1)], &rot(2)).unwrap();
+        let mut padded = good.data.to_vec();
+        padded.extend_from_slice(&[0u8; 32]);
+        let mut input = good.clone();
+        input.data = Bytes::from(padded);
+        assert!(unwrap(SAFE, &input).is_err(), "trailing bytes");
+
+        // A zero-value top-up `wrap` would have omitted.
+        let zero_topup = raw(MULTISEND_CALL_ONLY, &[swap(), call(K2, 0, &[])]);
+        assert!(unwrap(SAFE, &zero_topup).is_err(), "explicit zero top-up");
+    }
+
+    #[test]
+    fn unwrap_refuses_malformed_blobs() {
+        let blob = encode_packed(&[call(BOB, 1, &[1, 2, 3]), swap()]);
+        // Cut inside the first header, and inside the last call's data.
+        for cut in [40, 84, blob.len() - 1] {
+            let input = SafeTxInput {
+                to: MULTISEND_CALL_ONLY,
+                value: U256::ZERO,
+                data: encode_multisend_calldata(&blob[..cut]),
+                operation: Operation::DelegateCall,
+            };
+            assert!(unwrap(SAFE, &input).is_err(), "cut at {cut}");
+        }
+        // A length field that overruns the blob — up to one that overflows.
+        for len in [U256::from(4), U256::from(u64::MAX), U256::MAX] {
+            let mut bad = vec![0u8];
+            bad.extend_from_slice(BOB.as_slice());
+            bad.extend_from_slice(&[0u8; 32]);
+            bad.extend_from_slice(&len.to_be_bytes::<32>());
+            bad.extend_from_slice(&[1, 2, 3]);
+            let input = SafeTxInput {
+                to: MULTISEND_CALL_ONLY,
+                value: U256::ZERO,
+                data: encode_multisend_calldata(&bad),
+                operation: Operation::DelegateCall,
+            };
+            assert!(unwrap(SAFE, &input).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn unwrap_refuses_a_malformed_rotation() {
+        let with = |f: &dyn Fn(&mut Packed)| {
+            let mut s = swap();
+            f(&mut s);
+            raw(MULTISEND_CALL_ONLY, &[call(BOB, 1, &[]), s])
+        };
+        assert!(unwrap(SAFE, &with(&|_| {})).is_ok());
+        assert!(
+            unwrap(SAFE, &with(&|s| s.value = U256::from(1))).is_err(),
+            "swapOwner with value"
+        );
+        assert!(
+            unwrap(SAFE, &with(&|s| s.to = BOB)).is_err(),
+            "swapOwner on another contract"
+        );
+        // prevOwner must be the sentinel: anything else isn't a 1-of-1 swap.
+        let other_prev = swapOwnerCall {
+            prevOwner: BOB,
+            oldOwner: K1,
+            newOwner: K2,
+        }
+        .abi_encode();
+        assert!(
+            unwrap(SAFE, &with(&|s| s.data = Bytes::from(other_prev.clone()))).is_err(),
+            "prevOwner"
+        );
+        // swapOwner as a delegatecall (under the library that allows one).
+        let mut delegated = swap();
+        delegated.operation = 1;
+        assert!(unwrap(SAFE, &raw(MULTISEND, &[delegated])).is_err());
+        // Degenerate handovers are refused on the way out as on the way in.
+        for next in [K1, Address::ZERO, SENTINEL, SAFE] {
+            let s = call(SAFE, 0, &swap_owner_calldata(K1, next));
+            assert!(
+                unwrap(SAFE, &raw(MULTISEND_CALL_ONLY, &[s])).is_err(),
+                "next owner {next}"
+            );
+        }
+    }
+
+    #[test]
+    fn unwrap_refuses_a_rotation_that_is_not_last_or_not_alone() {
+        // A call after the handover: the last call isn't `swapOwner`.
+        let after = raw(MULTISEND_CALL_ONLY, &[swap(), call(BOB, 0, &[0xaa; 4])]);
+        assert!(unwrap(SAFE, &after).is_err(), "call after the rotation");
+        // Two value transfers after it: only one can be the top-up.
+        let two = raw(
+            MULTISEND_CALL_ONLY,
+            &[swap(), call(BOB, 1, &[]), call(K2, 1, &[])],
+        );
+        assert!(unwrap(SAFE, &two).is_err(), "two trailing transfers");
+        // Two handovers: the first is a self-call leg, which is refused —
+        // one transaction rotates exactly once.
+        let k3 = address!("0x3333333333333333333333333333333333333333");
+        let twice = raw(
+            MULTISEND_CALL_ONLY,
+            &[swap(), call(SAFE, 0, &swap_owner_calldata(K2, k3))],
+        );
+        assert!(unwrap(SAFE, &twice).is_err(), "two rotations");
+        // A self-call smuggled in as raw bytes ahead of a valid rotation.
+        let smuggled = raw(
+            MULTISEND_CALL_ONLY,
+            &[call(SAFE, 0, &[0x61, 0x0b, 0x59, 0x25]), swap()],
+        );
+        assert!(unwrap(SAFE, &smuggled).is_err(), "self-call leg");
+    }
+
+    #[test]
+    fn unwrap_refuses_every_delegatecall_but_a_clean_sign_message() {
+        let msg = |f: &dyn Fn(&mut Packed)| {
+            let mut m = Packed {
+                operation: 1,
+                to: SIGN_MESSAGE_LIB,
+                value: U256::ZERO,
+                data: sign_message_calldata(B256::repeat_byte(3)),
+            };
+            f(&mut m);
+            raw(MULTISEND, &[m, swap()])
+        };
+        assert!(unwrap(SAFE, &msg(&|_| {})).is_ok());
+        assert!(
+            unwrap(SAFE, &msg(&|m| m.to = BOB)).is_err(),
+            "delegatecall to an arbitrary contract"
+        );
+        assert!(
+            unwrap(SAFE, &msg(&|m| m.value = U256::from(1))).is_err(),
+            "delegatecall with value"
+        );
+        assert!(
+            unwrap(SAFE, &msg(&|m| m.operation = 2)).is_err(),
+            "unknown operation"
+        );
+        assert!(
+            unwrap(
+                SAFE,
+                &msg(&|m| m.data = Bytes::from_static(&[0x85, 0xa5, 0xaf, 0xfe]))
+            )
+            .is_err(),
+            "truncated signMessage"
+        );
+        // `signMessage` of something that isn't a 32-byte digest.
+        for len in [0usize, 31, 33, 64] {
+            let data = signMessageCall {
+                _data: Bytes::from(vec![7u8; len]),
+            }
+            .abi_encode();
+            assert!(
+                unwrap(SAFE, &msg(&|m| m.data = Bytes::from(data.clone()))).is_err(),
+                "{len}-byte payload"
+            );
+        }
+        // Another function of the library's address.
+        assert!(
+            unwrap(SAFE, &msg(&|m| m.data = swap_owner_calldata(K1, K2))).is_err(),
+            "not signMessage"
+        );
+    }
 }

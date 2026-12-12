@@ -164,7 +164,7 @@ impl App {
             self.bunker_error(why);
             return iced::Task::none();
         }
-        let slot = match wallet::reserve_bunker_slot(&pw) {
+        let slot = match wallet::reserve_bunker_slot(&pw, chain.chain_id()) {
             Ok(s) => s,
             Err(e) => {
                 self.bunker_error(e.to_string());
@@ -176,6 +176,41 @@ impl App {
         match &mut self.screen {
             Screen::Wallet(ws) => ws
                 .on_bunker_slot_reserved(chain, slot)
+                .map(Message::WalletDashboard),
+            _ => iced::Task::none(),
+        }
+    }
+
+    /// Pick an unfinished setup of branch `slot` up again. The branch stays
+    /// on the chain it was reserved for (`chain` only pins a branch handed
+    /// out before pinning shipped): the same branch on another chain would
+    /// be a Safe whose first owner key may already have signed.
+    pub(super) fn bunker_resume_slot(&mut self, slot: u32, chain: Chain) -> iced::Task<Message> {
+        let Some(pw) = self.passphrase.clone() else {
+            self.bunker_error("wallet is locked".into());
+            return iced::Task::none();
+        };
+        if let Some(why) = self.pool_seed_write_blocked() {
+            self.bunker_error(why);
+            return iced::Task::none();
+        }
+        let pinned = match wallet::pin_bunker_slot(&pw, slot, chain.chain_id()) {
+            Ok(id) => id,
+            Err(e) => {
+                self.bunker_error(e.to_string());
+                return iced::Task::none();
+            }
+        };
+        let Some(pinned) = Chain::from_chain_id(pinned) else {
+            self.bunker_error(format!(
+                "this branch belongs to chain {pinned}, which this build doesn't know"
+            ));
+            return iced::Task::none();
+        };
+        info!(slot, chain = pinned.label(), "bunker: branch resumed");
+        match &mut self.screen {
+            Screen::Wallet(ws) => ws
+                .on_bunker_slot_resumed(pinned, slot, chain)
                 .map(Message::WalletDashboard),
             _ => iced::Task::none(),
         }
@@ -217,11 +252,12 @@ impl App {
             warn!(chain_id, "bunker: advance for a Safe not in the wallet");
             return iced::Task::none();
         };
-        // Only ever forward along the same branch.
-        if s.bunker
-            .is_some_and(|b| b.slot != state.slot || b.index > state.index)
+        // Only a bunker Safe, and only ever forward along its own branch.
+        if !s
+            .bunker
+            .is_some_and(|b| b.slot == state.slot && b.index <= state.index)
         {
-            warn!("bunker: refusing a key-chain position that doesn't move forward");
+            warn!("bunker: refusing a key-chain position that isn't this Safe's next");
             return iced::Task::none();
         }
         s.bunker = Some(state);

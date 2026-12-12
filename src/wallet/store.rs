@@ -50,7 +50,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{AccountDescriptor, Contact, SafeDescriptor, WalletDescriptor, WalletError};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use alloy::primitives::Address;
@@ -168,6 +168,12 @@ struct BunkerSeedRecord {
     /// otherwise a key that already signed for one Safe could become the
     /// "fresh" owner of another.
     next_slot: u32,
+    /// The chain each handed-out branch belongs to, by branch number (no
+    /// entry: a branch handed out before pinning shipped). A branch is
+    /// only ever set up on its own chain: its Safe's address is the same on
+    /// every chain, and so is its first owner — a key that has signed on one
+    /// chain must not become the "fresh" owner of a Safe on another.
+    chains: BTreeMap<u32, u64>,
 }
 
 impl Drop for BunkerSeedRecord {
@@ -1882,10 +1888,22 @@ pub fn load_bunker_seed(passphrase: &SecretString) -> Result<Option<BunkerSeed>,
     load_bunker_seed_from(&db_path(), passphrase)
 }
 
-/// Hand out the next bunker branch, advancing the counter in the same write
-/// transaction (so two allocations can never get the same branch).
-pub fn reserve_bunker_slot(passphrase: &SecretString) -> Result<u32, WalletError> {
-    reserve_bunker_slot_at(&db_path(), passphrase)
+/// Hand out the next bunker branch for a Safe on `chain_id`, advancing the
+/// counter in the same write transaction (so two allocations can never get
+/// the same branch) and pinning the branch to that chain.
+pub fn reserve_bunker_slot(passphrase: &SecretString, chain_id: u64) -> Result<u32, WalletError> {
+    reserve_bunker_slot_at(&db_path(), passphrase, chain_id)
+}
+
+/// The chain branch `slot` belongs to, for picking an unfinished setup up
+/// again. A branch handed out before pinning shipped is pinned to `chain_id`
+/// now; any other keeps its chain, whatever is asked for.
+pub fn pin_bunker_slot(
+    passphrase: &SecretString,
+    slot: u32,
+    chain_id: u64,
+) -> Result<u64, WalletError> {
+    pin_bunker_slot_at(&db_path(), passphrase, slot, chain_id)
 }
 
 /// The master key inside a write transaction — the write-side twin of
@@ -1926,9 +1944,32 @@ fn seal_bunker_record(
 }
 
 fn open_bunker_record(master_key: &[u8; 32], blob: &[u8]) -> Result<BunkerSeedRecord, WalletError> {
+    /// The record as persisted before branches were pinned to chains.
+    #[derive(Deserialize)]
+    struct LegacyV1 {
+        phrase: String,
+        next_slot: u32,
+    }
+    impl Drop for LegacyV1 {
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            self.phrase.zeroize();
+        }
+    }
     let plaintext = decrypt_blob(master_key, BUNKER_SEED_AAD, blob)?;
-    postcard::from_bytes(&plaintext)
-        .map_err(|e| WalletError::Encryption(format!("deserialize bunker seed: {e}")))
+    let record = match postcard::from_bytes::<BunkerSeedRecord>(&plaintext) {
+        Ok(r) => r,
+        Err(_) => {
+            let legacy: LegacyV1 = postcard::from_bytes(&plaintext)
+                .map_err(|e| WalletError::Encryption(format!("deserialize bunker seed: {e}")))?;
+            BunkerSeedRecord {
+                phrase: legacy.phrase.clone(),
+                next_slot: legacy.next_slot,
+                chains: BTreeMap::new(),
+            }
+        }
+    };
+    Ok(record)
 }
 
 fn create_bunker_seed_at(
@@ -1950,6 +1991,7 @@ fn create_bunker_seed_at(
         let record = BunkerSeedRecord {
             phrase: phrase.expose_secret().to_string(),
             next_slot: 0,
+            chains: BTreeMap::new(),
         };
         let blob = seal_bunker_record(master_key.as_slice().try_into().expect("32"), &record)?;
         tbl.insert(BUNKER_SEED_KEY, blob.as_slice())
@@ -1983,7 +2025,56 @@ fn load_bunker_seed_from(
     }))
 }
 
-fn reserve_bunker_slot_at(path: &Path, pw: &SecretString) -> Result<u32, WalletError> {
+fn pin_bunker_slot_at(
+    path: &Path,
+    pw: &SecretString,
+    slot: u32,
+    chain_id: u64,
+) -> Result<u64, WalletError> {
+    if chain_id == 0 {
+        return Err(WalletError::Encryption("bunker branch: no chain".into()));
+    }
+    let opened = open_existing(path, Wait::Block)?;
+    let txn = opened.db.begin_write().map_err(redb_err)?;
+    let master_key = unlock_master_key_rw(&txn, pw)?;
+    let key: &[u8; 32] = master_key.as_slice().try_into().expect("32");
+    let pinned = {
+        let mut tbl = txn.open_table(BUNKER_TABLE).map_err(redb_err)?;
+        let mut record = {
+            let v = tbl
+                .get(BUNKER_SEED_KEY)
+                .map_err(redb_err)?
+                .ok_or_else(|| WalletError::Encryption("no bunker seed".into()))?;
+            open_bunker_record(key, v.value())?
+        };
+        if slot >= record.next_slot {
+            return Err(WalletError::Encryption(
+                "bunker branch was never handed out".into(),
+            ));
+        }
+        match record.chains.get(&slot) {
+            Some(pinned) => *pinned,
+            None => {
+                record.chains.insert(slot, chain_id);
+                let blob = seal_bunker_record(key, &record)?;
+                tbl.insert(BUNKER_SEED_KEY, blob.as_slice())
+                    .map_err(redb_err)?;
+                chain_id
+            }
+        }
+    };
+    txn.commit().map_err(redb_err)?;
+    Ok(pinned)
+}
+
+fn reserve_bunker_slot_at(
+    path: &Path,
+    pw: &SecretString,
+    chain_id: u64,
+) -> Result<u32, WalletError> {
+    if chain_id == 0 {
+        return Err(WalletError::Encryption("bunker branch: no chain".into()));
+    }
     let opened = open_existing(path, Wait::Block)?;
     let txn = opened.db.begin_write().map_err(redb_err)?;
     let master_key = unlock_master_key_rw(&txn, pw)?;
@@ -2002,6 +2093,7 @@ fn reserve_bunker_slot_at(path: &Path, pw: &SecretString) -> Result<u32, WalletE
             .checked_add(1)
             .filter(|n| *n < crate::bunker::keys::HARDENED)
             .ok_or_else(|| WalletError::Encryption("bunker branches exhausted".into()))?;
+        record.chains.insert(slot, chain_id);
         let blob = seal_bunker_record(key, &record)?;
         tbl.insert(BUNKER_SEED_KEY, blob.as_slice())
             .map_err(redb_err)?;
@@ -3628,7 +3720,7 @@ mod tests {
 
         // No seed yet: loads as `None`, and there is nothing to reserve from.
         assert!(load_bunker_seed_from(&path, &pw("pw")).unwrap().is_none());
-        assert!(reserve_bunker_slot_at(&path, &pw("pw")).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
 
         let phrase = SecretString::new(SAMPLE_PP_PHRASE.to_string().into_boxed_str());
         create_bunker_seed_at(&path, &phrase, &pw("pw")).unwrap();
@@ -3637,8 +3729,8 @@ mod tests {
         assert_eq!(loaded.next_slot, 0);
 
         // Branches are handed out once each, and the counter persists.
-        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw")).unwrap(), 0);
-        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw")).unwrap(), 1);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 0);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 1);
         let reloaded = load_bunker_seed_from(&path, &pw("pw")).unwrap().unwrap();
         assert_eq!(reloaded.next_slot, 2);
         assert_eq!(reloaded.phrase.expose_secret(), SAMPLE_PP_PHRASE);
@@ -3647,7 +3739,7 @@ mod tests {
         assert!(create_bunker_seed_at(&path, &phrase, &pw("pw")).is_err());
         // Wrong password opens nothing and reserves nothing.
         assert!(load_bunker_seed_from(&path, &pw("nope")).is_err());
-        assert!(reserve_bunker_slot_at(&path, &pw("nope")).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("nope"), 8453).is_err());
         assert_eq!(
             load_bunker_seed_from(&path, &pw("pw"))
                 .unwrap()
@@ -3655,6 +3747,244 @@ mod tests {
                 .next_slot,
             2
         );
+    }
+
+    fn bunker_wallet(path: &Path) {
+        save_to(path, &wallet_with_safes(Vec::new()), &pw("pw")).unwrap();
+        let phrase = SecretString::new(SAMPLE_PP_PHRASE.to_string().into_boxed_str());
+        create_bunker_seed_at(path, &phrase, &pw("pw")).unwrap();
+    }
+
+    /// Saving the wallet (every account/Safe change does) rewrites its own
+    /// tables only: the bunker seed and its branch counter stay as they are.
+    /// A counter reset here would hand a used branch out again.
+    #[test]
+    fn bunker_seed_and_counter_survive_wallet_saves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 0);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 1);
+
+        // Add a bunker Safe, then remove every Safe again.
+        save_to(&path, &wallet_with_safes(vec![rich_safe(0x42)]), &pw("pw")).unwrap();
+        save_to(&path, &wallet_with_safes(Vec::new()), &pw("pw")).unwrap();
+
+        let seed = load_bunker_seed_from(&path, &pw("pw")).unwrap().unwrap();
+        assert_eq!(seed.phrase.expose_secret(), SAMPLE_PP_PHRASE);
+        assert_eq!(seed.next_slot, 2);
+        // A removed Safe's branch is not handed out again.
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_bunker_safes_key_chain_position_round_trips_through_the_store() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        let mut bunker = rich_safe(0x42);
+        bunker.bunker = Some(crate::bunker::BunkerState { slot: 5, index: 77 });
+        let mut plain = rich_safe(0x43);
+        plain.bunker = None;
+        save_to(
+            &path,
+            &wallet_with_safes(vec![bunker.clone(), plain.clone()]),
+            &pw("pw"),
+        )
+        .unwrap();
+        let loaded = load_from(&path, &pw("pw")).unwrap();
+        assert_eq!(loaded.safes, vec![bunker.clone(), plain]);
+
+        // The position advances in place.
+        bunker.bunker = Some(crate::bunker::BunkerState { slot: 5, index: 78 });
+        save_to(&path, &wallet_with_safes(vec![bunker.clone()]), &pw("pw")).unwrap();
+        assert_eq!(load_from(&path, &pw("pw")).unwrap().safes, vec![bunker]);
+    }
+
+    /// The bunker seed and the pool seed are sealed under the same key with
+    /// different AADs: neither opens in the other's place.
+    #[test]
+    fn bunker_seed_blob_is_bound_to_its_table() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        let pool = SecretString::new(
+            "abandon "
+                .repeat(23)
+                .trim_end()
+                .to_string()
+                .into_boxed_str(),
+        );
+        save_pp_seed_to(&path, &pool, &pw("pw")).unwrap();
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut pp = txn.open_table(PP_TABLE).unwrap();
+                let mut bunker = txn.open_table(BUNKER_TABLE).unwrap();
+                let a = pp.get(PP_SEED_KEY).unwrap().unwrap().value().to_vec();
+                let b = bunker
+                    .get(BUNKER_SEED_KEY)
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .to_vec();
+                pp.insert(PP_SEED_KEY, b.as_slice()).unwrap();
+                bunker.insert(BUNKER_SEED_KEY, a.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // An unreadable row is an error, never "no seed" (which would offer
+        // to create one over it).
+        assert!(load_bunker_seed_from(&path, &pw("pw")).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
+        assert!(load_pp_seed_from(&path, &pw("pw")).is_err());
+    }
+
+    #[test]
+    fn a_corrupted_bunker_seed_is_an_error_not_a_missing_seed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut bunker = txn.open_table(BUNKER_TABLE).unwrap();
+                let mut blob = bunker
+                    .get(BUNKER_SEED_KEY)
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .to_vec();
+                let last = blob.len() - 1;
+                blob[last] ^= 1;
+                bunker.insert(BUNKER_SEED_KEY, blob.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert!(load_bunker_seed_from(&path, &pw("pw")).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
+        // And still never overwritten.
+        let phrase = SecretString::new(SAMPLE_PP_PHRASE.to_string().into_boxed_str());
+        assert!(create_bunker_seed_at(&path, &phrase, &pw("pw")).is_err());
+    }
+
+    #[test]
+    fn bunker_seed_needs_a_wallet_and_the_right_password() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        let phrase = SecretString::new(SAMPLE_PP_PHRASE.to_string().into_boxed_str());
+        // No wallet file: nothing to load, nothing to reserve from.
+        assert!(load_bunker_seed_from(&path, &pw("pw")).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
+        // A store without a wallet header takes no seed.
+        assert!(create_bunker_seed_at(&path, &phrase, &pw("pw")).is_err());
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        save_to(&path, &wallet_with_safes(Vec::new()), &pw("right")).unwrap();
+        match create_bunker_seed_at(&path, &phrase, &pw("wrong")).unwrap_err() {
+            WalletError::Encryption(msg) => assert!(msg.contains("incorrect password"), "{msg}"),
+            other => panic!("expected wrong-password error, got {other:?}"),
+        }
+        assert!(
+            load_bunker_seed_from(&path, &pw("right"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The counter stops at the last hardened branch instead of wrapping to
+    /// one that was already handed out.
+    #[test]
+    fn bunker_branches_run_out_instead_of_wrapping() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        let last = crate::bunker::keys::HARDENED - 1;
+        {
+            let opened = open_existing(&path, Wait::Block).unwrap();
+            let txn = opened.db.begin_write().unwrap();
+            let master_key = unlock_master_key_rw(&txn, &pw("pw")).unwrap();
+            let key: &[u8; 32] = master_key.as_slice().try_into().unwrap();
+            {
+                let mut tbl = txn.open_table(BUNKER_TABLE).unwrap();
+                let record = BunkerSeedRecord {
+                    phrase: SAMPLE_PP_PHRASE.to_string(),
+                    next_slot: last - 1,
+                    chains: BTreeMap::new(),
+                };
+                let blob = seal_bunker_record(key, &record).unwrap();
+                tbl.insert(BUNKER_SEED_KEY, blob.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(
+            reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(),
+            last - 1
+        );
+        // `last` itself can't be handed out: the counter would have nowhere
+        // to go. The failed reserve changes nothing.
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).is_err());
+        let seed = load_bunker_seed_from(&path, &pw("pw")).unwrap().unwrap();
+        assert_eq!(seed.next_slot, last);
+    }
+
+    /// A branch belongs to the chain it was reserved for, for good: picking
+    /// its setup up again never moves it to another chain, where its first
+    /// owner key may already have signed.
+    #[test]
+    fn a_bunker_branch_stays_on_the_chain_it_was_reserved_for() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 0);
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 1).unwrap(), 1);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 0, 8453).unwrap(), 8453);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 0, 1).unwrap(), 8453);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 1, 10).unwrap(), 1);
+        // Asking changed nothing.
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 0, 10).unwrap(), 8453);
+        // A branch that was never handed out has no chain, and gets none.
+        assert!(pin_bunker_slot_at(&path, &pw("pw"), 2, 8453).is_err());
+        assert!(pin_bunker_slot_at(&path, &pw("pw"), 0, 0).is_err());
+        assert!(pin_bunker_slot_at(&path, &pw("nope"), 0, 1).is_err());
+        assert!(reserve_bunker_slot_at(&path, &pw("pw"), 0).is_err());
+        let seed = load_bunker_seed_from(&path, &pw("pw")).unwrap().unwrap();
+        assert_eq!(seed.next_slot, 2);
+    }
+
+    /// A seed record written before branches were pinned loads with its
+    /// phrase and counter intact; each old branch is pinned once, by the
+    /// first resume, and stays there.
+    #[test]
+    fn a_pre_pinning_bunker_record_loads_and_pins_on_first_resume() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        bunker_wallet(&path);
+        {
+            let opened = open_existing(&path, Wait::Block).unwrap();
+            let txn = opened.db.begin_write().unwrap();
+            let master_key = unlock_master_key_rw(&txn, &pw("pw")).unwrap();
+            {
+                let mut tbl = txn.open_table(BUNKER_TABLE).unwrap();
+                let legacy = postcard::to_stdvec(&(SAMPLE_PP_PHRASE, 3u32)).unwrap();
+                let blob = encrypt_blob(master_key.as_slice(), BUNKER_SEED_AAD, &legacy).unwrap();
+                tbl.insert(BUNKER_SEED_KEY, blob.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let seed = load_bunker_seed_from(&path, &pw("pw")).unwrap().unwrap();
+        assert_eq!(seed.phrase.expose_secret(), SAMPLE_PP_PHRASE);
+        assert_eq!(seed.next_slot, 3);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 1, 10).unwrap(), 10);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 1, 1).unwrap(), 10);
+        assert!(pin_bunker_slot_at(&path, &pw("pw"), 3, 1).is_err());
+        // The counter carries on, and new branches are pinned as they go.
+        assert_eq!(reserve_bunker_slot_at(&path, &pw("pw"), 8453).unwrap(), 3);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 3, 1).unwrap(), 8453);
+        assert_eq!(pin_bunker_slot_at(&path, &pw("pw"), 0, 1).unwrap(), 1);
     }
 
     #[test]

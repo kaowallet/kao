@@ -155,6 +155,7 @@ async fn bunker_lifecycle_on_anvil_fork() {
     set_balance(&p, plan.setup_key, one_eth / U256::from(20)).await;
     let done = super::setup::run(&net, &p, &root, &plan, 50).await.unwrap();
     assert!(done.deploy_tx.is_some() && done.forward_tx.is_some());
+    assert_eq!(done.state, state);
     let (owners, threshold) = crate::safe::read_owner_set(&net, chain, safe)
         .await
         .unwrap();
@@ -249,6 +250,129 @@ async fn bunker_lifecycle_on_anvil_fork() {
         .await
         .unwrap();
     assert_eq!(found, state);
+
+    // ── A digest the Safe never recorded is not valid. ──
+    let unsigned = net
+        .call_raw(
+            safe,
+            Bytes::from(
+                isValidSignatureCall {
+                    _dataHash: B256::repeat_byte(0x43),
+                    _signature: Bytes::new(),
+                }
+                .abi_encode(),
+            ),
+            chain,
+        )
+        .await;
+    assert!(
+        !unsigned.is_ok_and(|r| r.value.starts_with(&[0x16, 0x26, 0xba, 0x7e])),
+        "an unrecorded digest validated"
+    );
+
+    // ── A leg that would revert is caught by the preflight: nothing is
+    //    signed, and neither the Safe's nonce nor its owner moves. ──
+    let nonce_before = crate::safe::tx::current_safe_nonce(&net, safe, chain)
+        .await
+        .unwrap();
+    let weth = address!("0x4200000000000000000000000000000000000006");
+    let mut transfer = vec![0xa9, 0x05, 0x9c, 0xbb]; // transfer(address,uint256)
+    transfer.extend_from_slice(&[0u8; 12]);
+    transfer.extend_from_slice(BOB.as_slice());
+    transfer.extend_from_slice(&U256::from(1).to_be_bytes::<32>());
+    let reverting = vec![Leg::Call {
+        to: weth,
+        value: U256::ZERO,
+        data: Bytes::from(transfer),
+    }];
+    let r = exec::prepare(&net, &p, &root, safe, chain, state, reverting).await;
+    assert!(
+        matches!(&r, Err(PrepareError::Other(e)) if e.contains("nothing was signed")),
+        "{r:?}"
+    );
+    // More ETH than the Safe holds is refused before the preflight.
+    let overdraw = vec![Leg::Call {
+        to: BOB,
+        value: one_eth * U256::from(1000),
+        data: Bytes::new(),
+    }];
+    assert!(
+        exec::prepare(&net, &p, &root, safe, chain, state, overdraw)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        crate::safe::tx::current_safe_nonce(&net, safe, chain)
+            .await
+            .unwrap(),
+        nonce_before
+    );
+    let k3 = root.address(slot, 3).unwrap();
+    assert_eq!(
+        crate::safe::read_owner_set(&net, chain, safe)
+            .await
+            .unwrap(),
+        (vec![k3], 1)
+    );
+    assert_eq!(
+        p.get_transaction_count(k3).await.unwrap(),
+        0,
+        "K3 never signed"
+    );
+
+    // ── A review left open while another operation rotates the key can't
+    //    be sent: the retired key signs nothing. ──
+    let stale_review = exec::prepare(&net, &p, &root, safe, chain, state, exec::rotate_only())
+        .await
+        .unwrap();
+    let live = exec::prepare(&net, &p, &root, safe, chain, state, exec::rotate_only())
+        .await
+        .unwrap();
+    let sent = exec::execute(&p, &root, &live, None).await.unwrap();
+    mine(&p, sent.hash).await;
+    let state = exec::confirm(&net, &live).await.unwrap();
+    assert_eq!(state.index, 4);
+    let k3_nonce = p.get_transaction_count(k3).await.unwrap();
+    assert_eq!(k3_nonce, 1, "K3 signed exactly once");
+    let late = exec::execute(&p, &root, &stale_review, None).await;
+    assert!(
+        matches!(late, Err(crate::safe::tx::ExecSendError::NotSent(_))),
+        "{late:?}"
+    );
+    assert_eq!(p.get_transaction_count(k3).await.unwrap(), k3_nonce);
+    // Every retired key signed exactly one transaction.
+    assert_eq!(p.get_transaction_count(k1).await.unwrap(), 1);
+    assert_eq!(p.get_transaction_count(k2).await.unwrap(), 1);
+
+    // ── The retired key sends its unused gas money back to the Safe. ──
+    let safe_before = p.get_balance(safe).await.unwrap();
+    let k3_left = p.get_balance(k3).await.unwrap();
+    assert!(!k3_left.is_zero());
+    let swept = exec::sweep_retired(&p, &root, &live).await.unwrap();
+    mine(&p, swept.expect("a sweep")).await;
+    let back = p.get_balance(safe).await.unwrap() - safe_before;
+    assert!(back > k3_left / U256::from(2), "swept {back} of {k3_left}");
+    assert!(p.get_balance(k3).await.unwrap() < k3_left / U256::from(2));
+    // Nothing left worth a second sweep.
+    assert_eq!(exec::sweep_retired(&p, &root, &live).await.unwrap(), None);
+
+    // ── A wallet that lost this Safe finds it again: setup recognises the
+    //    rotated Safe by its branch and adopts it at its current key. ──
+    assert_eq!(
+        super::setup::locate(&net, &root, &plan).await.unwrap(),
+        Some(state)
+    );
+    let rerun = super::setup::run(&net, &p, &root, &plan, 50).await.unwrap();
+    assert_eq!(rerun.state, state);
+    assert_eq!(rerun.deploy_tx, None);
+    // A Safe on another branch's address is not this branch's.
+    let other = super::setup::plan(&root, chain, slot + 1).unwrap();
+    assert_eq!(
+        super::setup::locate(&net, &root, &other).await.unwrap(),
+        None
+    );
+    let crossed = super::setup::SetupPlan { safe, ..other };
+    assert!(super::setup::locate(&net, &root, &crossed).await.is_err());
 
     // ── A self-call leg never gets as far as the chain. ──
     let evil = vec![Leg::Call {

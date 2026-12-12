@@ -107,5 +107,41 @@ mod tests {
             index: keys::HARDENED - 1,
         };
         assert!(s.next().is_err());
+        // The last step that still has a hardened index to land on.
+        let s = BunkerState {
+            slot: 0,
+            index: keys::HARDENED - 2,
+        };
+        assert_eq!(s.next().unwrap().index, keys::HARDENED - 1);
+        let s = BunkerState {
+            slot: 0,
+            index: u32::MAX,
+        };
+        assert!(s.next().is_err());
+    }
+
+    /// The first owner is never the setup key (index 0).
+    #[test]
+    fn a_new_state_starts_past_the_setup_key() {
+        assert_eq!(BunkerState::FIRST_OWNER_INDEX, 1);
+        assert_ne!(BunkerState::FIRST_OWNER_INDEX, setup::SETUP_INDEX);
+        assert_eq!(BunkerState::new(9), BunkerState { slot: 9, index: 1 });
+    }
+
+    /// `BunkerState` is persisted (postcard, inside `SafeDescriptor`): two
+    /// varints, slot then index. Reordering or widening the fields would
+    /// re-read every stored bunker Safe at the wrong key.
+    #[test]
+    fn persisted_layout_is_slot_then_index() {
+        let s = BunkerState {
+            slot: 3,
+            index: 300,
+        };
+        let bytes = postcard::to_stdvec(&s).unwrap();
+        assert_eq!(bytes, [0x03, 0xac, 0x02]);
+        assert_eq!(postcard::from_bytes::<BunkerState>(&bytes).unwrap(), s);
+        let some = postcard::to_stdvec(&Some(s)).unwrap();
+        assert_eq!(some, [0x01, 0x03, 0xac, 0x02]);
+        assert_eq!(postcard::to_stdvec(&None::<BunkerState>).unwrap(), [0x00]);
     }
 }

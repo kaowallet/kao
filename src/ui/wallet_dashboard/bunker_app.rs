@@ -84,6 +84,13 @@ pub enum Outcome {
     ReserveSlot {
         chain: Chain,
     },
+    /// Pick branch `slot`'s setup up again (App: the store knows which chain
+    /// the branch belongs to; `chain` only pins a branch that predates
+    /// pinning). Answered with `on_slot_reserved` for the branch's chain.
+    ResumeSlot {
+        slot: u32,
+        chain: Chain,
+    },
     /// Read the setup key's balance, what the setup needs, and whether the
     /// Safe is already there. Answered with `on_funding`.
     CheckFunding {
@@ -116,6 +123,7 @@ impl Outcome {
             Outcome::RevealSeed => "RevealSeed",
             Outcome::LoadSeed => "LoadSeed",
             Outcome::ReserveSlot { .. } => "ReserveSlot",
+            Outcome::ResumeSlot { .. } => "ResumeSlot",
             Outcome::CheckFunding { .. } => "CheckFunding",
             Outcome::GasKeys { .. } => "GasKeys",
             Outcome::Setup(_) => "Setup",
@@ -224,6 +232,18 @@ impl BunkerApp {
     pub fn set_error(&mut self, e: Option<String>) {
         self.reserving = false;
         self.error = e;
+    }
+
+    /// The error line, for the coordinator's tests.
+    #[cfg(test)]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The rows last pushed in, for the coordinator's tests.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> &[BunkerRow] {
+        &self.rows
     }
 
     fn gas_keys(&mut self) -> Option<Outcome> {
@@ -342,11 +362,21 @@ impl BunkerApp {
                 Some(Outcome::ReserveSlot { chain: self.chain })
             }
             Message::Resume(slot) => {
-                if self.creating.is_some() {
+                if self.seed != Seed::Ready
+                    || self.reserving
+                    || self.creating.is_some()
+                    || !self.unfinished().contains(&slot)
+                {
                     return None;
                 }
                 self.error = None;
-                self.begin(self.chain, slot)
+                self.reserving = true;
+                // The App answers with the chain the branch belongs to —
+                // not necessarily the one selected here.
+                Some(Outcome::ResumeSlot {
+                    slot,
+                    chain: self.chain,
+                })
             }
             Message::CancelCreate => {
                 // The branch stays reserved; it shows under unfinished setups.
@@ -538,6 +568,14 @@ impl BunkerApp {
                 .size(11)
                 .color(t.sub)
                 .font(mono()),
+            Space::new().height(8),
+            text(format!(
+                "Your Safe on {} only. Never send to this address on another network: there it \
+                 is not this Safe.",
+                r.chain.label()
+            ))
+            .size(11)
+            .color(caution_color()),
             Space::new().height(8),
             kv(t, "Owner key", format!("#{}", r.state.index)),
         ]
@@ -910,6 +948,198 @@ mod tests {
         assert!(matches!(app.update(Message::Deploy), Some(Outcome::Setup(p)) if p == plan));
     }
 
+    fn row(slot: u32, addr: u8, chain: Chain) -> BunkerRow {
+        BunkerRow {
+            key: ([addr; 20], chain.chain_id()),
+            name: format!("Bunker {}", slot + 1),
+            address: Address::repeat_byte(addr),
+            chain,
+            state: BunkerState { slot, index: 1 },
+            active: false,
+        }
+    }
+
+    fn ready(next_slot: u32, rows: Vec<BunkerRow>) -> BunkerApp {
+        let mut app = BunkerApp::new();
+        app.set_seed(Some(root()), Some(next_slot), false, rows);
+        app
+    }
+
+    #[test]
+    fn nothing_is_created_without_a_ready_seed() {
+        // Not asked for yet, unreadable, missing: no branch is reserved and
+        // no setup is resumed.
+        let mut unknown = BunkerApp::new();
+        let mut unreadable = BunkerApp::new();
+        unreadable.set_seed(None, Some(3), true, vec![]);
+        let mut missing = BunkerApp::new();
+        missing.set_seed(None, None, false, vec![]);
+        for app in [&mut unknown, &mut unreadable, &mut missing] {
+            assert!(app.update(Message::StartCreate).is_none());
+            assert!(app.update(Message::Resume(0)).is_none());
+            assert!(app.update(Message::Deploy).is_none());
+            assert!(app.update(Message::CheckFunding).is_none());
+            assert!(app.creating.is_none());
+        }
+        // A seed that isn't known to be missing is never created over.
+        assert!(unknown.update(Message::CreateSeed).is_none());
+        assert!(unreadable.update(Message::CreateSeed).is_none());
+        assert!(ready(0, vec![]).update(Message::CreateSeed).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_seed_is_retried_not_reloaded_on_open() {
+        let mut app = BunkerApp::new();
+        app.set_seed(None, None, true, vec![]);
+        assert!(app.on_open().is_none());
+        assert!(matches!(
+            app.update(Message::LoadSeed),
+            Some(Outcome::LoadSeed)
+        ));
+    }
+
+    #[test]
+    fn one_setup_at_a_time() {
+        let mut app = ready(1, vec![]);
+        app.update(Message::StartCreate);
+        app.on_slot_reserved(Chain::Base, 1);
+        assert_eq!(app.creating.as_ref().unwrap().plan.slot, 1);
+        // Neither a new branch nor an unfinished one replaces it.
+        assert!(app.update(Message::StartCreate).is_none());
+        assert!(app.update(Message::Resume(0)).is_none());
+        assert_eq!(app.creating.as_ref().unwrap().plan.slot, 1);
+        // The one in hand isn't listed as unfinished; the older one is.
+        assert_eq!(app.unfinished(), vec![0]);
+    }
+
+    #[test]
+    fn unfinished_is_every_reserved_branch_without_a_safe() {
+        let rows = vec![row(0, 0xa0, Chain::Base), row(3, 0xa3, Chain::Mainnet)];
+        let app = ready(5, rows);
+        assert_eq!(app.unfinished(), vec![1, 2, 4]);
+        // Nothing reserved, nothing unfinished.
+        assert!(ready(0, vec![]).unfinished().is_empty());
+        let mut none = BunkerApp::new();
+        none.set_seed(Some(root()), None, false, vec![]);
+        assert!(none.unfinished().is_empty());
+    }
+
+    #[test]
+    fn a_reserved_branch_moves_the_counter_forward_only() {
+        let mut app = ready(4, vec![]);
+        app.update(Message::StartCreate);
+        // A late answer for an older branch doesn't pull the counter back.
+        app.on_slot_reserved(Chain::Base, 1);
+        assert_eq!(app.next_slot, Some(4));
+        app.update(Message::CancelCreate);
+        app.update(Message::StartCreate);
+        app.on_slot_reserved(Chain::Base, 4);
+        assert_eq!(app.next_slot, Some(5));
+        assert!(!app.reserving);
+    }
+
+    #[test]
+    fn a_refused_reservation_can_be_tried_again() {
+        let mut app = ready(0, vec![]);
+        assert!(app.update(Message::StartCreate).is_some());
+        app.set_error(Some("wallet is locked".into()));
+        assert!(app.creating.is_none());
+        assert!(matches!(
+            app.update(Message::StartCreate),
+            Some(Outcome::ReserveSlot { .. })
+        ));
+    }
+
+    #[test]
+    fn the_setup_plan_is_the_seeds_for_that_branch_and_chain() {
+        let mut app = ready(0, vec![]);
+        app.update(Message::SelectChain(Chain::Mainnet));
+        app.update(Message::StartCreate);
+        let Some(Outcome::CheckFunding { plan, .. }) = app.on_slot_reserved(Chain::Mainnet, 6)
+        else {
+            panic!("expected a funding check");
+        };
+        assert_eq!(plan, setup::plan(&root(), Chain::Mainnet, 6).unwrap());
+    }
+
+    #[test]
+    fn deploy_waits_for_a_good_funding_answer() {
+        let mut app = ready(0, vec![]);
+        app.update(Message::StartCreate);
+        let Some(Outcome::CheckFunding { seq, plan }) = app.on_slot_reserved(Chain::Base, 0) else {
+            panic!("expected a funding check");
+        };
+        // No answer yet, then a failed read: no review.
+        assert!(app.update(Message::Deploy).is_none());
+        app.on_funding(seq, Err("rpc down".into()));
+        assert!(app.update(Message::Deploy).is_none());
+        // Checking again supersedes the old answer.
+        let Some(Outcome::CheckFunding { seq: seq2, .. }) = app.update(Message::CheckFunding)
+        else {
+            panic!("expected a funding check");
+        };
+        assert!(seq2 > seq);
+        app.on_funding(seq, Ok((U256::from(10), U256::from(10), false)));
+        assert!(app.update(Message::Deploy).is_none(), "stale answer");
+        // An already-deployed Safe needs no funding to be picked up.
+        app.on_funding(seq2, Ok((U256::ZERO, U256::from(10), true)));
+        assert!(matches!(app.update(Message::Deploy), Some(Outcome::Setup(p)) if p == plan));
+    }
+
+    #[test]
+    fn a_finished_setup_clears_only_its_own_plan() {
+        let mut app = ready(0, vec![]);
+        app.update(Message::StartCreate);
+        let Some(Outcome::CheckFunding { plan, .. }) = app.on_slot_reserved(Chain::Base, 0) else {
+            panic!("expected a funding check");
+        };
+        let other = setup::plan(&root(), Chain::Base, 9).unwrap();
+        app.on_created(other);
+        assert!(app.creating.is_some());
+        app.on_created(plan);
+        assert!(app.creating.is_none());
+    }
+
+    #[test]
+    fn gas_keys_are_read_for_every_row_and_stale_answers_dropped() {
+        let rows = vec![row(0, 0xa0, Chain::Base), row(1, 0xa1, Chain::Mainnet)];
+        let mut app = ready(2, rows.clone());
+        let Some(Outcome::GasKeys { seq, rows: asked }) = app.on_open() else {
+            panic!("expected a gas read");
+        };
+        assert_eq!(
+            asked,
+            vec![
+                (rows[0].key, Chain::Base, rows[0].state),
+                (rows[1].key, Chain::Mainnet, rows[1].state),
+            ]
+        );
+        let Some(Outcome::GasKeys { seq: seq2, .. }) = app.update(Message::RefreshGas) else {
+            panic!("expected a gas read");
+        };
+        app.on_gas_keys(seq, vec![(rows[0].key, Ok(U256::from(1)))]);
+        assert!(app.gas.is_empty(), "stale answer");
+        app.on_gas_keys(seq2, vec![(rows[0].key, Ok(U256::from(2)))]);
+        assert_eq!(app.gas.get(&rows[0].key), Some(&Ok(U256::from(2))));
+        // No Safes, nothing to read.
+        assert!(ready(0, vec![]).on_open().is_none());
+    }
+
+    /// The trace logs an outcome by name: the seed phrase a `CopyText` can
+    /// carry never reaches it.
+    #[test]
+    fn outcome_names_never_carry_the_payload() {
+        let phrase = "test test test test test test test test test test test junk";
+        let o = Outcome::CopyText(phrase.to_string());
+        assert_eq!(o.name(), "CopyText");
+        let mut app = BunkerApp::new();
+        app.show_backup(SecretString::from(phrase));
+        let Some(o) = app.update(Message::CopyBackup) else {
+            panic!("expected a copy");
+        };
+        assert!(!o.name().contains("test"));
+    }
+
     #[test]
     fn a_cancelled_setup_is_offered_for_resume() {
         let mut app = BunkerApp::new();
@@ -918,9 +1148,35 @@ mod tests {
         app.on_slot_reserved(Chain::Base, 0);
         app.update(Message::CancelCreate);
         assert_eq!(app.unfinished(), vec![0]);
+        // Resuming asks the App which chain the branch belongs to …
+        app.update(Message::SelectChain(Chain::Mainnet));
         assert!(matches!(
             app.update(Message::Resume(0)),
-            Some(Outcome::CheckFunding { plan, .. }) if plan.slot == 0
+            Some(Outcome::ResumeSlot {
+                slot: 0,
+                chain: Chain::Mainnet
+            })
+        ));
+        assert!(app.update(Message::Resume(0)).is_none(), "one at a time");
+        // … and sets up on that chain, whatever is selected here.
+        assert!(matches!(
+            app.on_slot_reserved(Chain::Base, 0),
+            Some(Outcome::CheckFunding { plan, .. })
+                if plan.slot == 0 && plan.chain == Chain::Base
+        ));
+        assert_eq!(app.next_slot, Some(1), "resuming hands out no new branch");
+    }
+
+    #[test]
+    fn only_an_unfinished_branch_can_be_resumed() {
+        let mut app = ready(3, vec![row(1, 0xa1, Chain::Base)]);
+        // In use by a Safe, and never handed out.
+        assert!(app.update(Message::Resume(1)).is_none());
+        assert!(app.update(Message::Resume(3)).is_none());
+        assert!(app.update(Message::Resume(99)).is_none());
+        assert!(matches!(
+            app.update(Message::Resume(2)),
+            Some(Outcome::ResumeSlot { slot: 2, .. })
         ));
     }
 }

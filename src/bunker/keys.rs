@@ -73,10 +73,44 @@ impl BunkerRoot {
         Ok(key.signer())
     }
 
+    /// Branch `slot` opened to `m/44'/60'/{slot}'/0'`, for deriving many of
+    /// its keys (one HMAC step each instead of three).
+    pub fn branch(&self, slot: u32) -> Result<BunkerBranch, String> {
+        if slot >= HARDENED {
+            return Err(format!("bunker path component out of range: {slot}"));
+        }
+        let key = self
+            .coin
+            .child(slot | HARDENED)
+            .and_then(|k| k.child(HARDENED))
+            .map_err(|e| format!("bunker derive branch {slot}: {e}"))?;
+        Ok(BunkerBranch { slot, key })
+    }
+
     /// The address of bunker key `(slot, index)` — safe to show and store:
     /// an address only commits to the hash of the key.
     pub fn address(&self, slot: u32, index: u32) -> Result<Address, String> {
         self.signer(slot, index).map(|s| s.address())
+    }
+}
+
+/// One bunker Safe's branch of the seed, opened once.
+pub struct BunkerBranch {
+    slot: u32,
+    key: MnemonicKey,
+}
+
+impl BunkerBranch {
+    /// The address of key `index` of this branch.
+    pub fn address(&self, index: u32) -> Result<Address, String> {
+        if index >= HARDENED {
+            return Err(format!("bunker path component out of range: {index}"));
+        }
+        let key = self
+            .key
+            .child(index | HARDENED)
+            .map_err(|e| format!("bunker derive {}: {e}", path(self.slot, index)))?;
+        Ok(key.signer().address())
     }
 }
 
@@ -141,6 +175,103 @@ mod tests {
         let r = root();
         assert!(r.signer(HARDENED, 1).is_err());
         assert!(r.signer(1, HARDENED).is_err());
+    }
+
+    /// More cast-pinned keys, including the last branch and index there are.
+    #[test]
+    fn derivation_matches_cast_at_the_edges() {
+        let r = root();
+        let last = HARDENED - 1;
+        assert_eq!(path(last, last), "m/44'/60'/2147483647'/0'/2147483647'");
+        assert_eq!(
+            r.address(last, last).unwrap(),
+            address!("0x6CEBAa68820908E88A195a6833138D40693dA19b")
+        );
+        assert_eq!(
+            r.address(1, 2).unwrap(),
+            address!("0xd07240815511c18A68AacB29c8013C2d9484A226")
+        );
+        assert_eq!(
+            r.address(1, 1).unwrap(),
+            address!("0x30d72615eB7d68436055b14b8b6De8f353a47d83")
+        );
+    }
+
+    /// Every level is hardened: the bunker key at `…/0'/N'` is not the
+    /// standard account at `…/0/N` of the same phrase (cast's values for
+    /// `m/44'/60'/0'/0/0` and `…/0/1`, anvil's first two dev accounts).
+    #[test]
+    fn bunker_keys_are_not_the_standard_accounts_of_the_phrase() {
+        let r = root();
+        let standard = [
+            address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+            address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
+        ];
+        for index in 0..4 {
+            let a = r.address(0, index).unwrap();
+            assert!(!standard.contains(&a), "index {index}");
+        }
+    }
+
+    #[test]
+    fn signer_and_address_agree_and_are_stable() {
+        let r = root();
+        let s = r.signer(3, 12).unwrap();
+        assert_eq!(s.address(), r.address(3, 12).unwrap());
+        assert_eq!(s.to_bytes(), r.signer(3, 12).unwrap().to_bytes());
+        // A clone of the root derives the same keys.
+        assert_eq!(r.clone().address(3, 12).unwrap(), s.address());
+    }
+
+    #[test]
+    fn a_window_of_keys_never_repeats() {
+        let r = root();
+        let mut seen = std::collections::HashSet::new();
+        for slot in 0..4 {
+            for index in 0..16 {
+                assert!(
+                    seen.insert(r.address(slot, index).unwrap()),
+                    "{}",
+                    path(slot, index)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_phrase_does_not_open() {
+        for phrase in [
+            "",
+            "test test test",
+            "test test test test test test test test test test test test",
+        ] {
+            assert!(
+                BunkerRoot::from_phrase(&SecretString::from(phrase)).is_err(),
+                "{phrase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_derives_the_same_keys_as_the_root() {
+        let r = root();
+        let b = r.branch(7).unwrap();
+        for index in [0, 1, 3, HARDENED - 1] {
+            assert_eq!(b.address(index).unwrap(), r.address(7, index).unwrap());
+        }
+        assert!(b.address(HARDENED).is_err());
+        assert!(r.branch(HARDENED).is_err());
+    }
+
+    #[test]
+    fn debug_shows_nothing_of_the_seed() {
+        assert_eq!(format!("{:?}", root()), "BunkerRoot(..)");
+    }
+
+    #[test]
+    fn generated_phrases_differ() {
+        let (a, b) = (generate_phrase().unwrap(), generate_phrase().unwrap());
+        assert_ne!(a.expose_secret(), b.expose_secret());
     }
 
     #[test]

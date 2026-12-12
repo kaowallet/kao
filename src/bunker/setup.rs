@@ -14,6 +14,18 @@
 //! Re-runnable: a Safe already at the predicted address (an earlier attempt,
 //! or anyone else's deploy of the same deterministic Safe) is checked and
 //! kept, and the forward is skipped when there is nothing worth sending.
+//!
+//! It is also the way back to a bunker Safe the wallet lost track of
+//! (removed, or a wallet restored from the bunker phrase): a Safe at the
+//! predicted address that has already rotated is recognised by walking its
+//! branch's key chain to the current owner ([`locate`]), and adopted at that
+//! position. A Safe there owned by anything else is refused.
+//!
+//! One branch, one chain: the same deployment can be replayed on any chain
+//! at the same address with key 1 as its owner — and key 1 has signed once
+//! this Safe has made its first operation. The store pins every branch to
+//! the chain it was reserved for, and nothing should ever be sent to a
+//! bunker Safe's address on another chain.
 
 use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy::eips::eip2718::Encodable2718;
@@ -100,9 +112,60 @@ pub async fn funding_needed_now(
     Ok(funding_needed(chain, fees.max_fee_per_gas))
 }
 
+/// How far along a branch [`locate`] looks for the current owner of a Safe
+/// that has already rotated — one key per operation the Safe ever made.
+pub const ADOPT_WINDOW: u32 = 4096;
+
+/// Where the bunker Safe of `plan` is in its key chain: `None` when it isn't
+/// deployed, key 1 when it is fresh, further along when it has rotated.
+/// Refuses a Safe that isn't a 1-of-1 owned by a key of this branch.
+pub async fn locate(
+    net: &dyn BalanceFetcher,
+    root: &BunkerRoot,
+    plan: &SetupPlan,
+) -> Result<Option<super::BunkerState>, String> {
+    locate_within(net, root, plan, ADOPT_WINDOW).await
+}
+
+async fn locate_within(
+    net: &dyn BalanceFetcher,
+    root: &BunkerRoot,
+    plan: &SetupPlan,
+    window: u32,
+) -> Result<Option<super::BunkerState>, String> {
+    if net.get_code(plan.safe, plan.chain).await?.value.is_empty() {
+        return Ok(None);
+    }
+    let (owners, threshold) = crate::safe::read_owner_set(net, plan.chain, plan.safe).await?;
+    let refuse = || {
+        format!(
+            "the Safe at {} isn't this branch's bunker Safe (owners {owners:?}, threshold \
+             {threshold})",
+            plan.safe
+        )
+    };
+    let [owner] = owners[..] else {
+        return Err(refuse());
+    };
+    if threshold != 1 {
+        return Err(refuse());
+    }
+    let first = super::BunkerState::new(plan.slot);
+    let branch = root.branch(plan.slot)?;
+    for index in first.index..first.index.saturating_add(window) {
+        if branch.address(index)? == owner {
+            return Ok(Some(super::BunkerState { index, ..first }));
+        }
+    }
+    Err(refuse())
+}
+
 /// What [`run`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupDone {
+    /// The Safe's key-chain position: key 1 for a fresh Safe, further along
+    /// for one that had already rotated and was adopted.
+    pub state: super::BunkerState,
     /// `None` when the Safe was already deployed.
     pub deploy_tx: Option<TxHash>,
     /// `None` when there was nothing worth forwarding.
@@ -177,7 +240,8 @@ async fn send_from_key(
 }
 
 /// Deploy (unless already there), check the Safe, forward the rest of the
-/// setup key's ETH to the first owner. Waits for each receipt.
+/// setup key's ETH to its current owner key (key 1 for a fresh Safe). Waits
+/// for each receipt.
 pub async fn run(
     net: &dyn BalanceFetcher,
     provider: &RootProvider<Ethereum>,
@@ -205,6 +269,7 @@ pub async fn run(
         .map_err(|e| format!("estimate_eip1559_fees: {}", redact(e)))?;
 
     let mut done = SetupDone {
+        state: super::BunkerState::new(plan.slot),
         deploy_tx: None,
         forward_tx: None,
     };
@@ -243,13 +308,11 @@ pub async fn run(
         done.deploy_tx = Some(hash);
     }
 
-    let (owners, threshold) = crate::safe::read_owner_set(net, chain, plan.safe).await?;
-    if owners != [plan.owner] || threshold != 1 {
-        return Err(format!(
-            "the Safe at {} isn't a fresh bunker Safe (owners {owners:?}, threshold {threshold})",
-            plan.safe
-        ));
-    }
+    // Fresh (owned by key 1), or already rotated along this branch.
+    done.state = locate(net, root, plan)
+        .await?
+        .ok_or_else(|| format!("no Safe at {} after the deployment", plan.safe))?;
+    let owner = root.address(plan.slot, done.state.index)?;
 
     // Forward what is left — less the forward's own worst-case cost.
     let fees = provider
@@ -265,7 +328,7 @@ pub async fn run(
             provider,
             &setup,
             chain,
-            plan.owner,
+            owner,
             send,
             Bytes::new(),
             Some(FORWARD_GAS),
@@ -312,5 +375,160 @@ mod tests {
             U256::from(DEPLOY_GAS + FORWARD_GAS + TOPUP_GAS) * U256::from(fee)
         );
         assert!(funding_needed(Chain::Base, fee) > need);
+    }
+
+    use crate::net::CallMock;
+
+    fn root() -> BunkerRoot {
+        BunkerRoot::from_phrase(&SecretString::from(
+            "test test test test test test test test test test test junk",
+        ))
+        .unwrap()
+    }
+
+    /// A provider nothing answers on: a test that reaches it fails there.
+    fn dead_provider() -> RootProvider<Ethereum> {
+        crate::net::provider_for_url("http://127.0.0.1:9".parse().unwrap())
+    }
+
+    #[test]
+    fn an_l2_setup_holds_back_two_data_fee_reserves() {
+        let fee = 1_000_000u128;
+        let gas = U256::from(DEPLOY_GAS + FORWARD_GAS + TOPUP_GAS) * U256::from(fee);
+        for chain in [Chain::Base, Chain::Optimism] {
+            assert_eq!(
+                funding_needed(chain, fee),
+                gas + U256::from(2 * L2_FEE_RESERVE_WEI),
+                "{chain:?}"
+            );
+        }
+        // No fee at all still asks for the reserves on an L2, nothing on L1.
+        assert_eq!(funding_needed(Chain::Mainnet, 0), U256::ZERO);
+        assert_eq!(
+            funding_needed(Chain::Base, 0),
+            U256::from(2 * L2_FEE_RESERVE_WEI)
+        );
+    }
+
+    /// The setup's own budget covers the first operation's key funding.
+    #[test]
+    fn deploy_budget_is_part_of_the_funding() {
+        const { assert!(DEPLOY_GAS > 260_000, "a 1.4.1 proxy + setup uses ~260k") };
+        assert_eq!(FORWARD_GAS, 21_000);
+        let fee = 3u128;
+        assert!(
+            funding_needed(Chain::Mainnet, fee)
+                >= U256::from(TOPUP_GAS) * U256::from(fee)
+                    + U256::from(DEPLOY_GAS) * U256::from(fee)
+        );
+    }
+
+    #[test]
+    fn plans_differ_per_branch_and_share_nothing() {
+        let r = root();
+        let a = plan(&r, Chain::Base, 1).unwrap();
+        let b = plan(&r, Chain::Base, 2).unwrap();
+        let all = [a.setup_key, a.owner, a.safe, b.setup_key, b.owner, b.safe];
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len());
+        // Deterministic: the same seed and branch give the same plan.
+        assert_eq!(plan(&r, Chain::Base, 1).unwrap(), a);
+        // The setup key is never the owner.
+        assert_ne!(a.setup_key, a.owner);
+        assert_eq!(a.safe, deploy::predict_address(a.owner, 1));
+        assert!(plan(&r, Chain::Base, crate::bunker::keys::HARDENED).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_refuses_a_plan_that_is_not_this_seeds() {
+        let r = root();
+        let good = plan(&r, Chain::Base, 7).unwrap();
+        let bob = address!("0x2222222222222222222222222222222222222222");
+        let net = CallMock::new();
+        let p = dead_provider();
+        for bad in [
+            SetupPlan { owner: bob, ..good },
+            SetupPlan { safe: bob, ..good },
+            SetupPlan {
+                setup_key: bob,
+                ..good
+            },
+        ] {
+            let e = run(&net, &p, &r, &bad, 1).await.unwrap_err();
+            assert!(e.contains("doesn't match this seed"), "{e}");
+        }
+        // Another branch's plan under this branch's number.
+        let other = SetupPlan { slot: 8, ..good };
+        assert!(run(&net, &p, &r, &other, 1).await.is_err());
+    }
+
+    /// Without every Safe 1.4.1 contract on the chain, nothing is signed:
+    /// the run stops before the provider is asked for fees.
+    #[tokio::test]
+    async fn run_refuses_a_chain_without_the_safe_contracts() {
+        let r = root();
+        let good = plan(&r, Chain::Base, 7).unwrap();
+        let p = dead_provider();
+        let code = Bytes::from_static(&[0x60, 0x00]);
+        let net = CallMock::new();
+        let e = run(&net, &p, &r, &good, 1).await.unwrap_err();
+        assert!(e.contains("isn't deployed"), "{e}");
+        // All but the last one present: still refused, naming the missing one.
+        let (last, rest) = REQUIRED_CODE.split_last().unwrap();
+        for a in rest {
+            net.set_code(*a, code.clone(), true);
+        }
+        let e = run(&net, &p, &r, &good, 1).await.unwrap_err();
+        assert!(e.contains(&last.to_string()), "{e}");
+    }
+
+    fn serve_owners(net: &CallMock, safe: Address, owners: &[Address], threshold: u64) {
+        use crate::safe::{getOwnersCall, getThresholdCall};
+        use alloy::sol_types::SolCall;
+        net.set_call(
+            safe,
+            Bytes::from(getOwnersCall {}.abi_encode()),
+            Bytes::from(getOwnersCall::abi_encode_returns(&owners.to_vec())),
+            true,
+        );
+        net.set_call(
+            safe,
+            Bytes::from(getThresholdCall {}.abi_encode()),
+            Bytes::from(getThresholdCall::abi_encode_returns(&U256::from(threshold))),
+            true,
+        );
+    }
+
+    /// A Safe at a branch's address is adopted wherever it is along that
+    /// branch's key chain — and never when anything else owns it.
+    #[tokio::test]
+    async fn locate_finds_a_fresh_or_rotated_safe_of_the_branch_only() {
+        let r = root();
+        let p = plan(&r, Chain::Base, 7).unwrap();
+        let net = CallMock::new();
+        // Not deployed.
+        assert_eq!(locate_within(&net, &r, &p, 48).await.unwrap(), None);
+
+        net.set_code(p.safe, Bytes::from_static(&[0x60, 0x00]), true);
+        let at = |index| crate::bunker::BunkerState { slot: 7, index };
+        serve_owners(&net, p.safe, &[p.owner], 1);
+        assert_eq!(locate_within(&net, &r, &p, 48).await.unwrap(), Some(at(1)));
+        serve_owners(&net, p.safe, &[r.address(7, 40).unwrap()], 1);
+        assert_eq!(locate_within(&net, &r, &p, 48).await.unwrap(), Some(at(40)));
+        // Past the window it is not found, rather than searched for ever.
+        assert!(locate_within(&net, &r, &p, 8).await.is_err());
+
+        let bob = address!("0x2222222222222222222222222222222222222222");
+        for (why, owners, threshold) in [
+            ("a foreign owner", vec![bob], 1),
+            ("the setup key", vec![p.setup_key], 1),
+            ("another branch's key", vec![r.address(8, 1).unwrap()], 1),
+            ("two owners", vec![p.owner, bob], 1),
+            ("threshold 2", vec![p.owner], 2),
+            ("no owners", vec![], 1),
+        ] {
+            serve_owners(&net, p.safe, &owners, threshold);
+            assert!(locate_within(&net, &r, &p, 48).await.is_err(), "{why}");
+        }
     }
 }

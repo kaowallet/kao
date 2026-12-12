@@ -5725,6 +5725,162 @@ mod tests {
         );
     }
 
+    // ── A dapp request to a bunker Safe: what gets pinned ────────────────
+
+    const BUNKER_SAFE: Address =
+        alloy::primitives::address!("0x5287901D3F64D087165574F04AE3e963c89910C6");
+
+    fn bunker_root() -> crate::bunker::keys::BunkerRoot {
+        crate::bunker::keys::BunkerRoot::from_phrase(&secrecy::SecretString::from(
+            "test test test test test test test test test test test junk",
+        ))
+        .unwrap()
+    }
+
+    fn dapp_leg(value: u64) -> crate::bunker::rotate::Leg {
+        crate::bunker::rotate::Leg::Call {
+            to: Address::repeat_byte(0xd0),
+            value: U256::from(value),
+            data: Bytes::from_static(&[0xaa, 0xbb, 0xcc, 0xdd]),
+        }
+    }
+
+    fn bunker_prepared(
+        safe: Address,
+        legs: Vec<crate::bunker::rotate::Leg>,
+    ) -> crate::bunker::exec::Prepared {
+        crate::bunker::exec::test_prepared(
+            &bunker_root(),
+            safe,
+            Chain::Base,
+            crate::bunker::BunkerState { slot: 7, index: 3 },
+            legs,
+        )
+    }
+
+    fn bunker_step(p: &crate::bunker::exec::Prepared) -> SignStep {
+        SignStep::Bunker(Box::new(sign_review::BunkerReview {
+            net: NetworkId::Builtin(p.chain),
+            calls: Vec::new(),
+            messages: Vec::new(),
+            prepared: p.clone(),
+            eip712: Eip712Digests::of(&p.tx, &crate::safe::tx::safe_domain(p.safe, p.chain)),
+            exec_calldata: Bytes::new(),
+        }))
+    }
+
+    /// A dapp-request review for `asked`, with `shown` as the prepared batch on its card.
+    fn bunker_wc_review(
+        asked: Vec<crate::bunker::rotate::Leg>,
+        shown: Option<&crate::bunker::exec::Prepared>,
+    ) -> SignReview {
+        let mut review = wc_review(
+            wc::WcKey {
+                topic: Topic::generate(),
+                id: 1,
+            },
+            WcSignPlan::Bunker {
+                safe: (BUNKER_SAFE.into_array(), Chain::Base.chain_id()),
+                legs: asked,
+                message: None,
+                prepared: None,
+            },
+        );
+        review.confirm_disabled = true;
+        if let Some(p) = shown {
+            review.steps.push(bunker_step(p));
+        }
+        review
+    }
+
+    fn pinned(review: &SignReview) -> Option<&crate::bunker::exec::Prepared> {
+        match &review.action {
+            SignAction::WalletConnect {
+                plan: WcSignPlan::Bunker { prepared, .. },
+                ..
+            } => prepared.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_prepared_bunker_batch_carrying_the_dapps_legs_is_pinned_and_armed() {
+        let p = bunker_prepared(BUNKER_SAFE, vec![dapp_leg(1)]);
+        let mut review = bunker_wc_review(vec![dapp_leg(1)], Some(&p));
+        prepared_bunker(&mut review);
+        assert!(!review.confirm_disabled);
+        assert!(review.error.is_none());
+        assert!(review.armed_at.is_some());
+        assert_eq!(review.confirm_label.as_deref(), Some("Send & rotate key"));
+        let pin = pinned(&review).expect("pinned");
+        assert_eq!(pin.safe_tx_hash, p.safe_tx_hash);
+        assert_eq!(pin.input.data, p.input.data);
+    }
+
+    /// The batch on the card must be the dapp's request and nothing else: any other batch —
+    /// other legs, more legs, none, another Safe's — is never pinned and Confirm stays off.
+    #[test]
+    fn a_prepared_bunker_batch_that_is_not_the_dapps_request_is_never_armed() {
+        let asked = vec![dapp_leg(1)];
+        let other_safe = Address::repeat_byte(0x5a);
+        let message = crate::bunker::rotate::Leg::SignMessage {
+            digest: B256::repeat_byte(9),
+        };
+        for (why, shown) in [
+            (
+                "another value",
+                bunker_prepared(BUNKER_SAFE, vec![dapp_leg(2)]),
+            ),
+            (
+                "an extra call",
+                bunker_prepared(BUNKER_SAFE, vec![dapp_leg(1), dapp_leg(1)]),
+            ),
+            (
+                "an extra message signature",
+                bunker_prepared(BUNKER_SAFE, vec![dapp_leg(1), message.clone()]),
+            ),
+            ("only the rotation", bunker_prepared(BUNKER_SAFE, vec![])),
+            (
+                "another Safe",
+                bunker_prepared(other_safe, vec![dapp_leg(1)]),
+            ),
+        ] {
+            let mut review = bunker_wc_review(asked.clone(), Some(&shown));
+            prepared_bunker(&mut review);
+            assert!(review.confirm_disabled, "{why}");
+            assert!(review.error.is_some(), "{why}");
+            assert!(review.armed_at.is_none(), "{why}");
+            assert!(pinned(&review).is_none(), "{why}");
+        }
+        // A batch whose bytes were changed after it was prepared.
+        let mut tampered = bunker_prepared(BUNKER_SAFE, vec![dapp_leg(1)]);
+        tampered.input.value = U256::from(1);
+        let mut review = bunker_wc_review(asked.clone(), Some(&tampered));
+        prepared_bunker(&mut review);
+        assert!(review.confirm_disabled && pinned(&review).is_none());
+        // No prepared batch on the card at all.
+        let mut review = bunker_wc_review(asked, None);
+        prepared_bunker(&mut review);
+        assert!(review.confirm_disabled && pinned(&review).is_none());
+    }
+
+    /// A message request pins a batch that records exactly that digest.
+    #[test]
+    fn a_bunker_message_request_pins_only_its_own_digest() {
+        let digest = B256::repeat_byte(0x42);
+        let leg = |d| crate::bunker::rotate::Leg::SignMessage { digest: d };
+        let p = bunker_prepared(BUNKER_SAFE, vec![leg(digest)]);
+        let mut review = bunker_wc_review(vec![leg(digest)], Some(&p));
+        prepared_bunker(&mut review);
+        assert!(pinned(&review).is_some());
+
+        let other = bunker_prepared(BUNKER_SAFE, vec![leg(B256::repeat_byte(0x43))]);
+        let mut review = bunker_wc_review(vec![leg(digest)], Some(&other));
+        prepared_bunker(&mut review);
+        assert!(pinned(&review).is_none());
+        assert!(review.confirm_disabled);
+    }
+
     #[test]
     fn bunker_answers_are_a_tx_hash_or_an_empty_on_chain_signature() {
         let h = B256::repeat_byte(0xab);

@@ -863,28 +863,24 @@ pub(super) fn spawn_bunker(
                     .await
                     .map_err(|e| {
                         Failure::stale(format!(
-                            "Transaction {hash:#x} was sent but Kao couldn't confirm it ({e}). \
-                             Look it up before asking the dapp again."
+                            "Transaction {hash:#x}: {} Look it up before asking the dapp again.",
+                            crate::bunker::exec::receipt_failure(&e, &prepared)
                         ))
                     })?;
-                let mut last = String::new();
-                for _ in 0..5 {
-                    match crate::bunker::exec::confirm(network.as_ref(), &prepared).await {
-                        Ok(state) => {
-                            advance = Some((safe, state, prepared.rotation.next));
-                            return Ok(match kind {
-                                WcSignKind::BunkerMessage => SignOutcome::Signature(Bytes::new()),
-                                _ => SignOutcome::Tx(hash),
-                            });
-                        }
-                        Err(e) => last = e,
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-                Err(Failure::stale(format!(
-                    "Transaction {hash:#x} is in a block, but the Safe's owner didn't move on \
-                     ({last}). Look it up before asking the dapp again."
-                )))
+                // The receipt says the batch — rotation included — went through; the answer
+                // doesn't wait on the new owner being seen (the next operation finds it).
+                advance = super::bunker_flow::settle_rotation(
+                    network.as_ref(),
+                    &provider,
+                    &root,
+                    &prepared,
+                )
+                .await
+                .map(|(state, owner)| (safe, state, owner));
+                Ok(match kind {
+                    WcSignKind::BunkerMessage => SignOutcome::Signature(Bytes::new()),
+                    _ => SignOutcome::Tx(hash),
+                })
             }
             .await;
             (settle(&rt, &key, result), advance)

@@ -2631,7 +2631,7 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.owned_ttf_parser]]
-version = "0.25.1"
+version = "0.25.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.p256]]

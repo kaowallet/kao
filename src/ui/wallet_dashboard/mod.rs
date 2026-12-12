@@ -551,7 +551,10 @@ pub enum Message {
     /// (`Ok((tx, new state, new owner))`), or it failed.
     BunkerSettled {
         safe: crate::wallet::SafeKey,
-        result: Result<(TxHash, crate::bunker::BunkerState, Address), String>,
+        /// The hash, and the new key-chain position once the Safe's owner
+        /// was seen to have moved (`None`: in a block, not yet seen — the
+        /// next operation finds the position itself).
+        result: Result<(TxHash, Option<(crate::bunker::BunkerState, Address)>), String>,
     },
     /// A bunker Safe's setup ran: `Ok` carries the wallet entry to add.
     BunkerSetupDone {
@@ -907,6 +910,12 @@ pub enum Outcome {
     BunkerReserveSlot {
         chain: Chain,
     },
+    /// Pick an unfinished setup of branch `slot` up again, on the chain the
+    /// branch belongs to (`on_bunker_slot_resumed`).
+    BunkerResumeSlot {
+        slot: u32,
+        chain: Chain,
+    },
     /// A bunker Safe was set up: add it to the wallet, persist.
     BunkerAddSafe(Box<SafeDescriptor>),
     /// A bunker Safe's owner key rotated: record its new key-chain position
@@ -955,6 +964,7 @@ impl Outcome {
             Outcome::BunkerLoadSeed => "BunkerLoadSeed",
             Outcome::BunkerRevealSeed => "BunkerRevealSeed",
             Outcome::BunkerReserveSlot { .. } => "BunkerReserveSlot",
+            Outcome::BunkerResumeSlot { .. } => "BunkerResumeSlot",
             Outcome::BunkerAddSafe(_) => "BunkerAddSafe",
             Outcome::BunkerAdvance { .. } => "BunkerAdvance",
         }

@@ -141,4 +141,92 @@ mod tests {
     fn different_slots_give_different_safes() {
         assert_ne!(predict_address(OWNER, 1), predict_address(OWNER, 2));
     }
+
+    /// Key 1 of branch 1 of the test phrase (`m/44'/60'/1'/0'/1'`, by cast).
+    const OWNER_1: Address = address!("0x30d72615eB7d68436055b14b8b6De8f353a47d83");
+
+    /// The initializer, byte for byte, as `cast calldata "setup(address[],
+    /// uint256,address,bytes,address,address,uint256,address)" "[OWNER_1]" 1
+    /// 0x0 0x <fallback handler> 0x0 0 0x0` encodes it. The CREATE2 salt is
+    /// the hash of these bytes, so any other encoding is another address.
+    #[test]
+    fn initializer_matches_cast() {
+        let want = alloy::hex::decode(concat!(
+            "b63e800d",
+            "0000000000000000000000000000000000000000000000000000000000000100",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000140",
+            "000000000000000000000000fd0732dc9e303f09fcef3a7388ad10a83459ec99",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "00000000000000000000000030d72615eb7d68436055b14b8b6de8f353a47d83",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ))
+        .unwrap();
+        assert_eq!(&initializer(OWNER_1)[..], &want[..]);
+    }
+
+    /// One owner, threshold 1, nothing delegatecalled during setup, the
+    /// 1.4.1 fallback handler, and nobody paid.
+    #[test]
+    fn initializer_sets_up_a_bare_one_of_one() {
+        let s = setupCall::abi_decode(&initializer(OWNER)).unwrap();
+        assert_eq!(s._owners, vec![OWNER]);
+        assert_eq!(s._threshold, U256::from(1));
+        assert_eq!(s.to, Address::ZERO, "no setup delegatecall");
+        assert!(s.data.is_empty());
+        assert_eq!(s.fallbackHandler, FALLBACK_HANDLER);
+        assert_eq!(s.paymentToken, Address::ZERO);
+        assert_eq!(s.payment, U256::ZERO);
+        assert_eq!(s.paymentReceiver, Address::ZERO);
+    }
+
+    #[test]
+    fn salt_nonce_is_tagged_and_differs_per_slot() {
+        // cast keccak 0x$(printf kao-bunker-v1 | xxd -p)0000000{0,1}
+        assert_eq!(
+            B256::from(salt_nonce(0).to_be_bytes::<32>()),
+            b256!("0xaaaea712a0530b35400b8fec51be586706404637d98110cb89af96a27f590404")
+        );
+        assert_eq!(
+            B256::from(salt_nonce(1).to_be_bytes::<32>()),
+            b256!("0xf907b5d23ada0a0fd82f73611e85d4a24f656e20cf81ef0c0feda425d8624c72")
+        );
+        // Not the bare slot number another tool would pick.
+        assert_ne!(salt_nonce(0), U256::ZERO);
+        assert_ne!(salt_nonce(1), U256::from(1));
+        // The slot is big-endian and fixed-width: 1 and 256 don't collide.
+        assert_ne!(salt_nonce(1), salt_nonce(256));
+        assert_ne!(salt_nonce(1), salt_nonce(1 << 24));
+    }
+
+    /// A second, independent vector: `cast create2 --deployer <factory>
+    /// --salt keccak(keccak(initializer) ‖ saltNonce) --init-code-hash
+    /// <PROXY_INIT_CODE_HASH>` for `(OWNER_1, slot 1)`.
+    #[test]
+    fn predicted_address_matches_cast_create2() {
+        assert_eq!(
+            predict_address(OWNER_1, 1),
+            address!("0x69a8AD6B35e17decB280D45689Ebb99C835E20AB")
+        );
+    }
+
+    /// The address commits to the owner: nobody can pre-deploy a Safe with
+    /// another owner where a bunker Safe is going to be.
+    #[test]
+    fn predicted_address_commits_to_the_owner() {
+        assert_ne!(predict_address(OWNER, 7), predict_address(OWNER_1, 7));
+    }
+
+    #[test]
+    fn deployed_address_decodes_and_garbage_does_not() {
+        let safe = address!("0x5287901D3F64D087165574F04AE3e963c89910C6");
+        let ret = createProxyWithNonceCall::abi_encode_returns(&safe);
+        assert_eq!(decode_deployed_address(&ret).unwrap(), safe);
+        assert!(decode_deployed_address(&[]).is_err());
+        assert!(decode_deployed_address(&ret[..31]).is_err());
+    }
 }

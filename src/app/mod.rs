@@ -2868,6 +2868,10 @@ impl App {
                         let t = self.bunker_reserve_slot(chain);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
                     }
+                    Some(WalletDashboardOutcome::BunkerResumeSlot { slot, chain }) => {
+                        let t = self.bunker_resume_slot(slot, chain);
+                        iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
+                    }
                     Some(WalletDashboardOutcome::BunkerAddSafe(desc)) => {
                         let t = self.bunker_add_safe(*desc);
                         iced::Task::batch(vec![cmd.map(Message::WalletDashboard), t])
@@ -5740,5 +5744,178 @@ mod tests {
                 "{dbg}"
             );
         }
+    }
+
+    // ── Bunker mode (`app::bunker`) ─────────────────────────────────────
+    //
+    // No passphrase is held in these: nothing here may open the real wallet
+    // file, and without one `persist_wallet` skips the disk.
+
+    fn bunker_safe(byte: u8, chain_id: u64, slot: u32, index: u32) -> wallet::SafeDescriptor {
+        let mut s = safe_at(
+            byte,
+            chain_id,
+            vec![alloy::primitives::Address::repeat_byte(0xb0)],
+            vec![],
+            vec![],
+        );
+        s.bunker = Some(crate::bunker::BunkerState { slot, index });
+        s
+    }
+
+    fn bunker_app(safes: Vec<wallet::SafeDescriptor>) -> App {
+        let (_, a0) = local_signer_and_account(1);
+        let mut app = build_app(placeholder_screen());
+        app.wallet = Some(wallet_of(vec![a0], safes));
+        app
+    }
+
+    fn state(slot: u32, index: u32) -> crate::bunker::BunkerState {
+        crate::bunker::BunkerState { slot, index }
+    }
+
+    #[test]
+    fn bunker_advance_records_the_new_key_and_owner() {
+        let mut app = bunker_app(vec![bunker_safe(0x51, 8453, 3, 4)]);
+        let next = alloy::primitives::Address::repeat_byte(0xb1);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(3, 5), next);
+        let s = &app.wallet.as_ref().unwrap().safes[0];
+        assert_eq!(s.bunker, Some(state(3, 5)));
+        assert_eq!(s.owners, vec![next.into_array()]);
+        assert_eq!(s.threshold, 1);
+        // A healed index can jump more than one key ahead.
+        let later = alloy::primitives::Address::repeat_byte(0xb2);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(3, 9), later);
+        let s = &app.wallet.as_ref().unwrap().safes[0];
+        assert_eq!(s.bunker, Some(state(3, 9)));
+        assert_eq!(s.owners, vec![later.into_array()]);
+    }
+
+    /// A late or replayed result never moves a Safe back to a key that has
+    /// already signed, nor onto another Safe's branch.
+    #[test]
+    fn bunker_advance_never_goes_backwards_or_across_branches() {
+        let mut app = bunker_app(vec![bunker_safe(0x51, 8453, 3, 4)]);
+        let before = app.wallet.as_ref().unwrap().safes[0].clone();
+        let other = alloy::primitives::Address::repeat_byte(0xee);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(3, 3), other);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(3, 0), other);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(2, 5), other);
+        let _ = app.bunker_advance([0x51; 20], 8453, state(4, 5), other);
+        assert_eq!(app.wallet.as_ref().unwrap().safes[0], before);
+    }
+
+    #[test]
+    fn bunker_advance_touches_only_the_named_safe_on_the_named_chain() {
+        let mut app = bunker_app(vec![
+            bunker_safe(0x51, 8453, 3, 4),
+            bunker_safe(0x51, 1, 6, 1),
+            bunker_safe(0x52, 8453, 7, 1),
+        ]);
+        let before = app.wallet.as_ref().unwrap().safes.clone();
+        let next = alloy::primitives::Address::repeat_byte(0xb1);
+        // Not in the wallet (another address; the right address elsewhere).
+        let _ = app.bunker_advance([0x99; 20], 8453, state(3, 5), next);
+        let _ = app.bunker_advance([0x51; 20], 10, state(3, 5), next);
+        assert_eq!(app.wallet.as_ref().unwrap().safes, before);
+
+        let _ = app.bunker_advance([0x51; 20], 8453, state(3, 5), next);
+        let safes = &app.wallet.as_ref().unwrap().safes;
+        assert_eq!(safes[0].bunker, Some(state(3, 5)));
+        assert_eq!(safes[1], before[1], "same address, other chain");
+        assert_eq!(safes[2], before[2]);
+    }
+
+    /// A Safe added by address is never turned into a bunker Safe by an
+    /// advance: only its setup (`bunker_add_safe`) does that.
+    #[test]
+    fn bunker_advance_never_converts_a_plain_safe() {
+        let plain = safe_at(
+            0x51,
+            8453,
+            vec![alloy::primitives::Address::repeat_byte(0xb0)],
+            vec![0],
+            vec![],
+        );
+        let mut app = bunker_app(vec![plain.clone()]);
+        let _ = app.bunker_advance(
+            [0x51; 20],
+            8453,
+            state(3, 5),
+            alloy::primitives::Address::repeat_byte(0xb1),
+        );
+        assert_eq!(app.wallet.as_ref().unwrap().safes[0], plain);
+    }
+
+    #[test]
+    fn bunker_advance_without_a_wallet_does_nothing() {
+        let mut app = build_app(placeholder_screen());
+        let _ = app.bunker_advance(
+            [0x51; 20],
+            8453,
+            state(3, 5),
+            alloy::primitives::Address::ZERO,
+        );
+        assert!(app.wallet.is_none());
+    }
+
+    #[test]
+    fn a_new_bunker_safe_is_added_with_its_key_chain_position() {
+        let mut app = bunker_app(Vec::new());
+        let _ = app.bunker_add_safe(bunker_safe(0x51, 8453, 0, 1));
+        let safes = &app.wallet.as_ref().unwrap().safes;
+        assert_eq!(safes.len(), 1);
+        assert_eq!(safes[0].bunker, Some(state(0, 1)));
+        assert!(safes[0].linked_signer_indices.is_empty());
+    }
+
+    /// The Safe was added by address before its setup finished here: the
+    /// entry is kept (name, no duplicate) and becomes the bunker Safe it is.
+    #[test]
+    fn a_bunker_safe_already_added_by_address_becomes_a_bunker_safe() {
+        let mut plain = safe_at(
+            0x51,
+            8453,
+            vec![alloy::primitives::Address::repeat_byte(0xb0)],
+            vec![],
+            vec![],
+        );
+        plain.set_name(Some("Vault".into()));
+        let mut app = bunker_app(vec![plain]);
+        let _ = app.bunker_add_safe(bunker_safe(0x51, 8453, 2, 1));
+        let safes = &app.wallet.as_ref().unwrap().safes;
+        assert_eq!(safes.len(), 1);
+        assert_eq!(safes[0].bunker, Some(state(2, 1)));
+        assert_eq!(safes[0].name(), Some("Vault"));
+        // The same address on another chain is another Safe.
+        let _ = app.bunker_add_safe(bunker_safe(0x51, 1, 3, 1));
+        let safes = &app.wallet.as_ref().unwrap().safes;
+        assert_eq!(safes.len(), 2);
+        assert_eq!(safes[0].bunker, Some(state(2, 1)));
+        assert_eq!(safes[1].bunker, Some(state(3, 1)));
+    }
+
+    /// Locked (no passphrase): no seed is created, no branch reserved, and
+    /// nothing is revealed — and none of it reaches the wallet file.
+    #[test]
+    fn a_locked_app_creates_reserves_and_reveals_nothing() {
+        let mut app = bunker_app(Vec::new());
+        let _ = app.bunker_create_seed();
+        let _ = app.bunker_reserve_slot(crate::chain::Chain::Base);
+        let _ = app.bunker_resume_slot(0, crate::chain::Chain::Base);
+        let _ = app.bunker_reveal_seed();
+        let dbg = format!("{:?}", app.bunker);
+        assert!(dbg.contains("has_seed: false"), "{dbg}");
+        assert!(dbg.contains("next_slot: None"), "{dbg}");
+        assert!(app.db.running.is_none());
+    }
+
+    #[test]
+    fn the_bunker_session_debug_shows_no_secret() {
+        let dbg = format!("{:?}", bunker::BunkerSession::default());
+        assert_eq!(
+            dbg,
+            "BunkerSession { loaded: false, has_seed: false, next_slot: None }"
+        );
     }
 }

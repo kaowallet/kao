@@ -34,7 +34,7 @@ pub use store::create_pp_seed;
 // Wired by the bunker-mode UI.
 #[cfg(test)]
 pub(crate) use store::load_wallet_at;
-pub use store::{create_bunker_seed, load_bunker_seed, reserve_bunker_slot};
+pub use store::{create_bunker_seed, load_bunker_seed, pin_bunker_slot, reserve_bunker_slot};
 
 pub use store::reset_sealed;
 
@@ -966,8 +966,11 @@ impl SafeDescriptor {
     /// whether the dashboard's Safe mode survives an update, which Safes
     /// the account dropdown offers, and what removing an account warns
     /// about.
+    ///
+    /// A bunker Safe always counts: its signer is the bunker seed's current
+    /// key, not a linked account (it has none).
     pub fn has_signing_link(&self, accounts: &[AccountDescriptor]) -> bool {
-        self.signing_links(accounts).next().is_some()
+        self.bunker.is_some() || self.signing_links(accounts).next().is_some()
     }
 
     pub fn address(&self) -> Address {
@@ -3639,6 +3642,54 @@ mod tests {
             live.tx_service_url.as_deref(),
             Some("https://txs.example.org")
         );
+    }
+
+    /// A refresh is built without a key-chain position (`safe::refresh_one`
+    /// can't know it). Adopting its on-chain fields must not turn a bunker
+    /// Safe into a plain one, nor move its position.
+    #[test]
+    fn refresh_and_upsert_keep_a_bunker_safes_key_chain_position() {
+        let state = crate::bunker::BunkerState { slot: 4, index: 9 };
+        let mut live = safe_on(0x55, 8453, &[1], vec![], vec![]);
+        live.bunker = Some(state);
+        live.cached_at = 10;
+
+        // The owner rotated on-chain; the refresh sees the new owner only.
+        let mut fresh = safe_on(0x55, 8453, &[2], vec![], vec![]);
+        fresh.cached_at = 20;
+        assert_eq!(fresh.bunker, None);
+        let mut refreshed = live.clone();
+        assert!(refreshed.refresh_onchain_from(&fresh));
+        assert_eq!(refreshed.owners, vec![[2; 20]]);
+        assert_eq!(refreshed.bunker, Some(state));
+
+        // Same through `upsert_safe` (adding the address again by hand).
+        let mut w = wallet(vec![watch(1)], vec![live]);
+        assert_eq!(w.upsert_safe(fresh), SafeUpsert::Unchanged(0));
+        assert_eq!(w.safes[0].bunker, Some(state));
+        assert_eq!(w.safes[0].owners, vec![[2; 20]]);
+
+        // And a plain Safe never becomes a bunker Safe by upsert alone, even
+        // from a descriptor that claims a position.
+        let mut w = wallet(vec![watch(1)], vec![safe_on(0x66, 1, &[1], vec![], vec![])]);
+        let mut claims = safe_on(0x66, 1, &[1], vec![], vec![]);
+        claims.bunker = Some(state);
+        w.upsert_safe(claims);
+        assert_eq!(w.safes[0].bunker, None);
+    }
+
+    /// A bunker Safe links no account — the bunker seed signs for it — and is
+    /// still a Safe Kao can act as, not a watch-only one.
+    #[test]
+    fn a_bunker_safe_is_signable_without_a_linked_account() {
+        let accounts = vec![watch(1)];
+        let mut safe = safe_on(0x55, 8453, &[9], vec![], vec![]);
+        assert!(!safe.has_signing_link(&accounts), "plain and unlinked");
+        safe.bunker = Some(crate::bunker::BunkerState { slot: 0, index: 1 });
+        assert!(safe.has_signing_link(&accounts));
+        assert!(safe.has_signing_link(&[]));
+        // It still has no account links to count or to unlink.
+        assert_eq!(safe.signing_links(&accounts).count(), 0);
     }
 
     // ── repair_sibling_signer_links ─────────────────────────────────────

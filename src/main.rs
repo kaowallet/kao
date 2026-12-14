@@ -4,6 +4,7 @@
 mod aa;
 mod app;
 mod approvals;
+mod bunker;
 mod chain;
 mod cow;
 mod decode;

@@ -23,7 +23,7 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 audit-as-crates-io = true
 
 [[exemptions.ab_glyph]]
-version = "0.2.32"
+version = "0.2.33"
 criteria = "safe-to-deploy"
 
 [[exemptions.ab_glyph_rasterizer]]
@@ -2631,7 +2631,7 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.owned_ttf_parser]]
-version = "0.25.1"
+version = "0.25.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.p256]]

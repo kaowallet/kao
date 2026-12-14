@@ -1367,6 +1367,7 @@ fn descriptor_from(
         guard: md.guard.map(|a| a.into()),
         fallback_handler: md.fallback_handler.map(|a| a.into()),
         module_guard: md.module_guard.map(|a| a.into()),
+        bunker: None,
         linked_signer_indices,
         sibling_chains,
         cached_at,

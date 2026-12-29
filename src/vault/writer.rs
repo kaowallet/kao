@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::wallet::{self, DataKey, SealedTable, SealedWrite};
 
-use super::records::{ConnectionRecord, SignedRecord};
+use super::records::{ConnectionRecord, RecipientRecord, SignedRecord};
 
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -43,6 +43,7 @@ pub(super) enum Payload {
     Connection(Box<ConnectionRecord>),
     /// Already in its on-disk form (the vault's signature rule applied).
     Signed(Box<SignedRecord>),
+    Recipient(RecipientRecord),
 }
 
 pub(super) enum Op {
@@ -58,10 +59,11 @@ pub(super) enum Op {
     Clear(SealedTable),
 }
 
-const TABLES: [SealedTable; 3] = [
+const TABLES: [SealedTable; 4] = [
     SealedTable::WcState,
     SealedTable::WcConnections,
     SealedTable::SignedMessages,
+    SealedTable::SentRecipients,
 ];
 
 fn slot(table: SealedTable) -> usize {
@@ -69,6 +71,7 @@ fn slot(table: SealedTable) -> usize {
         SealedTable::WcState => 0,
         SealedTable::WcConnections => 1,
         SealedTable::SignedMessages => 2,
+        SealedTable::SentRecipients => 3,
     }
 }
 
@@ -76,7 +79,7 @@ fn slot(table: SealedTable) -> usize {
 /// of each row. Applying it as "clear, then rows by id" equals applying the ops one by one.
 #[derive(Default)]
 pub(super) struct Pending {
-    tables: [TableOps; 3],
+    tables: [TableOps; 4],
 }
 
 #[derive(Default)]
@@ -142,6 +145,7 @@ impl Pending {
                     Payload::Bytes(b) => Some(b.clone()),
                     Payload::Connection(r) => encode(&**r),
                     Payload::Signed(r) => encode(&**r),
+                    Payload::Recipient(r) => encode(r),
                 };
                 match plaintext {
                     Some(plaintext) => out.push(SealedWrite::Put {
@@ -183,7 +187,7 @@ impl std::io::Write for ByteCounter {
 pub(super) enum Msg {
     Ops(Vec<Op>),
     /// A keyless epoch's buffer, replayed by `set_key`.
-    Merge(Pending),
+    Merge(Box<Pending>),
     /// Released after the next write attempt (at once when nothing is queued) — tests only; it
     /// makes a pending retry due now, so a test never waits out a backoff.
     #[cfg(test)]
@@ -290,7 +294,7 @@ impl Writer {
                     self.pending.apply(op);
                 }
             }
-            Msg::Merge(buffer) => self.pending.merge(buffer),
+            Msg::Merge(buffer) => self.pending.merge(*buffer),
             #[cfg(test)]
             Msg::Barrier(tx) => {
                 self.barriers.push(tx);

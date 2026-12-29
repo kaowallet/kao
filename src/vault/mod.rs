@@ -1,5 +1,5 @@
-//! The vault: Kao's encrypted, App-owned store of WalletConnect state, connection history and
-//! signed-message history, sealed under the wallet's data key (`wallet::DataKey`).
+//! The vault: Kao's encrypted, App-owned store of WalletConnect state, connection history,
+//! signed-message history and the addresses the user has sent to, sealed under the wallet's data key (`wallet::DataKey`).
 //!
 //! [`Vault`] is a cheap clonable handle over shared state. It holds the data key, the decrypted
 //! history in memory and — per unlocked session, an **epoch** — one writer thread ([`writer`]).
@@ -53,7 +53,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use alloy::primitives::{Bytes, keccak256};
+use alloy::primitives::{Address, Bytes, keccak256};
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
@@ -71,6 +71,8 @@ const MAX_CONNECTIONS: usize = 500;
 const MAX_SIGNED: usize = 500;
 /// …and at most this many payload bytes across them (the newest record always stays).
 const MAX_SIGNED_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Sent-to addresses kept (the most recently added); a dropped one just reads as new again.
+const MAX_RECIPIENTS: usize = 5_000;
 
 /// Records the last unlock couldn't read: rows that failed to decrypt (counted by the store) or to
 /// decode, whether the data key itself was lost ([`KeyStatus::Lost`]: its rows are gone for good)
@@ -108,9 +110,11 @@ struct VaultInner {
     /// Oldest first (ascending id).
     connections: Vec<ConnectionRecord>,
     signed: Vec<SignedRecord>,
+    recipients: Vec<RecipientRecord>,
     unreadable: Unreadable,
     next_connection_id: u64,
     next_signed_id: u64,
+    next_recipient_id: u64,
     revision: u64,
     /// The last wc_state save or clear this process (see `Vault::last_saved_wc_state`).
     #[cfg(test)]
@@ -130,9 +134,11 @@ impl VaultInner {
             loaded_wc_state: None,
             connections: Vec::new(),
             signed: Vec::new(),
+            recipients: Vec::new(),
             unreadable: Unreadable::default(),
             next_connection_id: 1,
             next_signed_id: 1,
+            next_recipient_id: 1,
             revision: 0,
             #[cfg(test)]
             last_saved: None,
@@ -154,9 +160,11 @@ impl VaultInner {
         self.loaded_wc_state = None;
         self.connections.clear();
         self.signed.clear();
+        self.recipients.clear();
         self.unreadable = Unreadable::default();
         self.next_connection_id = 1;
         self.next_signed_id = 1;
+        self.next_recipient_id = 1;
     }
 
     fn is_current(&self, epoch: u64) -> bool {
@@ -279,6 +287,18 @@ impl VaultInner {
             .drain(..drop_n)
             .map(|r| Op::Delete {
                 table: SealedTable::SignedMessages,
+                id: r.id,
+            })
+            .collect()
+    }
+
+    /// Over the cap: drop the oldest.
+    fn prune_recipients(&mut self) -> Vec<Op> {
+        let excess = self.recipients.len().saturating_sub(MAX_RECIPIENTS);
+        self.recipients
+            .drain(..excess)
+            .map(|r| Op::Delete {
+                table: SealedTable::SentRecipients,
                 id: r.id,
             })
             .collect()
@@ -422,6 +442,11 @@ impl Vault {
             });
         let (signed, bad_signed, next_signed_id) =
             decode_rows::<SignedRecord>(&loaded.signed, "signed_messages", |r, id| r.id = id);
+        // An unreadable row isn't reported: its address just reads as new again.
+        let (recipients, _, next_recipient_id) =
+            decode_rows::<RecipientRecord>(&loaded.recipients, "sent_recipients", |r, id| {
+                r.id = id
+            });
         let mut v = self.lock_inner();
         if v.unlocked {
             debug!(
@@ -437,6 +462,7 @@ impl Vault {
         v.loaded_wc_state = loaded.wc_state;
         v.connections = connections.into_iter().map(|(_, r)| r).collect();
         v.signed = signed.into_iter().map(|(_, r)| r).collect();
+        v.recipients = recipients.into_iter().map(|(_, r)| r).collect();
         v.unreadable = Unreadable {
             connections: loaded.connections.dropped + bad_connections,
             signed: loaded.signed.dropped + bad_signed,
@@ -445,10 +471,12 @@ impl Vault {
         };
         v.next_connection_id = next_connection_id;
         v.next_signed_id = next_signed_id;
+        v.next_recipient_id = next_recipient_id;
         v.start_writer();
         // Rows beyond today's caps (an older build kept more) go now.
         let mut prune = v.prune_connections();
         prune.extend(v.prune_signed());
+        prune.extend(v.prune_recipients());
         v.emit(prune);
         v.bump();
         debug!(
@@ -512,7 +540,7 @@ impl Vault {
                 ops = buffered.len(),
                 "vault: replaying the keyless buffer"
             );
-            let _ = w.send(Msg::Merge(buffered));
+            let _ = w.send(Msg::Merge(Box::new(buffered)));
         }
         v.bump();
     }
@@ -581,6 +609,15 @@ impl Vault {
     /// Newest first.
     pub fn signed(&self) -> Vec<SignedRecord> {
         self.lock_inner().signed.iter().rev().cloned().collect()
+    }
+
+    /// Every address sent to, oldest first.
+    pub fn sent_recipients(&self) -> Vec<Address> {
+        self.lock_inner()
+            .recipients
+            .iter()
+            .map(|r| r.address)
+            .collect()
     }
 
     pub fn unreadable(&self) -> Unreadable {
@@ -762,6 +799,31 @@ impl VaultSession {
                 v.emit(ops);
                 v.bump();
             }
+        });
+    }
+
+    /// The user sent to `address`; a no-op for one already recorded.
+    pub fn recipient_sent(&self, address: Address, at: u64) {
+        self.with_current("recipient_sent", |v| {
+            if v.recipients.iter().any(|r| r.address == address) {
+                return;
+            }
+            let id = v.next_recipient_id;
+            v.next_recipient_id = id.saturating_add(1);
+            let rec = RecipientRecord {
+                id,
+                address,
+                first_sent_at: at,
+            };
+            let mut ops = vec![Op::Put {
+                table: SealedTable::SentRecipients,
+                id,
+                payload: Payload::Recipient(rec.clone()),
+            }];
+            v.recipients.push(rec);
+            ops.extend(v.prune_recipients());
+            v.emit(ops);
+            v.bump();
         });
     }
 
@@ -1185,6 +1247,47 @@ mod tests {
         assert!(
             dbg.contains("buffered: 1") && !dbg.contains("SECRET"),
             "{dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_recipients_survive_a_lock_once_each() {
+        let (_dir, path, key) = wallet_file();
+        let v = unlocked_on(&path, &key);
+        let (a, b) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb2));
+        v.session().recipient_sent(a, 10);
+        v.session().recipient_sent(a, 20);
+        assert_eq!(v.sent_recipients(), vec![a]);
+        within(v.lock().finish()).await;
+        assert!(v.sent_recipients().is_empty(), "gone from memory");
+
+        let v = unlocked_on(&path, &key);
+        assert_eq!(v.sent_recipients(), vec![a]);
+        v.session().recipient_sent(b, 30);
+        within(v.lock().finish()).await;
+        let disk = decoded::<RecipientRecord>(&reload(&path).recipients);
+        assert_eq!(
+            disk.iter()
+                .map(|(id, r)| (*id, r.address, r.first_sent_at))
+                .collect::<Vec<_>>(),
+            vec![(1, a, 10), (2, b, 30)]
+        );
+    }
+
+    #[test]
+    fn sent_recipients_over_the_cap_drop_the_oldest() {
+        let v = vault();
+        v.unlock(None, KeyStatus::Ok, SealedLoad::default());
+        let s = v.session();
+        let nth = |i: usize| Address::left_padding_from(&(i as u32 + 1).to_be_bytes());
+        for i in 0..=MAX_RECIPIENTS {
+            s.recipient_sent(nth(i), 1);
+        }
+        let kept = v.sent_recipients();
+        assert_eq!(kept.len(), MAX_RECIPIENTS);
+        assert_eq!(
+            (kept[0], kept[kept.len() - 1]),
+            (nth(1), nth(MAX_RECIPIENTS))
         );
     }
 

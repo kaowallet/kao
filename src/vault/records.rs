@@ -1,5 +1,6 @@
-//! The records Kao keeps in the vault: WalletConnect connection history and signed-message history
-//! (what dapps had signed over WalletConnect, and Kao's own CoW Protocol order signatures).
+//! The records Kao keeps in the vault: WalletConnect connection history, signed-message history
+//! (what dapps had signed over WalletConnect, and Kao's own CoW Protocol order signatures) and the
+//! addresses the user has sent to.
 //!
 //! Plain data. Every struct is `#[serde(default)]` so a field can be added later without a format
 //! break (the vault stores these as `serde_json`, not postcard — see the module doc of
@@ -69,6 +70,20 @@ impl AccountRef {
             Self::Eoa { label, .. } | Self::Safe { label, .. } => label,
         }
     }
+}
+
+// ───────────────────────────── recipients ─────────────────────────────
+
+/// An address the user sent to with Kao, from any of their accounts. One record per address,
+/// written on the first send: it is what makes the next send there not a "first send".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecipientRecord {
+    /// The row id; the vault's row key is authoritative over this field.
+    pub id: u64,
+    pub address: Address,
+    /// Unix seconds.
+    pub first_sent_at: u64,
 }
 
 // ───────────────────────────── connections ─────────────────────────────

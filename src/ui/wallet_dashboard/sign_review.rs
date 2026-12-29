@@ -46,6 +46,7 @@ use crate::ui::kao_widgets::{
     bold, bullet_wave, colored_address, colored_hash_copyable, kao_scrollable_style, modal_wrapper,
     mono, mono_bold, mono_box, primary_button, secondary_button,
 };
+use crate::wallet::RecipientRisk;
 use crate::wallet::tx::{SendPlan, TxQuote};
 use crate::walletconnect::{
     CheckedTyped, DappLabel, GasNote, IgnoredTxFields, MessageShape, SiweCheck, UnconfirmedTx,
@@ -1066,9 +1067,19 @@ pub struct SignReview {
     /// (`eth_sign`) instead, and the review shows what the device will. `None`
     /// everywhere else.
     pub owner_eth_sign: Option<OwnerEthSign>,
+    /// Who a Send review pays, with what to warn about them. `None` for every other flow.
+    pub send_to: Option<SendTo>,
     /// The security key's PIN, for a [`SignAction::UserOp`] review. Empty for
     /// every other review, which never shows the field.
     pub key_pin: crate::trace::SecretInput,
+}
+
+/// The recipient of a Send review. `risk` is judged when the review opens; `address` is recorded
+/// as sent to once the send goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendTo {
+    pub address: Address,
+    pub risk: Option<RecipientRisk>,
 }
 
 /// The `eth_sign` fallback a WalletConnect Safe review offers once an owner's
@@ -1140,6 +1151,7 @@ impl SignReview {
             signing_progress: None,
             armed_at: None,
             owner_eth_sign: None,
+            send_to: None,
             key_pin: "".into(),
         };
         // Coordinator-driven open: every caller assigns this straight into the
@@ -1147,6 +1159,13 @@ impl SignReview {
         // open transition is traced at the one construction site.
         crate::trace::state("sign_review", "phase", "closed", review.phase());
         review
+    }
+
+    /// Paying an address that only looks like one the user knows.
+    pub fn pays_a_lookalike(&self) -> bool {
+        self.send_to
+            .as_ref()
+            .is_some_and(|s| matches!(s.risk, Some(RecipientRisk::Lookalike { .. })))
     }
 
     /// Whether Confirm needs the security key's PIN typed first.
@@ -1255,6 +1274,16 @@ pub fn view<'a>(t: KaoTheme, review: &'a SignReview, progress: f32) -> Element<'
         body = body.push(text(sub).size(12).color(t.sub).font(mono()));
     }
     body = body.push(Space::new().height(16));
+
+    // Above everything else: who is paid is the one thing no simulation can vouch for.
+    if let Some(SendTo {
+        address,
+        risk: Some(risk),
+    }) = &review.send_to
+    {
+        body = body.push(super::send::recipient_warning(t, *address, risk));
+        body = body.push(Space::new().height(12));
+    }
 
     // ── Reviewed steps: the EIP-712 order (if any) then the decoded raw-tx legs ──
     // Spacing preserves the original layout: 12px after a typed-data step, 10px

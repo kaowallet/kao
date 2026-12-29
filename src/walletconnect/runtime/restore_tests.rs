@@ -98,6 +98,7 @@ fn unlock(vault: &Vault, saved: &Saved) {
             wc_state: saved.wc_state.clone(),
             connections: rows(&saved.connections, |r| r.id),
             signed: rows(&saved.signed, |r| r.id),
+            ..Default::default()
         },
     );
 }

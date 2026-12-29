@@ -2720,6 +2720,7 @@ impl WalletScreen {
             seq,
             action,
         ));
+        self.set_review_recipient(recipient);
         let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
         spawn_send_prepare(self.network.clone(), seq, seed, local_names)
     }
@@ -2750,7 +2751,7 @@ impl WalletScreen {
             .map(|s| s.to_string())
             .or(resolved_name);
         let (to, value, data) = plan.tx_target();
-        self.open_user_op_review_for(
+        let task = self.open_user_op_review_for(
             plan.chain,
             plan.from,
             vec![crate::aa::erc7579::Call { to, value, data }],
@@ -2761,7 +2762,9 @@ impl WalletScreen {
             )),
             None,
             sign_review::UserOpOrigin::Send,
-        )
+        );
+        self.set_review_recipient(recipient);
+        task
     }
 
     /// Open the review of `calls` made by the active security-key account as
@@ -3147,6 +3150,7 @@ impl WalletScreen {
             seq,
             action,
         ));
+        self.set_review_recipient(recipient);
         spawn_safe_send_prepare(self.network.clone(), seq, req, seed)
     }
 
@@ -6446,6 +6450,17 @@ impl WalletScreen {
                     self.install_reclaimed_signer(s);
                 }
                 self.order_op_in_flight = false;
+                if result.is_ok()
+                    && matches!(
+                        tag,
+                        SignTag::Send
+                            | SignTag::UserOp
+                            | SignTag::SafeSendExecute
+                            | SignTag::SafeSendPropose
+                    )
+                {
+                    self.remember_recipient();
+                }
 
                 match tag {
                     SignTag::UserOp => {
@@ -7412,7 +7427,13 @@ impl WalletScreen {
                                 _ => None,
                             })
                         {
-                            review.confirm_label = Some(label);
+                            // A disabled label says what's missing; leave it.
+                            review.confirm_label =
+                                Some(if !disabled && review.pays_a_lookalike() {
+                                    "Sign anyway ⚠".to_string()
+                                } else {
+                                    label
+                                });
                             review.confirm_disabled = disabled;
                             if let sign_review::SignAction::Send { quote: aq, .. } =
                                 &mut review.action
@@ -7420,6 +7441,7 @@ impl WalletScreen {
                                 *aq = Some(quote);
                             }
                         }
+                        let lookalike = review.pays_a_lookalike();
                         // A smart account's operation: pin the very operation the
                         // card was drawn from. A shortfall blocks Confirm, since
                         // the bundler would refuse it after the PIN and the touch.
@@ -7429,7 +7451,12 @@ impl WalletScreen {
                         }) && let sign_review::SignAction::UserOp { prepared, .. } =
                             &mut review.action
                         {
-                            review.confirm_label = Some("Sign & send".to_string());
+                            let label = if lookalike {
+                                "Sign anyway ⚠"
+                            } else {
+                                "Sign & send"
+                            };
+                            review.confirm_label = Some(label.to_string());
                             review.confirm_disabled = pinned.shortfall().is_some();
                             *prepared = Some(pinned);
                             focus_pin = true;
@@ -7449,6 +7476,7 @@ impl WalletScreen {
                             _ => None,
                         });
                         if let Some((nonce, hash, soften, title)) = safe_info {
+                            let soften = soften || review.pays_a_lookalike();
                             // The reviewed amount may have been re-derived from a
                             // verified read after the pending title was set, so
                             // keep the header in sync with the body.
@@ -9089,7 +9117,8 @@ impl WalletScreen {
                 } else {
                     self.recipient_picker(Some(self.active_index), None)
                 };
-                p.view(t, &self.portfolio, picker, self.chrome.progress())
+                let risk = p.recipient().and_then(|to| self.recipient_risk(to));
+                p.view(t, &self.portfolio, picker, self.chrome.progress(), risk)
                     .map(Message::Send)
             }
             Modal::Receive(p) => p.view(t, self.chrome.progress()).map(Message::Receive),
@@ -9193,6 +9222,39 @@ impl WalletScreen {
                 exclude_account,
                 exclude_safe,
             ),
+        }
+    }
+
+    /// What to warn about before sending to `to`. Judged against everything the user knows, the
+    /// active account included (a lookalike of one's own address is the commonest poison).
+    fn recipient_risk(&self, to: Address) -> Option<crate::wallet::RecipientRisk> {
+        let sent = self
+            .wc_vault()
+            .map(|v| v.sent_recipients())
+            .unwrap_or_default();
+        let empty = ContactsBook::new();
+        let guard = self.contacts.read().ok();
+        let contacts = guard.as_deref().unwrap_or(&empty);
+        crate::wallet::KnownRecipients::new(&self.accounts, &self.safes, contacts, sent).assess(to)
+    }
+
+    /// Put the recipient, and any warning about them, on the Send review just opened.
+    fn set_review_recipient(&mut self, address: Address) {
+        let risk = self.recipient_risk(address);
+        if let Some(r) = self.sign_review.as_mut() {
+            r.send_to = Some(sign_review::SendTo { address, risk });
+        }
+    }
+
+    /// The send under review went through (or, from a Safe, was proposed): its recipient is no
+    /// longer new. Reads the review, so it runs before the result handler closes it.
+    fn remember_recipient(&self) {
+        if let Some(to) = self.sign_review.as_ref().and_then(|r| r.send_to.as_ref())
+            && let Some(vault) = self.wc_vault()
+        {
+            vault
+                .session()
+                .recipient_sent(to.address, crate::walletconnect::now_secs());
         }
     }
 
@@ -23916,6 +23978,70 @@ mod tests {
             s.settings_pane.name(),
             "Root",
             "coming back must land on the Settings root, not the abandoned category",
+        );
+    }
+
+    /// First send warns; once it goes through the address is known, and an address imitating it
+    /// is called out, on the review too. A failed send teaches nothing.
+    #[test]
+    fn a_send_warns_about_new_and_lookalike_recipients() {
+        use crate::wallet::RecipientRisk;
+        let real = alloy::primitives::address!("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+        let poison = alloy::primitives::address!("0xd8da000000000000000000000000000000006045");
+        let vault = crate::vault::Vault::with_store_path(std::path::PathBuf::from(
+            "/nonexistent/kao-dashboard-test.redb",
+        ));
+        vault.unlock(
+            None,
+            crate::wallet::KeyStatus::Ok,
+            crate::wallet::SealedLoad::default(),
+        );
+        let mut s = screen_with_key();
+        let _ = s.set_wc_slot(crate::walletconnect::runtime::WcSlot::with_vault(
+            vault.clone(),
+        ));
+        s.portfolio = vec![token("ETH", Chain::Mainnet)];
+        let from = s.address;
+        let open = |s: &mut WalletScreen, recipient: Address| {
+            s.sign_review = None;
+            let plan = SendPlan {
+                from,
+                recipient,
+                token: crate::wallet::tx::SendToken::Native,
+                amount_units: U256::from(1),
+                chain: Chain::Mainnet.into(),
+            };
+            let _ = s.open_send_review(plan, "1".into(), 0, None);
+            s.sign_review.as_ref().unwrap().send_to.clone().unwrap()
+        };
+        let finish = |s: &mut WalletScreen, result| {
+            let _ = s.update(Message::Signed {
+                tag: SignTag::Send,
+                signer: None,
+                result,
+            });
+        };
+
+        assert_eq!(open(&mut s, real).risk, Some(RecipientRisk::FirstSend));
+        finish(&mut s, Err("declined".into()));
+        assert!(vault.sent_recipients().is_empty(), "nothing was sent");
+        finish(&mut s, Ok(SignOutcome::Tx(Default::default())));
+        assert_eq!(vault.sent_recipients(), vec![real]);
+
+        assert_eq!(open(&mut s, real).risk, None);
+        assert!(matches!(
+            open(&mut s, poison).risk,
+            Some(RecipientRisk::Lookalike { known, .. }) if known == real
+        ));
+        let review = s.sign_review.as_ref().unwrap();
+        assert!(review.pays_a_lookalike());
+        let t = KaoTheme::for_kind(crate::ui::kao_theme::ThemeKind::Void);
+        let texts = test_support::texts(sign_review::view(t, review, 1.0));
+        assert!(
+            texts
+                .iter()
+                .any(|s| s == "⚠ This looks like an address you know, but it isn't"),
+            "{texts:?}"
         );
     }
 

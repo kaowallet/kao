@@ -4,10 +4,10 @@
 //! A swap on CoW is an EIP-712-signed *intent* (the [`order::Order`]), not a
 //! transaction: the user signs an order off-chain, it's POSTed to CoW's
 //! orderbook ([`api`]), and solvers settle it on-chain through the
-//! GPv2Settlement contract. Selling an ERC-20 first needs a one-time approval
-//! to the [`VAULT_RELAYER`] ([`onchain`]); selling native ETH goes through the
-//! [`ethflow`] contract instead (an on-chain `createOrder` with the ETH as
-//! `msg.value`).
+//! GPv2Settlement contract. Selling an ERC-20 first needs an approval of
+//! the sell amount to the [`VAULT_RELAYER`] ([`onchain`]); selling native ETH
+//! goes through the [`ethflow`] contract instead (an on-chain `createOrder`
+//! with the ETH as `msg.value`).
 //!
 //! ## Privacy posture
 //!

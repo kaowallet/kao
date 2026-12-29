@@ -63,27 +63,6 @@ pub fn approve_calldata(amount: U256) -> Bytes {
     )
 }
 
-/// Sign and broadcast `approve(vaultRelayer, amount)` on `token`. Callers
-/// typically pass `U256::MAX` for a one-time unlimited approval so repeat swaps
-/// of the same token skip this step.
-pub async fn approve_relayer(
-    provider: &RootProvider<Ethereum>,
-    signer: &KaoSigner,
-    chain: Chain,
-    token: Address,
-    amount: U256,
-) -> Result<TxHash, String> {
-    send_contract_call(
-        provider,
-        signer,
-        chain,
-        token,
-        U256::ZERO,
-        approve_calldata(amount),
-    )
-    .await
-}
-
 /// Build, sign, and broadcast an arbitrary contract call from the active
 /// account. A thin shim over the unified [`crate::sign::broadcast::broadcast`]
 /// primitive: it estimates gas/fees/nonce fresh ([`Fees::Estimate`]), pre-flights

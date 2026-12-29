@@ -84,8 +84,9 @@ pub fn invalidate_calldata(uid: &[u8]) -> Bytes {
 }
 
 /// The approvals of the vault relayer (calldata for the sell token) an order of `needed` takes
-/// on top of `allowance`: none when it already covers it; otherwise an unlimited one, behind a
-/// reset to zero when some allowance is left (USDT refuses to change a non-zero allowance).
+/// on top of `allowance`: none when it already covers it; otherwise one for exactly `needed`,
+/// never unlimited, behind a reset to zero when some allowance is left (USDT refuses to change a
+/// non-zero allowance).
 pub fn approvals(allowance: U256, needed: U256) -> Vec<Bytes> {
     if allowance >= needed {
         return Vec::new();
@@ -94,7 +95,7 @@ pub fn approvals(allowance: U256, needed: U256) -> Vec<Bytes> {
     if !allowance.is_zero() {
         out.push(super::onchain::approve_calldata(U256::ZERO));
     }
-    out.push(super::onchain::approve_calldata(U256::MAX));
+    out.push(super::onchain::approve_calldata(needed));
     out
 }
 
@@ -205,13 +206,13 @@ mod tests {
         assert!(approvals(need, need).is_empty());
         assert_eq!(
             approvals(U256::ZERO, need),
-            vec![crate::cow::onchain::approve_calldata(U256::MAX)]
+            vec![crate::cow::onchain::approve_calldata(need)]
         );
         assert_eq!(
             approvals(U256::from(1u64), need),
             vec![
                 crate::cow::onchain::approve_calldata(U256::ZERO),
-                crate::cow::onchain::approve_calldata(U256::MAX)
+                crate::cow::onchain::approve_calldata(need)
             ]
         );
     }

@@ -12266,8 +12266,14 @@ fn spawn_cow_prepare(
                         };
                     let allowance =
                         cow::onchain::read_allowance(&provider, draft.sell_token, user).await?;
-                    if allowance < full_sell {
-                        let calldata = cow::onchain::approve_calldata(U256::MAX);
+                    let approvals = cow::presign::approvals(allowance, full_sell);
+                    let last = approvals.len().saturating_sub(1);
+                    for (i, calldata) in approvals.into_iter().enumerate() {
+                        let title = if i < last {
+                            format!("Reset {} allowance for CoW to zero", draft.sell_symbol)
+                        } else {
+                            format!("Approve {} for CoW (vault relayer)", draft.sell_symbol)
+                        };
                         let decoded = crate::decode::clear_sign::decode_transaction(
                             network.as_ref(),
                             chain,
@@ -12275,11 +12281,11 @@ fn spawn_cow_prepare(
                             draft.sell_token,
                             calldata.clone(),
                             U256::ZERO,
-                            local_names,
+                            local_names.clone(),
                         )
                         .await;
                         steps.push(sign_review::SignStep::RawTx(sign_review::ReviewLeg {
-                            title: format!("Approve {} for CoW (vault relayer)", draft.sell_symbol),
+                            title,
                             to: draft.sell_token,
                             value: U256::ZERO,
                             net: chain.into(),
@@ -12370,7 +12376,7 @@ fn spawn_cow_prepare(
                 let allowance =
                     cow::onchain::read_allowance(&provider, draft.sell_token, safe).await?;
                 if allowance < full_sell {
-                    let calldata = cow::onchain::approve_calldata(U256::MAX);
+                    let calldata = cow::onchain::approve_calldata(full_sell);
                     let nonce = current_safe_nonce(network.as_ref(), safe, ctx.chain).await?;
                     let tx = build_safe_tx_with_nonce(
                         SafeTxInput {
@@ -14488,22 +14494,31 @@ async fn cow_place_order(
             needs_approve = allowance < full_sell,
             "cow: erc20 allowance check",
         );
-        let needs_approve = allowance < full_sell;
-        if needs_approve {
-            // revm preflight the approve — catches e.g. USDT, which reverts on a
-            // non-zero→non-zero approve, before we spend gas on it.
-            cow_preflight_sim(
-                network,
+        let approvals = cow::presign::approvals(allowance, full_sell);
+        let needs_approve = !approvals.is_empty();
+        for (i, calldata) in approvals.into_iter().enumerate() {
+            // revm preflight before we spend gas. Only the first: an approve that follows a
+            // reset depends on it, and the simulated state may still lag the reset's block.
+            if i == 0 {
+                cow_preflight_sim(
+                    network,
+                    chain,
+                    user,
+                    draft.sell_token,
+                    U256::ZERO,
+                    calldata.clone(),
+                )
+                .await?;
+            }
+            let hash = cow::onchain::send_contract_call(
+                provider,
+                signer,
                 chain,
-                user,
                 draft.sell_token,
                 U256::ZERO,
-                cow::onchain::approve_calldata(U256::MAX),
+                calldata,
             )
             .await?;
-            let hash =
-                cow::onchain::approve_relayer(provider, signer, chain, draft.sell_token, U256::MAX)
-                    .await?;
             cow::onchain::wait_for_receipt(provider, hash, 40).await?;
         }
         let order = cow::order::build_sell_order(
@@ -15226,7 +15241,7 @@ async fn cow_place_order_safe(
             SafeTxInput {
                 to: draft.sell_token,
                 value: U256::ZERO,
-                data: cow::onchain::approve_calldata(U256::MAX),
+                data: cow::onchain::approve_calldata(full_sell),
                 operation: Operation::Call,
             },
             pin.exec_nonce,

@@ -14,8 +14,8 @@
 //!     be silently moved between rows.
 //! - `keys` table (`&str -> &[u8]`): one row, `data` — the wallet's data key
 //!   ([`DataKey`]), sealed under the master key (AAD `b"keys:data"`).
-//! - `wc_state`, `wc_connections`, `signed_messages` (`u64 -> &[u8]`): the
-//!   sealed tables ([`SealedTable`]), encrypted under the data key — not the
+//! - `wc_state`, `wc_connections`, `signed_messages`, `sent_recipients`
+//!   (`u64 -> &[u8]`): the sealed tables ([`SealedTable`]), encrypted under the data key — not the
 //!   master key — so the vault writes them without an Argon2 pass per write.
 //!   AAD `b"<table>:" || id.to_le_bytes()`.
 //!
@@ -81,6 +81,7 @@ const KEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("keys");
 const WC_STATE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("wc_state");
 const WC_CONNECTIONS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("wc_connections");
 const SIGNED_MESSAGES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("signed_messages");
+const SENT_RECIPIENTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("sent_recipients");
 
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -667,6 +668,7 @@ pub struct SealedLoad {
     pub wc_state: Option<Zeroizing<Vec<u8>>>,
     pub connections: SealedRows,
     pub signed: SealedRows,
+    pub recipients: SealedRows,
 }
 
 impl std::fmt::Debug for SealedLoad {
@@ -675,6 +677,7 @@ impl std::fmt::Debug for SealedLoad {
             .field("wc_state_bytes", &self.wc_state.as_ref().map(|b| b.len()))
             .field("connections", &self.connections)
             .field("signed", &self.signed)
+            .field("recipients", &self.recipients)
             .finish()
     }
 }
@@ -704,19 +707,27 @@ pub enum SealedTable {
     WcConnections,
     /// "signed_messages"
     SignedMessages,
+    /// "sent_recipients"
+    SentRecipients,
 }
 
 /// The one row of the `wc_state` table; unlock reads only this id.
 pub(crate) const WC_STATE_ID: u64 = 0;
 
 impl SealedTable {
-    const ALL: [Self; 3] = [Self::WcState, Self::WcConnections, Self::SignedMessages];
+    const ALL: [Self; 4] = [
+        Self::WcState,
+        Self::WcConnections,
+        Self::SignedMessages,
+        Self::SentRecipients,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::WcState => "wc_state",
             Self::WcConnections => "wc_connections",
             Self::SignedMessages => "signed_messages",
+            Self::SentRecipients => "sent_recipients",
         }
     }
 
@@ -725,6 +736,7 @@ impl SealedTable {
             Self::WcState => WC_STATE_TABLE,
             Self::WcConnections => WC_CONNECTIONS_TABLE,
             Self::SignedMessages => SIGNED_MESSAGES_TABLE,
+            Self::SentRecipients => SENT_RECIPIENTS_TABLE,
         }
     }
 
@@ -850,7 +862,7 @@ fn delete_table(txn: &WriteTransaction, table: SealedTable) -> Result<bool, Wall
 // ── Reset of the sealed tables ──────────────────────────────────────────────
 
 /// Explicit recovery for a wallet whose sealed tables can't be read ([`KeyStatus::Unavailable`]):
-/// verifies the passphrase, mints a fresh data key, deletes the three sealed tables and stores
+/// verifies the passphrase, mints a fresh data key, deletes the sealed tables and stores
 /// the key ([`replace_data_key`]: a table that won't delete, or a `keys` table that won't take
 /// the key, is moved aside) — in write transactions of its own, never bundled with a descriptor
 /// save. The origin is always [`KeyOrigin::Minted`] (every row id is free), which the session's
@@ -964,6 +976,7 @@ fn read_sealed(txn: &ReadTransaction, key: &DataKey) -> Result<SealedLoad, Walle
         wc_state: read_wc_state(txn, key)?,
         connections: read_sealed_rows(txn, SealedTable::WcConnections, key)?,
         signed: read_sealed_rows(txn, SealedTable::SignedMessages, key)?,
+        recipients: read_sealed_rows(txn, SealedTable::SentRecipients, key)?,
     })
 }
 
@@ -3675,6 +3688,7 @@ mod tests {
             sealed.wc_state.is_none()
                 && sealed.connections.rows.is_empty()
                 && sealed.signed.rows.is_empty()
+                && sealed.recipients.rows.is_empty()
                 && sealed.connections.dropped + sealed.signed.dropped == 0,
             "{why}: {sealed:?}"
         );
@@ -3705,6 +3719,7 @@ mod tests {
                 put(WcState, WC_STATE_ID, b"state"),
                 put(WcConnections, 1, b"c1"),
                 put(SignedMessages, 1, b"s1"),
+                put(SentRecipients, 1, b"r1"),
             ];
             write_sealed_at(&path, rows, &key).unwrap();
             mistype_table(&path, broken.name());
@@ -3766,6 +3781,7 @@ mod tests {
             put(SignedMessages, 1, b"s1"),
             put(SignedMessages, 2, b"s2"),
             put(SignedMessages, 3, b"s3"),
+            put(SentRecipients, 1, b"r1"),
         ];
         write_sealed_at(path, rows, key).unwrap();
     }
@@ -4494,7 +4510,7 @@ mod tests {
                 rows: vec![(1, Zeroizing::new(secret.clone()))],
                 dropped: 2,
             },
-            signed: SealedRows::default(),
+            ..Default::default()
         };
         let unlocked = Unlocked {
             descriptor: one_account(),

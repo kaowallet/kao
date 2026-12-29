@@ -83,7 +83,8 @@ pub(super) const RESET_LABEL: &str = "Reset saved history and connections…";
 pub(super) const RESET_CONFIRM: &str = "Delete the saved history and connections Kao can't read?";
 pub(super) const RESET_CONFIRM_DETAIL: &str = "The signed messages, connection history and \
      WalletConnect connections saved in your wallet file are deleted, and the dapps of those \
-     connections aren't told. Your accounts, Safes and contacts stay. Kao can't undo this. From \
+     connections aren't told. The list of addresses you've sent to goes too, so Kao warns about a \
+     first send to each again. Your accounts, Safes and contacts stay. Kao can't undo this. From \
      then on, Kao saves new history and connections again.";
 
 #[derive(Debug, Clone)]

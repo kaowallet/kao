@@ -27,10 +27,10 @@ use crate::portfolio::LiveToken;
 use crate::safe::tx::{Operation, SafeTxInput};
 use crate::ui::kao_theme::{KaoTheme, with_alpha};
 use crate::ui::kao_widgets::{
-    CopyKick, avatar, black, bold, colored_address, colored_hash_copyable, ghost_button, hint_pill,
-    hover_tint, kao_fit, kao_fit_size, kao_scrollable_style, kao_text, kaomoji_for_account,
-    kaomoji_for_index, modal_wrapper, mono, mono_black, mono_bold, primary_button,
-    secondary_button, text_input_style, token_avatar, vspace,
+    CopyKick, avatar, black, bold, caution_color, colored_address, colored_hash_copyable,
+    ghost_button, hint_pill, hover_tint, kao_fit, kao_fit_size, kao_scrollable_style, kao_text,
+    kaomoji_for_account, kaomoji_for_index, modal_wrapper, mono, mono_black, mono_bold,
+    primary_button, secondary_button, text_input_style, token_avatar, vspace,
 };
 use crate::ui::wallet_dashboard::function_panel;
 use crate::ui::wallet_dashboard::sim_view;
@@ -40,7 +40,8 @@ use crate::wallet::tx::{
     SendPlan, SendToken, TxQuote, erc20_transfer_calldata, parse_amount_units,
 };
 use crate::wallet::{
-    AccountDescriptor, ContactsBook, SafeDescriptor, SafeTrust, account_address, short_address,
+    AccountDescriptor, ContactsBook, RecipientRisk, SafeDescriptor, SafeTrust, account_address,
+    recipients, short_address,
 };
 
 // ── Picker types ────────────────────────────────────────────────────────────
@@ -461,6 +462,10 @@ impl SendPane {
             Resolution::Resolved { name, .. } => Some(name.clone()),
             _ => None,
         }
+    }
+    /// The address the current input stands for, once it stands for one.
+    pub fn recipient(&self) -> Option<Address> {
+        self.resolution.recipient()
     }
     pub fn apply_max(&mut self, amount_str: String) {
         self.amount = amount_str;
@@ -889,6 +894,8 @@ impl SendPane {
         portfolio: &'a [LiveToken],
         contacts: ContactsView,
         progress: f32,
+        // What to warn about the current recipient (`KnownRecipients::assess`).
+        risk: Option<RecipientRisk>,
     ) -> Element<'a, Message> {
         // Safe pre-flight guards
         if let SendMode::Safe(s) = &self.mode {
@@ -968,6 +975,7 @@ impl SendPane {
                         contacts.entries,
                         recipient_name.clone(),
                         recipient_in_book,
+                        risk,
                     ),
                     1 => self.step_amount(t, portfolio, recipient_name.clone()),
                     _ => self.step_success_eoa(t, portfolio, recipient_name),
@@ -1023,7 +1031,7 @@ impl SendPane {
                 // which stacks over this pane; the pane hosts recipient (0),
                 // amount (1), and the success screen (3).
                 let body: Element<'_, Message> = match self.step {
-                    0 => self.view_recipient_safe(t, contacts.entries, recipient_in_book),
+                    0 => self.view_recipient_safe(t, contacts.entries, recipient_in_book, risk),
                     1 => self.step_amount(t, portfolio, recipient_name.clone()),
                     _ => self.view_success_safe(t, recipient_name, portfolio),
                 };
@@ -1063,6 +1071,7 @@ impl SendPane {
         snapshot: Vec<PickerEntry>,
         recipient_name: Option<String>,
         recipient_in_book: bool,
+        risk: Option<RecipientRisk>,
     ) -> Element<'a, Message> {
         // Safe adds a summary card at top
         let safe_card: Element<'_, Message> = match &self.mode {
@@ -1239,14 +1248,25 @@ impl SendPane {
             .into(),
         };
 
+        let is_lookalike = matches!(risk, Some(RecipientRisk::Lookalike { .. }));
         let save_cta: Element<'_, Message> = match &self.resolution {
-            Resolution::Address(_) | Resolution::Resolved { .. } if !recipient_in_book => {
+            // Not for a lookalike: saving it is the mistake the warning is about.
+            Resolution::Address(_) | Resolution::Resolved { .. }
+                if !recipient_in_book && !is_lookalike =>
+            {
                 container(
                     secondary_button(t, "+ Save as contact")
                         .on_press(Message::SaveAsContactClicked),
                 )
                 .padding(Padding::from([6, 0]))
                 .into()
+            }
+            _ => Space::new().height(0).into(),
+        };
+
+        let warning: Element<'_, Message> = match (self.recipient(), &risk) {
+            (Some(to), Some(risk)) => {
+                column![Space::new().height(6), recipient_warning(t, to, risk)].into()
             }
             _ => Space::new().height(0).into(),
         };
@@ -1266,19 +1286,21 @@ impl SendPane {
                 col = col.push(picker_row(t, entry, &self.to));
             }
             scrollable(col)
-                .height(Length::Fixed(168.0))
+                // The warning takes the room the list gives up, so Continue stays on screen.
+                .height(Length::Fixed(if risk.is_some() { 96.0 } else { 168.0 }))
                 .width(Length::Fill)
                 .style(move |_, status| kao_scrollable_style(t, status))
                 .into()
         };
 
         let can_continue = self.can_continue_recipient();
-        let continue_btn =
-            primary_button(t, "Continue →", can_continue).on_press_maybe(if can_continue {
-                Some(Message::Step(1))
-            } else {
-                None
-            });
+        let continue_label = if can_continue && is_lookalike {
+            "Continue anyway ⚠"
+        } else {
+            "Continue →"
+        };
+        let continue_btn = primary_button(t, continue_label, can_continue)
+            .on_press_maybe(can_continue.then_some(Message::Step(1)));
 
         column![
             safe_card,
@@ -1286,6 +1308,7 @@ impl SendPane {
             Space::new().height(6),
             input,
             parse_hint,
+            warning,
             save_cta,
             Space::new().height(12),
             recent_label,
@@ -1304,8 +1327,9 @@ impl SendPane {
         t: KaoTheme,
         snapshot: Vec<PickerEntry>,
         recipient_in_book: bool,
+        risk: Option<RecipientRisk>,
     ) -> Element<'a, Message> {
-        let inner = self.step_recipient(t, snapshot, None, recipient_in_book);
+        let inner = self.step_recipient(t, snapshot, None, recipient_in_book, risk);
         let body = column![
             safe_step_header(t, 0),
             safe_progress_bar(t, 0),
@@ -2774,6 +2798,87 @@ fn banner<'a>(t: KaoTheme, title: &'a str, body: String) -> Element<'a, Message>
     .into()
 }
 
+/// The warning for sending to `to`, shown on the recipient step and again on the review. A
+/// lookalike puts both addresses one above the other with the part that differs picked out: the
+/// ends, which are all a shortened address shows, are exactly what matches.
+pub(crate) fn recipient_warning<'a, M: 'a>(
+    t: KaoTheme,
+    to: Address,
+    risk: &RecipientRisk,
+) -> Element<'a, M> {
+    let (tone, content) = match risk {
+        RecipientRisk::FirstSend => (
+            caution_color(),
+            column![
+                text("⚠ First time sending to this address")
+                    .size(12)
+                    .color(t.text)
+                    .font(bold()),
+                text(
+                    "Kao has no record of a send to it. Check the whole address with the \
+                     recipient: a transfer can't be undone.",
+                )
+                .size(11)
+                .color(t.sub),
+            ],
+        ),
+        RecipientRisk::Lookalike { known, name } => {
+            let known_label = match name {
+                Some(name) => format!("{name}:"),
+                None => "The address you sent to before:".to_string(),
+            };
+            (
+                t.down,
+                column![
+                    text("⚠ This looks like an address you know, but it isn't")
+                        .size(12)
+                        .color(t.down)
+                        .font(bold()),
+                    text(
+                        "Scammers plant lookalike addresses in your history, hoping you copy \
+                         one. Compare every character.",
+                    )
+                    .size(11)
+                    .color(t.text),
+                    text("You're sending to:").size(11).color(t.sub),
+                    diff_address(t, to, *known),
+                    text(known_label).size(11).color(t.sub),
+                    diff_address(t, *known, to),
+                ],
+            )
+        }
+    };
+    container(content.spacing(3))
+        .padding(Padding::from([10, 12]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(with_alpha(tone, 0.08))),
+            border: Border {
+                color: with_alpha(tone, 0.45),
+                width: 1.0,
+                radius: Radius::from(10),
+            },
+            text_color: Some(t.text),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// `addr` in full, with everything between the ends it shares with `other` highlighted.
+fn diff_address<'a, M: 'a>(t: KaoTheme, addr: Address, other: Address) -> Element<'a, M> {
+    let (head, tail) = recipients::shared_ends(addr, other);
+    let hex = addr.to_checksum(None);
+    // ASCII, so characters are bytes; `get` keeps a surprise from panicking the window.
+    let (a, b) = (2 + head, hex.len().saturating_sub(tail));
+    let part = |r: std::ops::Range<usize>| hex.get(r).unwrap_or_default().to_string();
+    row![
+        text(part(0..a)).size(11).color(t.sub).font(mono()),
+        text(part(a..b)).size(11).color(t.down).font(mono_bold()),
+        text(part(b..hex.len())).size(11).color(t.sub).font(mono()),
+    ]
+    .into()
+}
+
 fn preflight_banner<'a>(
     t: KaoTheme,
     threshold: u32,
@@ -3618,8 +3723,13 @@ mod tests {
         let _ = pane.update(Message::SetTo("definitely not an address".into()));
 
         let portfolio = test_portfolio();
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
 
         assert!(
             ui.find("Not a valid 0x… address or name").is_ok(),
@@ -3652,8 +3762,13 @@ mod tests {
         let _ = pane.update(Message::SetTo(format!("{recipient:#x}")));
 
         let portfolio = test_portfolio();
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
 
         assert!(
             ui.find("✓ valid address").is_ok(),
@@ -3685,6 +3800,7 @@ mod tests {
             &portfolio,
             recipient_contacts(&book),
             1.0,
+            None,
         ));
 
         assert!(
@@ -3695,6 +3811,40 @@ mod tests {
             ui.find("+ Save as contact").is_err(),
             "an already-saved contact must not offer the save CTA",
         );
+    }
+
+    #[test]
+    fn recipient_step_shows_the_warning_and_never_blocks() {
+        let to = alloy::primitives::address!("0xd8da000000000000000000000000000000006045");
+        let known = alloy::primitives::address!("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+        let mut pane = SendPane::new_eoa(Address::repeat_byte(0xAB));
+        let _ = pane.update(Message::SetTo(format!("{to:#x}")));
+        let portfolio = test_portfolio();
+        let view = |risk| pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0, risk);
+
+        let mut ui = iced_test::simulator(view(Some(RecipientRisk::FirstSend)));
+        assert!(ui.find("⚠ First time sending to this address").is_ok());
+        assert!(ui.find("Continue →").is_ok());
+
+        let mut ui = iced_test::simulator(view(Some(RecipientRisk::Lookalike {
+            known,
+            name: Some("alice".into()),
+        })));
+        assert!(
+            ui.find("⚠ This looks like an address you know, but it isn't")
+                .is_ok()
+        );
+        assert!(ui.find("alice:").is_ok());
+        assert!(ui.find("+ Save as contact").is_err());
+        assert!(
+            ui.find("6BF26964aF9D7eEd9e03E53415D37aA9").is_ok(),
+            "the differing middle of the known address is picked out",
+        );
+        ui.click("Continue anyway ⚠").expect("still offered");
+        assert!(ui.into_messages().any(|m| matches!(m, Message::Step(1))));
+
+        let mut ui = iced_test::simulator(view(None));
+        assert!(ui.find("⚠ First time sending to this address").is_err());
     }
 
     #[test]
@@ -3710,6 +3860,7 @@ mod tests {
             &portfolio,
             recipient_contacts(&book),
             1.0,
+            None,
         ));
 
         ui.click("alice").expect("recipient picker row is rendered");
@@ -3758,6 +3909,7 @@ mod tests {
                 &portfolio,
                 ContactsView::default(),
                 1.0,
+                None,
             ));
             ui.click("Review →").expect("Review button is rendered");
             ui.into_messages().collect::<Vec<_>>()
@@ -3778,6 +3930,7 @@ mod tests {
                 &portfolio,
                 ContactsView::default(),
                 1.0,
+                None,
             ));
             assert!(
                 ui.find("Amount must be > 0").is_ok(),
@@ -3798,6 +3951,7 @@ mod tests {
                 &portfolio,
                 ContactsView::default(),
                 1.0,
+                None,
             ));
             assert!(
                 ui.find("Not a valid amount").is_ok(),
@@ -3818,6 +3972,7 @@ mod tests {
                 &portfolio,
                 ContactsView::default(),
                 1.0,
+                None,
             ));
             assert!(
                 ui.find("Exceeds balance (1.0 ETH)").is_ok(),
@@ -3879,8 +4034,13 @@ mod tests {
         assert_eq!(eoa.token_idx(), 1);
         assert_eq!(eoa.amount_str(), "1.5");
 
-        let mut ui =
-            iced_test::simulator(eoa.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(eoa.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
         assert!(
             ui.find("Exceeds balance (1.0 USDC)").is_ok(),
             "the carried amount must be revalidated against USDC's balance",
@@ -3904,8 +4064,13 @@ mod tests {
         let _ = pane.update(Message::Step(1));
         let _ = pane.update(Message::SetAmount("2".into()));
 
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
         ui.click("Max").expect("Max button is rendered");
         let messages: Vec<_> = ui.into_messages().collect();
         assert_eq!(
@@ -3926,8 +4091,13 @@ mod tests {
             "Max should offer the whole held balance",
         );
 
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
         assert!(
             ui.find("Exceeds balance").is_err(),
             "the max amount must not be reported as over balance",
@@ -3967,8 +4137,13 @@ mod tests {
         let _ = pane.update(Message::AdvanceToDone);
         assert_eq!(pane.step, 4);
 
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
         assert!(ui.find("Sent!").is_ok());
         assert!(ui.find("✓ Confirmed").is_ok());
         assert!(ui.find("Send another").is_ok());
@@ -3984,8 +4159,13 @@ mod tests {
         assert!(matches!(outcome, Some(Outcome::Closed)));
 
         // "Send another" starts a fresh EOA wizard for the same sender.
-        let mut ui =
-            iced_test::simulator(pane.view(test_theme(), &portfolio, ContactsView::default(), 1.0));
+        let mut ui = iced_test::simulator(pane.view(
+            test_theme(),
+            &portfolio,
+            ContactsView::default(),
+            1.0,
+            None,
+        ));
         ui.click("Send another")
             .expect("Send another button is rendered");
         let messages: Vec<_> = ui.into_messages().collect();

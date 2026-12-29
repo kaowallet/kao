@@ -15,11 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 pub mod contacts;
+pub mod recipients;
 pub mod sim;
 mod store;
 pub mod tx;
 
 pub use contacts::{Contact, ContactEns, ContactsBook};
+pub use recipients::{KnownRecipients, RecipientRisk};
 pub use store::acquire_instance_lock;
 pub use store::db_exists as wallet_exists;
 pub use store::{

@@ -139,6 +139,22 @@ jobs:
       - name: build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: pre-seed AppRun
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # cargo-packager saves AppRun as 0764, so the AppDir copy is not
+          # executable by everyone and current appimagetool refuses to package
+          # it. It skips the download when the file exists, so fetch the same
+          # file first with the right mode.
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          apprun="AppRun-$(uname -m)"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/$apprun" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/$apprun"
+          chmod 0755 "$tools/$apprun"
+
       - name: package
         shell: bash
         run: |

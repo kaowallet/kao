@@ -5,8 +5,9 @@
 //! transaction: the user signs an order off-chain, it's POSTed to CoW's
 //! orderbook ([`api`]), and solvers settle it on-chain through the
 //! GPv2Settlement contract. Selling an ERC-20 first needs an approval of
-//! the sell amount to the [`VAULT_RELAYER`] ([`onchain`]); selling native ETH
-//! goes through the [`ethflow`] contract instead (an on-chain `createOrder`
+//! the [`VAULT_RELAYER`] ([`onchain`]) for the sell amount plus what the
+//! owner's other open orders of that token still sell; selling native ETH goes
+//! through the [`ethflow`] contract instead (an on-chain `createOrder`
 //! with the ETH as `msg.value`).
 //!
 //! ## Privacy posture

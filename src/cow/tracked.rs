@@ -102,6 +102,41 @@ impl TrackedOrder {
     }
 }
 
+/// How much of `token` the open orders of `owner` on `chain` still have to sell: what the vault
+/// relayer's allowance must keep covering besides a new order.
+///
+/// `session` is what this session tracked, `orderbook` what CoW lists. Either can be behind, so
+/// an order counts when one of them has it open and neither has it finished. One only the
+/// orderbook knows, still waiting for its pre-signature, was never placed. EthFlow orders sell
+/// the EthFlow contract's WETH, not the owner's.
+pub fn open_sells(
+    session: &[TrackedOrder],
+    orderbook: &[TrackedOrder],
+    owner: Address,
+    chain: Chain,
+    token: Address,
+    now: u64,
+) -> U256 {
+    use std::collections::HashMap;
+    // uid → (open, finished, left to sell)
+    let mut orders: HashMap<&str, (bool, bool, U256)> = HashMap::new();
+    for o in session.iter().chain(orderbook) {
+        if o.owner != owner || o.chain != chain || o.sell_token != token || o.is_ethflow {
+            continue;
+        }
+        let sold = o.executed.map_or(U256::ZERO, |(sell, _)| sell);
+        let left = o.sell_amount.saturating_sub(sold);
+        let e = orders.entry(o.uid.as_str()).or_insert((false, false, left));
+        e.0 |= o.status == OrderStatus::Open;
+        e.1 |= o.status.is_terminal() || u64::from(o.valid_to) <= now;
+        e.2 = e.2.min(left);
+    }
+    orders
+        .into_values()
+        .filter(|(open, finished, _)| *open && !finished)
+        .fold(U256::ZERO, |sum, (_, _, left)| sum.saturating_add(left))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +161,52 @@ mod tests {
             executed: None,
             is_ethflow: false,
         }
+    }
+
+    #[test]
+    fn open_sells_counts_each_live_order_of_the_token_once() {
+        let base = TrackedOrder {
+            valid_to: 1_000,
+            ..order()
+        };
+        let with = |uid: &str, f: &dyn Fn(&mut TrackedOrder)| {
+            let mut o = base.clone();
+            o.uid = uid.into();
+            f(&mut o);
+            o
+        };
+        let sum = |session: &[TrackedOrder], book: &[TrackedOrder]| {
+            open_sells(session, book, base.owner, base.chain, base.sell_token, 500)
+        };
+        let one = base.sell_amount;
+        let a = with("a", &|_| {});
+        let b = with("b", &|_| {});
+        assert_eq!(sum(&[], &[]), U256::ZERO);
+        // Known to both sides: once. Known to one: still counted.
+        assert_eq!(sum(std::slice::from_ref(&a), &[a.clone(), b]), one + one);
+        // Finished on either side: gone.
+        let cancelled = with("a", &|o| o.status = OrderStatus::Cancelled);
+        assert_eq!(
+            sum(std::slice::from_ref(&cancelled), std::slice::from_ref(&a)),
+            U256::ZERO
+        );
+        assert_eq!(sum(std::slice::from_ref(&a), &[cancelled]), U256::ZERO);
+        // A pre-signature the orderbook hasn't seen yet counts only if this session placed it.
+        let pending = with("a", &|o| o.status = OrderStatus::PresignaturePending);
+        assert_eq!(sum(&[], std::slice::from_ref(&pending)), U256::ZERO);
+        assert_eq!(sum(&[a], &[pending]), one);
+        // Only what is left of a partial fill.
+        let partly = with("a", &|o| o.executed = Some((U256::from(1u64), U256::ZERO)));
+        assert_eq!(sum(&[partly], &[]), one - U256::from(1u64));
+        // Expired, native, or another token, chain or owner: not this allowance.
+        let others = [
+            with("c", &|o| o.valid_to = 500),
+            with("d", &|o| o.is_ethflow = true),
+            with("e", &|o| o.sell_token = o.buy_token),
+            with("f", &|o| o.chain = Chain::Mainnet),
+            with("g", &|o| o.owner = Address::ZERO),
+        ];
+        assert_eq!(sum(&others, &others), U256::ZERO);
     }
 
     #[test]

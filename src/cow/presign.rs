@@ -83,20 +83,45 @@ pub fn invalidate_calldata(uid: &[u8]) -> Bytes {
     .into()
 }
 
-/// The approvals of the vault relayer (calldata for the sell token) an order of `needed` takes
-/// on top of `allowance`: none when it already covers it; otherwise one for exactly `needed`,
-/// never unlimited, behind a reset to zero when some allowance is left (USDT refuses to change a
+/// The approvals of the vault relayer (calldata for the sell token) that selling `sell` takes on
+/// top of `allowance`, when the owner's other open orders of that token still have `open_sells`
+/// to sell. The relayer has one allowance per token, so all of them draw on it: approving only
+/// `sell` would leave the others unable to fill.
+///
+/// None when the allowance already covers everything; otherwise one for exactly the total, never
+/// unlimited, behind a reset to zero when some allowance is left (USDT refuses to change a
 /// non-zero allowance).
-pub fn approvals(allowance: U256, needed: U256) -> Vec<Bytes> {
-    if allowance >= needed {
+pub fn approvals(allowance: U256, sell: U256, open_sells: U256) -> Vec<Bytes> {
+    let total = sell.saturating_add(open_sells);
+    if allowance >= total {
         return Vec::new();
     }
     let mut out = Vec::new();
     if !allowance.is_zero() {
         out.push(super::onchain::approve_calldata(U256::ZERO));
     }
-    out.push(super::onchain::approve_calldata(needed));
+    out.push(super::onchain::approve_calldata(total));
     out
+}
+
+/// What is left to send of the `reviewed` approvals for an order selling `sell`, now that the
+/// allowance is `allowance`: always the tail of what was reviewed, never anything else. Empty
+/// when the allowance is already enough (a retry after the approval landed). An error when the
+/// allowance moved so that the reviewed approvals no longer do the job.
+pub fn outstanding(reviewed: &[Bytes], allowance: U256, sell: U256) -> Result<Vec<Bytes>, String> {
+    let target = match reviewed.last() {
+        Some(last) => super::onchain::approved_amount(last)
+            .ok_or("internal: the reviewed approval is not an approval for CoW")?,
+        None => sell,
+    };
+    if target < sell {
+        return Err("internal: the reviewed approval is smaller than the order".to_string());
+    }
+    let todo = approvals(allowance, target, U256::ZERO);
+    if !reviewed.ends_with(&todo) {
+        return Err("token allowance changed since review — go back and review again".to_string());
+    }
+    Ok(todo)
 }
 
 /// The orderbook body for `p`. A pre-signed order carries its owner where the signature goes.
@@ -202,19 +227,59 @@ mod tests {
 
     #[test]
     fn approvals_cover_the_three_allowance_cases() {
+        use crate::cow::onchain::approve_calldata;
         let need = U256::from(100u64);
-        assert!(approvals(need, need).is_empty());
+        let none = U256::ZERO;
+        assert!(approvals(need, need, none).is_empty());
         assert_eq!(
-            approvals(U256::ZERO, need),
-            vec![crate::cow::onchain::approve_calldata(need)]
+            approvals(U256::ZERO, need, none),
+            vec![approve_calldata(need)]
         );
         assert_eq!(
-            approvals(U256::from(1u64), need),
+            approvals(U256::from(1u64), need, none),
+            vec![approve_calldata(U256::ZERO), approve_calldata(need)]
+        );
+    }
+
+    /// The first order's allowance (100) covers a second one of 60 on its own, but not both.
+    #[test]
+    fn approvals_leave_room_for_open_orders() {
+        use crate::cow::onchain::approve_calldata;
+        let (open, sell) = (U256::from(100u64), U256::from(60u64));
+        assert_eq!(
+            approvals(open, sell, open),
             vec![
-                crate::cow::onchain::approve_calldata(U256::ZERO),
-                crate::cow::onchain::approve_calldata(need)
+                approve_calldata(U256::ZERO),
+                approve_calldata(U256::from(160u64))
             ]
         );
+        assert!(approvals(U256::from(160u64), sell, open).is_empty());
+        // An old unlimited approval still covers everything, and the total can't wrap.
+        assert!(approvals(U256::MAX, sell, open).is_empty());
+        assert!(approvals(U256::MAX, sell, U256::MAX).is_empty());
+    }
+
+    #[test]
+    fn only_the_reviewed_approvals_are_ever_outstanding() {
+        use crate::cow::onchain::approve_calldata;
+        let n = |v: u64| U256::from(v);
+        let (reset, approve) = (approve_calldata(n(0)), approve_calldata(n(160)));
+        let both = vec![reset.clone(), approve.clone()];
+        // Nothing moved; the reset landed; both landed.
+        assert_eq!(outstanding(&both, n(5), n(60)).unwrap(), both);
+        assert_eq!(
+            outstanding(&both, n(0), n(60)).unwrap(),
+            vec![approve.clone()]
+        );
+        assert!(outstanding(&both, n(160), n(60)).unwrap().is_empty());
+        // An allowance appeared that the review showed no reset for.
+        assert!(outstanding(&[approve], n(5), n(60)).is_err());
+        // Nothing was reviewed: fine only while the allowance covers the order.
+        assert!(outstanding(&[], n(60), n(60)).unwrap().is_empty());
+        assert!(outstanding(&[], n(59), n(60)).is_err());
+        // Never an approval that can't carry the order, nor something that isn't one.
+        assert!(outstanding(&[approve_calldata(n(59))], n(0), n(60)).is_err());
+        assert!(outstanding(&[Bytes::from_static(&[1, 2, 3])], n(0), n(60)).is_err());
     }
 
     #[test]

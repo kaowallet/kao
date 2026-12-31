@@ -2166,6 +2166,7 @@ impl WalletScreen {
         draft: SwapDraft,
         quote: crate::cow::api::QuoteResponse,
         pin: Option<sign_review::CowSafePin>,
+        approvals: Vec<Bytes>,
     ) -> Task<Message> {
         if self.active_safe.is_some() {
             let Some(ctx) = self.build_safe_swap_ctx() else {
@@ -2188,6 +2189,7 @@ impl WalletScreen {
                 quote,
                 ctx,
                 pin,
+                approvals,
                 history,
             )
         } else {
@@ -2202,9 +2204,19 @@ impl WalletScreen {
                 draft,
                 quote,
                 self.address,
+                approvals,
                 history,
             )
         }
+    }
+
+    /// This session's orders of `owner` on `chain`, for sizing a swap's approval.
+    fn session_orders(&self, owner: Address, chain: crate::chain::Chain) -> Vec<TrackedOrder> {
+        self.tracked_orders
+            .iter()
+            .filter(|o| o.owner == owner && o.chain == chain)
+            .cloned()
+            .collect()
     }
 
     /// Where a CoW sign task records what it signs, for Settings → Signed messages (`None` before
@@ -4809,6 +4821,7 @@ impl WalletScreen {
             action,
         ));
         let local_names = build_local_names(&self.accounts, &self.safes, &self.contacts);
+        let session = self.session_orders(user, draft.chain);
         spawn_cow_prepare(
             self.network.clone(),
             seq,
@@ -4817,6 +4830,7 @@ impl WalletScreen {
             user,
             local_names,
             safe_prep,
+            session,
         )
     }
 
@@ -4846,8 +4860,9 @@ impl WalletScreen {
         };
         let network = self.network.clone();
         let (d, q) = (draft.clone(), quote.clone());
+        let session = self.session_orders(user, draft.chain);
         let calls: UserOpCalls =
-            Box::pin(async move { cow_user_op_calls(&network, &d, &q, user).await });
+            Box::pin(async move { cow_user_op_calls(&network, &d, &q, user, &session).await });
         let task = self.open_user_op_review_from(
             draft.chain.into(),
             user,
@@ -5062,11 +5077,13 @@ impl WalletScreen {
             _ => None,
         };
         if let Some((host, draft, quote, prepared)) = cow {
+            let mut approvals = Vec::new();
             if let Some(r) = self.sign_review.as_mut() {
                 r.signing_since = Some(Instant::now());
                 r.error = None;
+                approvals = cow_reviewed_approvals(&r.steps, draft.sell_token);
             }
-            return self.place_order_task(host, draft, quote, prepared);
+            return self.place_order_task(host, draft, quote, prepared, approvals);
         }
         let Some(review) = self.sign_review.take() else {
             return Task::none();
@@ -12250,10 +12267,88 @@ async fn build_name_call(
     }
 }
 
-/// Decode a CoW order's on-chain legs (ERC-20 approval when allowance is short,
-/// or the native EthFlow `createOrder`) for review, then route them into the open
-/// review. An ERC-20 sell with sufficient allowance has no legs — only the
-/// EIP-712 order panel is shown.
+/// What `owner`'s other open CoW orders still sell of `token`: this session's, plus what the
+/// orderbook lists (orders placed before a restart, or on another device). The orderbook already
+/// has the address from the quote. If it doesn't answer, this session's orders have to do.
+async fn cow_open_sells(
+    session: &[TrackedOrder],
+    owner: Address,
+    chain: crate::chain::Chain,
+    token: Address,
+) -> U256 {
+    let listed = match cow::api::get_account_orders(chain, owner, ACCOUNT_ORDERS_LIMIT).await {
+        Ok(orders) => account_orders_to_tracked(chain, owner, orders),
+        Err(e) => {
+            warn!(error = %e, "cow: can't list open orders; approving for this session's only");
+            Vec::new()
+        }
+    };
+    let now = crate::names::manage::now_secs();
+    cow::tracked::open_sells(session, &listed, owner, chain, token, now)
+}
+
+/// The review title of one vault-relayer approval, saying when it is for more than this swap.
+fn cow_approval_title(symbol: &str, calldata: &[u8], open_sells: U256) -> String {
+    if cow::onchain::approved_amount(calldata) == Some(U256::ZERO) {
+        format!("Reset {symbol} allowance for CoW to zero")
+    } else if open_sells.is_zero() {
+        format!("Approve {symbol} for CoW (vault relayer)")
+    } else {
+        format!("Approve {symbol} for CoW (vault relayer) — this swap and your open orders")
+    }
+}
+
+/// The Safe transaction that makes `approvals` on `token`: a plain call for one, and one atomic
+/// `MultiSendCallOnly` batch for a reset and an approve, so the Safe never stops in between.
+fn cow_safe_approval(
+    token: Address,
+    approvals: &[Bytes],
+    version: &str,
+) -> Result<crate::safe::tx::SafeTxInput, String> {
+    use crate::safe::tx::{Operation, SafeTxInput};
+    use crate::txbuilder::{QueuedCall, multisend};
+    if let [only] = approvals {
+        return Ok(SafeTxInput {
+            to: token,
+            value: U256::ZERO,
+            data: only.clone(),
+            operation: Operation::Call,
+        });
+    }
+    let calls: Vec<QueuedCall> = approvals
+        .iter()
+        .enumerate()
+        .map(|(i, data)| QueuedCall {
+            id: i as u64,
+            to: token,
+            value: U256::ZERO,
+            data: data.clone(),
+            title: String::new(),
+            detail: String::new(),
+            signature: None,
+            decoded_args: Vec::new(),
+        })
+        .collect();
+    multisend::build_multisend_input(&calls, version).map_err(|e| e.to_string())
+}
+
+/// The approvals of `token` a swap review shows, in order: what placing the order may send.
+fn cow_reviewed_approvals(steps: &[sign_review::SignStep], token: Address) -> Vec<Bytes> {
+    steps
+        .iter()
+        .flat_map(|s| match s {
+            sign_review::SignStep::RawTx(leg) => std::slice::from_ref(leg),
+            sign_review::SignStep::SafeExec(x) if x.inner.sub_legs.is_empty() => {
+                std::slice::from_ref(&*x.inner)
+            }
+            sign_review::SignStep::SafeExec(x) => &x.inner.sub_legs,
+            _ => &[],
+        })
+        .filter(|leg| leg.to == token)
+        .map(|leg| leg.calldata.clone())
+        .collect()
+}
+
 /// The minimal, public-data-only Safe context [`spawn_cow_prepare`] needs to
 /// build the real `execTransaction` + `safeTxHash` for the review — unlike
 /// [`SafeSwapCtx`], which holds signer descriptors we don't put in a prepare
@@ -12267,6 +12362,11 @@ struct SafePrepCtx {
     owner_count: u8,
 }
 
+/// Decode a CoW order's on-chain legs (ERC-20 approval when allowance is short,
+/// or the native EthFlow `createOrder`) for review, then route them into the open
+/// review. An ERC-20 sell with sufficient allowance has no legs — only the
+/// EIP-712 order panel is shown.
+#[allow(clippy::too_many_arguments)]
 fn spawn_cow_prepare(
     network: Arc<dyn BalanceFetcher>,
     seq: u64,
@@ -12275,6 +12375,7 @@ fn spawn_cow_prepare(
     user: Address,
     local_names: std::collections::HashMap<Address, String>,
     safe_prep: Option<SafePrepCtx>,
+    session: Vec<TrackedOrder>,
 ) -> Task<Message> {
     Task::perform(
         async move {
@@ -12328,14 +12429,9 @@ fn spawn_cow_prepare(
                         };
                     let allowance =
                         cow::onchain::read_allowance(&provider, draft.sell_token, user).await?;
-                    let approvals = cow::presign::approvals(allowance, full_sell);
-                    let last = approvals.len().saturating_sub(1);
-                    for (i, calldata) in approvals.into_iter().enumerate() {
-                        let title = if i < last {
-                            format!("Reset {} allowance for CoW to zero", draft.sell_symbol)
-                        } else {
-                            format!("Approve {} for CoW (vault relayer)", draft.sell_symbol)
-                        };
+                    let open_sells = cow_open_sells(&session, user, chain, draft.sell_token).await;
+                    for calldata in cow::presign::approvals(allowance, full_sell, open_sells) {
+                        let title = cow_approval_title(&draft.sell_symbol, &calldata, open_sells);
                         let decoded = crate::decode::clear_sign::decode_transaction(
                             network.as_ref(),
                             chain,
@@ -12365,8 +12461,8 @@ fn spawn_cow_prepare(
             //    show the exact safeTxHash / SafeMessage hash each owner signs.
             //    `receiver = safe` matches what `cow_place_order_safe` signs. ──
             use crate::safe::tx::{
-                Operation, SafeTxInput, build_safe_tx_with_nonce, current_safe_nonce,
-                ensure_signable_version, safe_domain, safe_tx_hash, verify_safe_tx_before_signing,
+                Operation, build_safe_tx_with_nonce, current_safe_nonce, ensure_signable_version,
+                safe_domain, safe_tx_hash, verify_safe_tx_before_signing,
             };
             // Fail-closed at review: a Safe we can't sign shouldn't render a gate.
             ensure_signable_version(&ctx.version)?;
@@ -12437,31 +12533,76 @@ fn spawn_cow_prepare(
                     };
                 let allowance =
                     cow::onchain::read_allowance(&provider, draft.sell_token, safe).await?;
-                if allowance < full_sell {
-                    let calldata = cow::onchain::approve_calldata(full_sell);
+                let open_sells = cow_open_sells(&session, safe, ctx.chain, draft.sell_token).await;
+                let approvals = cow::presign::approvals(allowance, full_sell, open_sells);
+                if !approvals.is_empty() {
+                    let input = cow_safe_approval(draft.sell_token, &approvals, &ctx.version)?;
+                    let batched = input.operation == Operation::DelegateCall;
+                    let guard = if batched {
+                        // A delegatecall to a code-less address succeeds without doing anything.
+                        if network
+                            .get_code(input.to, ctx.chain)
+                            .await?
+                            .value
+                            .is_empty()
+                        {
+                            return Err(format!(
+                                "MultiSend contract {} is not deployed on {} — cannot reset the \
+                                 {} allowance",
+                                short_address(input.to),
+                                ctx.chain.label(),
+                                draft.sell_symbol,
+                            ));
+                        }
+                        crate::safe::read_guard_live(network.as_ref(), ctx.chain, safe).await?
+                    } else {
+                        None
+                    };
+                    let to = input.to;
+                    let calldata = input.data.clone();
                     let nonce = current_safe_nonce(network.as_ref(), safe, ctx.chain).await?;
-                    let tx = build_safe_tx_with_nonce(
-                        SafeTxInput {
-                            to: draft.sell_token,
-                            value: U256::ZERO,
-                            data: calldata.clone(),
-                            operation: Operation::Call,
-                        },
-                        nonce,
-                    );
+                    let tx = build_safe_tx_with_nonce(input, nonce);
                     let hash = safe_tx_hash(&tx, &domain);
                     verify_safe_tx_before_signing(network.as_ref(), &tx, safe, ctx.chain, hash)
                         .await?;
-                    let decoded = crate::decode::clear_sign::decode_transaction(
-                        network.as_ref(),
-                        chain,
-                        safe,
-                        draft.sell_token,
-                        calldata.clone(),
-                        U256::ZERO,
-                        local_names,
-                    )
-                    .await;
+                    let (title, decoded, sub_legs) = if batched {
+                        // The panels come from the bytes the Safe will run, not from
+                        // `approvals`, as for any other batch.
+                        let mut legs = decode_batch_sub_legs(
+                            network.as_ref(),
+                            chain.into(),
+                            safe,
+                            Some(to),
+                            &calldata,
+                            &local_names,
+                        )
+                        .await?;
+                        for leg in &mut legs {
+                            leg.title =
+                                cow_approval_title(&draft.sell_symbol, &leg.calldata, open_sells);
+                        }
+                        (
+                            format!("Reset, then approve {} for CoW", draft.sell_symbol),
+                            crate::decode::clear_sign::DecodeResult::Empty,
+                            legs,
+                        )
+                    } else {
+                        let decoded = crate::decode::clear_sign::decode_transaction(
+                            network.as_ref(),
+                            chain,
+                            safe,
+                            to,
+                            calldata.clone(),
+                            U256::ZERO,
+                            local_names,
+                        )
+                        .await;
+                        (
+                            cow_approval_title(&draft.sell_symbol, &calldata, open_sells),
+                            decoded,
+                            Vec::new(),
+                        )
+                    };
                     steps.push(sign_review::SignStep::SafeExec(
                         sign_review::SafeExecReview {
                             safe,
@@ -12472,18 +12613,15 @@ fn spawn_cow_prepare(
                             onchain_nonce: nonce,
                             eip712: crate::sign::digest::Eip712Digests::of(&tx, &domain),
                             operation: tx.operation,
-                            guard: None,
+                            guard,
                             inner: Box::new(sign_review::ReviewLeg {
-                                title: format!(
-                                    "Approve {} for CoW (vault relayer)",
-                                    draft.sell_symbol
-                                ),
-                                to: draft.sell_token,
+                                title,
+                                to,
                                 value: U256::ZERO,
                                 net: chain.into(),
                                 calldata,
                                 decoded: Box::new(decoded),
-                                sub_legs: Vec::new(),
+                                sub_legs,
                                 self_admin: None,
                             }),
                             preflight: None,
@@ -13717,6 +13855,7 @@ async fn cow_user_op_calls(
     draft: &SwapDraft,
     quote: &crate::cow::api::QuoteResponse,
     user: Address,
+    session: &[TrackedOrder],
 ) -> Result<Vec<crate::aa::erc7579::Call>, String> {
     use crate::aa::erc7579::Call;
     if draft.is_native {
@@ -13732,7 +13871,9 @@ async fn cow_user_op_calls(
         .ok_or("no execution RPC configured")?;
     let order = cow_presign_order(draft, quote, user);
     let allowance = cow::onchain::read_allowance(&provider, draft.sell_token, user).await?;
-    let mut calls: Vec<Call> = cow::presign::approvals(allowance, order.order.sellAmount)
+    let open_sells = cow_open_sells(session, user, draft.chain, draft.sell_token).await;
+    let sell = order.order.sellAmount;
+    let mut calls: Vec<Call> = cow::presign::approvals(allowance, sell, open_sells)
         .into_iter()
         .map(|data| Call {
             to: draft.sell_token,
@@ -14390,6 +14531,7 @@ fn spawn_cow_place(
     draft: SwapDraft,
     quote: crate::cow::api::QuoteResponse,
     user: Address,
+    approvals: Vec<Bytes>,
     history: Option<CowHistory>,
 ) -> Task<Message> {
     let inner = handoff.clone();
@@ -14414,6 +14556,7 @@ fn spawn_cow_place(
                 &draft,
                 &quote,
                 user,
+                &approvals,
                 history.as_ref(),
             )
             .await;
@@ -14470,6 +14613,7 @@ async fn cow_preflight_sim(
 
 /// The order-placement sequence shared by both surfaces. The ERC-20 order's signature is recorded
 /// in Settings → Signed messages (`history`); a native order signs a transaction, not a message.
+#[allow(clippy::too_many_arguments)]
 async fn cow_place_order(
     network: &Arc<dyn BalanceFetcher>,
     provider: &alloy::providers::RootProvider<alloy::network::Ethereum>,
@@ -14477,6 +14621,7 @@ async fn cow_place_order(
     draft: &SwapDraft,
     quote: &crate::cow::api::QuoteResponse,
     user: Address,
+    reviewed_approvals: &[Bytes],
     history: Option<&CowHistory>,
 ) -> Result<TrackedOrder, String> {
     let chain = draft.chain;
@@ -14553,10 +14698,11 @@ async fn cow_place_order(
             token = %draft.sell_token,
             allowance = %allowance,
             full_sell = %full_sell,
-            needs_approve = allowance < full_sell,
+            reviewed_approvals = reviewed_approvals.len(),
             "cow: erc20 allowance check",
         );
-        let approvals = cow::presign::approvals(allowance, full_sell);
+        // Send the approvals the review showed, and no others.
+        let approvals = cow::presign::outstanding(reviewed_approvals, allowance, full_sell)?;
         let needs_approve = !approvals.is_empty();
         for (i, calldata) in approvals.into_iter().enumerate() {
             // revm preflight before we spend gas. Only the first: an approve that follows a
@@ -15004,6 +15150,7 @@ fn spawn_cow_place_safe(
     quote: crate::cow::api::QuoteResponse,
     ctx: SafeSwapCtx,
     pin: Option<sign_review::CowSafePin>,
+    approvals: Vec<Bytes>,
     history: Option<CowHistory>,
 ) -> Task<Message> {
     Task::perform(
@@ -15046,6 +15193,7 @@ fn spawn_cow_place_safe(
                 &quote,
                 &ctx,
                 pin,
+                &approvals,
                 history.as_ref(),
             )
             .await
@@ -15183,12 +15331,13 @@ async fn cow_place_order_safe(
     quote: &crate::cow::api::QuoteResponse,
     ctx: &SafeSwapCtx,
     pin: Option<sign_review::CowSafePin>,
+    reviewed_approvals: &[Bytes],
     history: Option<&CowHistory>,
 ) -> Result<TrackedOrder, String> {
     use crate::safe::tx::{
-        Operation, SafeTxInput, assemble_signatures, build_safe_tx_with_nonce, current_safe_nonce,
-        ensure_signable_version, execute_safe_tx, safe_domain as safe_tx_domain, safe_tx_hash,
-        sign_owner, verify_safe_tx_before_signing,
+        assemble_signatures, build_safe_tx_with_nonce, current_safe_nonce, ensure_signable_version,
+        execute_safe_tx, safe_domain as safe_tx_domain, safe_tx_hash, sign_owner,
+        verify_safe_tx_before_signing,
     };
     if let Some(reason) = ctx.trust.signing_block_reason() {
         return Err(reason.to_string());
@@ -15282,7 +15431,9 @@ async fn cow_place_order_safe(
     // 1. Approve the vault relayer if the Safe's allowance is short — as a Safe
     //    `execTransaction` signed by the owners, mined before we sign the order.
     let allowance = cow::onchain::read_allowance(provider, draft.sell_token, safe).await?;
-    let needs_approve = allowance < full_sell;
+    // Empty when the allowance is already there (a retry after the approval was mined).
+    let needs_approve =
+        !cow::presign::outstanding(reviewed_approvals, allowance, full_sell)?.is_empty();
     info!(
         chain_id = chain.chain_id(),
         safe = %safe,
@@ -15292,20 +15443,12 @@ async fn cow_place_order_safe(
         needs_approve,
         "cow(safe): erc20 allowance check",
     );
-    // The reviewed set must still match: an approve was shown iff one is needed now.
-    if needs_approve != pin.exec_hash.is_some() {
-        return Err("token allowance changed since review — go back and review again".to_string());
-    }
     if needs_approve {
         let live_nonce = current_safe_nonce(network.as_ref(), safe, chain).await?;
         check_pinned_nonce(live_nonce, pin.exec_nonce)?;
+        // The whole reviewed transaction, reset included: the owners sign the reviewed hash.
         let approve_tx = build_safe_tx_with_nonce(
-            SafeTxInput {
-                to: draft.sell_token,
-                value: U256::ZERO,
-                data: cow::onchain::approve_calldata(full_sell),
-                operation: Operation::Call,
-            },
+            cow_safe_approval(draft.sell_token, reviewed_approvals, &ctx.version)?,
             pin.exec_nonce,
         );
         let domain = safe_tx_domain(safe, chain);
@@ -17330,6 +17473,83 @@ mod tests {
         assert_eq!(pin.exec_nonce, 9);
         assert_eq!(pin.exec_hash, Some(B256::repeat_byte(0xAA)));
         assert_eq!(pin.msg_hash, Some(B256::repeat_byte(0xCC)));
+    }
+
+    /// A leftover allowance: the Safe resets and approves in one batch, and placing the order
+    /// rebuilds exactly that transaction from what the review showed.
+    #[tokio::test]
+    async fn a_safe_resets_and_approves_in_one_reviewed_batch() {
+        use crate::safe::tx::Operation;
+        let (token, safe) = (addr(2), addr(0x5A));
+        let approvals =
+            cow::presign::approvals(U256::from(5u64), U256::from(60u64), U256::from(100u64));
+        assert_eq!(approvals.len(), 2);
+        let input = cow_safe_approval(token, &approvals, "1.4.1").unwrap();
+        assert_eq!(input.operation, Operation::DelegateCall);
+        assert_eq!(
+            input.to,
+            crate::txbuilder::multisend::MULTISEND_CALL_ONLY_1_4_1
+        );
+        let sub_legs = decode_batch_sub_legs(
+            &MockFetcher::new(),
+            Chain::Mainnet.into(),
+            safe,
+            Some(input.to),
+            &input.data,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let hash = alloy::primitives::B256::repeat_byte(1);
+        let digests = crate::sign::digest::Eip712Digests::from_parts(hash, hash);
+        let step = |to, calldata: Bytes, sub_legs| {
+            sign_review::SignStep::SafeExec(sign_review::SafeExecReview {
+                safe,
+                nonce: 0,
+                threshold: 1,
+                owner_count: 1,
+                safe_tx_hash: hash,
+                eip712: digests,
+                inner: Box::new(sign_review::ReviewLeg {
+                    title: String::new(),
+                    to,
+                    value: U256::ZERO,
+                    net: Chain::Mainnet.into(),
+                    calldata,
+                    decoded: Box::new(crate::decode::clear_sign::DecodeResult::Empty),
+                    sub_legs,
+                    self_admin: None,
+                }),
+                operation: 0,
+                guard: None,
+                onchain_nonce: 0,
+                preflight: None,
+                executor: None,
+            })
+        };
+        let reviewed =
+            cow_reviewed_approvals(&[step(input.to, input.data.clone(), sub_legs)], token);
+        assert_eq!(reviewed, approvals);
+        let rebuilt = cow_safe_approval(token, &reviewed, "1.4.1").unwrap();
+        assert_eq!((rebuilt.to, rebuilt.data), (input.to, input.data));
+
+        // No leftover: a plain call to the token, as before.
+        let one = cow::presign::approvals(U256::ZERO, U256::from(60u64), U256::ZERO);
+        let input = cow_safe_approval(token, &one, "1.4.1").unwrap();
+        assert_eq!((input.to, input.operation), (token, Operation::Call));
+        assert_eq!(
+            cow_reviewed_approvals(&[step(token, input.data, Vec::new())], token),
+            one
+        );
+    }
+
+    #[test]
+    fn cow_approval_titles_say_what_the_approval_is_for() {
+        let approve = |n: u64| cow::onchain::approve_calldata(U256::from(n));
+        let title = |n, open: u64| cow_approval_title("USDT", &approve(n), U256::from(open));
+        assert_eq!(title(0, 9), "Reset USDT allowance for CoW to zero");
+        assert_eq!(title(5, 0), "Approve USDT for CoW (vault relayer)");
+        assert!(title(14, 9).ends_with("this swap and your open orders"));
     }
 
     #[test]

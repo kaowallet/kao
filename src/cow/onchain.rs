@@ -63,6 +63,12 @@ pub fn approve_calldata(amount: U256) -> Bytes {
     )
 }
 
+/// The amount `calldata` approves for the vault relayer; `None` if it is anything else.
+pub fn approved_amount(calldata: &[u8]) -> Option<U256> {
+    let call = approveCall::abi_decode(calldata).ok()?;
+    (call.spender == VAULT_RELAYER).then_some(call.amount)
+}
+
 /// Build, sign, and broadcast an arbitrary contract call from the active
 /// account. A thin shim over the unified [`crate::sign::broadcast::broadcast`]
 /// primitive: it estimates gas/fees/nonce fresh ([`Fees::Estimate`]), pre-flights
